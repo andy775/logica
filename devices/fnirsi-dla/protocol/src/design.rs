@@ -33,8 +33,7 @@ pub mod status;
 
 pub use features::{
     Features, OutputCaps, SETTINGS_VERSION, SettingsCaps, TAG_BLOCKS, TAG_OUTPUTS, TAG_SETTINGS,
-    TAG_THRESHOLD, TAG_TRIGGER, THRESHOLD_STEPS, ThresholdCaps, ThresholdLine, ThresholdSetting,
-    TriggerCaps,
+    TAG_THRESHOLD, TAG_TRIGGER, THRESHOLD_STEPS, ThresholdCaps, ThresholdLine, ThresholdSetting, TriggerCaps,
 };
 pub use status::{Status, StatusError, TriggerState};
 
