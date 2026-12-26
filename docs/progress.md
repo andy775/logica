@@ -365,13 +365,13 @@ Logica
     │   │   │   │       also from the fast design's trigger; the reference encoder has the same
     │   │   │   │       cut. On a device in that design
     │   │   │   │       (2026-12-23, build 228, test pattern, every sample compared; #241)
-    │   │   │   ├── [~] Blocks of changes, a denser code than runs (#250, ADR 0021 proposed):
-    │   │   │   │       the reference encoder and its vectors, a trial encoder for the FPGA, bit
-    │   │   │   │       for bit the same in simulation and within its limits when built, and for
-    │   │   │   │       testing only a reader that takes them from a design whose report says it
-    │   │   │   │       sends them, and a test build of the fast design that does (simulated and
-    │   │   │   │       built; not on a device). No design that is released does; whether one may
-    │   │   │   │       is not decided
+    │   │   │   ├── [~] Blocks of changes, a denser code than runs (#250, ADR 0021):
+    │   │   │   │       the reference encoder, the encoder for the FPGA, bit for bit the same
+    │   │   │   │       in simulation, and the reader, which takes them from a design whose
+    │   │   │   │       report says it sends them. The fast design's build for a release does so
+    │   │   │   │       block by block, when the link falls behind; one that always does is the
+    │   │   │   │       bench's reference (simulated and built; not on a device). Open: the
+    │   │   │   │       bench test and the levels it settles
     │   │   │   └── [x] Run on the FPGA, 32 channels wide, inside stream
     │   │   ├── [~] The link to the MCU (HSPI)
     │   │   │   ├── [x] send: frames with known contents for every credit, on a 25 MHz
