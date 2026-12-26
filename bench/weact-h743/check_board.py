@@ -16,6 +16,7 @@ import time
 import zlib
 
 ALL = "ffffffff"
+EIGHT = "0c700448"  # what FAST drives
 HEX = "[0-9a-f]{8}"
 
 
@@ -66,7 +67,7 @@ class Board:
 
     def upload(self, command, data, done, damage=False):
         """The blocks of a signal with their CRC-32, as `PLAY LOAD` takes them."""
-        size = int(self.ask(command, r"OK PLAY READY \d+").split()[-1])
+        size = int(self.ask(command, r"OK (PLAY|FAST) READY \d+").split()[-1])
         for at in range(0, len(data), size):
             block = data[at:at + size]
             self.write(block + struct.pack("<I", zlib.crc32(block) ^ damage))
@@ -229,6 +230,60 @@ def timed(b):
     b.ask("STOP")
 
 
+def pulses(b):
+    b.ask("PULSE 1000 5", "ERR PULSE drives .*")
+    b.ask(f"OUT {ALL}")
+    b.ask("PULSE STATUS", "OK PULSE off")
+    for wrong in ("PULSE", "PULSE 5", "PULSE 65537 9", "PULSE 100 100", "PULSE 100 9 ONCE 9"):
+        b.ask(wrong, "ERR PULSE needs .*")
+    for edges, least in ((0, 5), (1, 3), (2, 1), (3, 1)):
+        b.ask(f"EDGES {edges}", f"OK EDGES {edges}")
+        if least > 1:
+            b.ask(f"PULSE 1000 {least - 1}", "ERR a level of .*")
+            b.ask(f"PULSE 1000 {1001 - least}", "ERR a level of .*")
+        b.ask(f"PULSE 1000 {least}", f"OK PULSE period 1000, high {least} and {least} ticks on c0600000, again and again")
+        b.ask("PULSE STATUS", f"OK PULSE on period 1000, high {least} and {least} ticks on c0600000")
+        b.ask("EDGES 0", "ERR EDGES while .*")
+        b.ask("PULSE STOP")
+    b.ask("PULSE 65536 100 103 ONCE", "OK PULSE period 65536, high 100 and 103 ticks on c0600000, once")
+    time.sleep(0.01)
+    b.ask("PULSE STATUS", "OK PULSE done .*")
+    b.ask("SET 0 1")
+    b.ask("PULSE STATUS", "OK PULSE off")
+    b.ask("STATUS", f"OK {ALL} 00000001 jtag-off")
+    b.ask("STOP")
+    b.ask("EDGES 0", "OK EDGES 0")
+
+
+def fast(b):
+    b.ask("FAST 10000000 COUNT", "ERR FAST drives .*")
+    b.ask(f"OUT {ALL}")
+    b.ask("FAST STATUS", "OK FAST off")
+    for wrong in ("FAST", "FAST 1000000", "FAST 133333334", "FAST 10000000 5", "FAST STOP 5"):
+        b.ask(wrong, "ERR FAST needs .*")
+    for steps in (60, 66, 4096):
+        b.ask(f"FAST LOAD {steps}", "ERR FAST LOAD needs .*")
+    b.upload("FAST LOAD 64", bytes(256), "ERR the block at step 0 .*", damage=True)
+    b.ask("FAST 10000000", "ERR nothing is loaded.*")
+    b.ask("FAST 40000001 COUNT", f"OK FAST 4092 steps at 40000000 a second on {EIGHT}, again and again")
+    b.ask("FAST 50000000 COUNT", "ERR steps this short .*")
+    b.ask("FAST STOP")
+    for steps in (64, 4092):
+        b.upload(f"FAST LOAD {steps}", struct.pack(f"<{steps}I", *(pow(3, k, 1 << 32) for k in range(steps))),
+                 f"OK FAST LOAD {steps} steps")
+        for edges, rate in ((0, 2000000), (1, 100000000), (2, 133333333)):
+            b.ask("FAST STOP")
+            b.ask(f"EDGES {edges}", f"OK EDGES {edges}")
+            b.ask(f"FAST {rate}", f"OK FAST {steps} steps at {rate} a second on {EIGHT}, again and again")
+            time.sleep(1)
+            b.ask("FAST STATUS", f"OK FAST on {steps} steps at {rate} a second on {EIGHT}, 0 times too late")
+    b.ask("PAT busy 100000 7", "OK PAT .*")
+    b.ask("FAST STATUS", "OK FAST off")
+    b.ask("PAT STOP")
+    b.ask("STOP")
+    b.ask("EDGES 0", "OK EDGES 0")
+
+
 def wires(b):
     b.ask("OUT 1")
     b.ask("WIRES", "ERR WIRES needs the lines to itself.*")
@@ -244,7 +299,7 @@ def main():
         raise SystemExit(__doc__)
     b = Board(sys.argv[1])
     try:
-        for part in (plain, levels, analogue, patterns, play, timed, wires):
+        for part in (plain, levels, analogue, patterns, play, timed, pulses, fast, wires):
             part(b)
     finally:
         b.write(b"STOP\n")  # whatever went wrong, nothing stays driven
