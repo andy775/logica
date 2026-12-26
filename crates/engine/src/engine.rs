@@ -379,6 +379,7 @@ impl Engine {
                 view: crate::state::View { from: store_first, to, ..Default::default() },
                 groups: BTreeMap::new(),
                 hidden: Default::default(),
+                whole_packets: None,
                 // a capture from a device exists nowhere else; an opened file is on disk
                 unsaved,
             },
@@ -788,6 +789,10 @@ impl Engine {
             meta.notes.push(Note { level: NoteLevel::Info, message: k.describe() });
         }
         self.add_capture(r.capture.clone(), meta, store, None, false);
+        if let (Some(k), Ok(c)) = (&r.keep, self.capture_mut(&r.capture)) {
+            let on = k.whole_packets.unwrap_or(false);
+            c.whole_packets = Some(crate::starts::WholePackets { on, starts: Vec::new() });
+        }
         r.begun = true;
         self.changed();
     }
@@ -861,7 +866,9 @@ impl Engine {
 
     /// Waits for a capture's device to finish, taking in everything it still delivers, and ends
     /// the capture: complete, or aborted with the reason, keeping what arrived.
-    pub(crate) fn finish_running(&mut self, mut r: Running) {
+    ///
+    /// Returns the reason when the device never began, so no capture exists.
+    pub(crate) fn finish_running(&mut self, mut r: Running) -> Option<String> {
         loop {
             self.pump(&mut r, None);
             match r.feed.recv_timeout(Duration::from_millis(5)) {
@@ -897,7 +904,7 @@ impl Engine {
                 r.failed.clone().or(result.err()).unwrap_or_else(|| "The device delivered no data.".into());
             self.capture_failed(&r.capture, &why);
             self.changed();
-            return;
+            return Some(why);
         }
         match result {
             Ok(outcome) => {
@@ -908,6 +915,7 @@ impl Engine {
                 self.end_live(&r.capture, None, true, Some(r.failed.clone().unwrap_or(e)), r.limit.clone())
             }
         }
+        None
     }
 
     /// Ends a capture that began: the store is finished at its end, live decoders emit what is
@@ -983,6 +991,8 @@ impl Engine {
         let (updated, analog) = if first > 0 {
             crate::cmd::decoders::decode_kept(self, capture)
         } else {
+            // nothing was cut
+            c.whole_packets = None;
             let mut updated = Vec::new();
             for id in crate::stack::order(&c.decoders) {
                 let Some(mut d) = c.decoders.remove(&id) else { continue };

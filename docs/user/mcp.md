@@ -146,12 +146,19 @@ read them for clarity.
 - `logica://commands`: every command with its input schema, safety class and whether it is
   undoable.
 
+A `capture` that is waited for and made no capture (the device could not start, or it was
+cancelled before its first data) is an error that says nothing was recorded, and why.
+
 A ring capture: give the capture tool's `start` a `keep` of `{ "seconds": 60 }` or
 `{ "megabytes": 2000 }` (or both; the smaller wins) and it keeps only the newest part while it
 runs, until stopped, without filling memory or disk. Its summary line says from which sample on
 it is kept; sample numbers still count from its start. When it ends, its decoders read the kept part
 again from its beginning, so they say the same as after saving and opening it: a packet cut at the
 start is not shown whole, and the first bytes after the cut can be misread until the line rests.
+With `"wholePackets": true` in `keep`, each decoder starts at its first whole packet in the kept
+part instead. The samples before it are kept and still measured, and the decoder's `start` in the
+session says where it begins, why, and whether that is certain: on a line without pauses it can only
+be a whole byte. The command `capture.wholePackets` switches it later, also after the capture.
 
 Subscriptions: `capture.done`, `capture.limit` (the capture guard's warning before memory or disk
 run out, and its end of the capture) and `decoder.updated` notify subscribed clients. A capture the

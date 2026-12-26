@@ -10,6 +10,7 @@ import { inspect, run, useStore, type CaptureInfo, type ViewState } from '../sto
 import { addFound, LOOKING, lookFor, type Found } from './detect.ts';
 import { useProtocols, type Protocols as Known } from './useProtocols.ts';
 import { addStack, suggested, useStacks } from './stacks.ts';
+import { WHOLE, WHOLE_NOTE } from '../ring.ts';
 
 const nameOf = (known: Known, id: string): string => known.find((p) => p.id === id)?.name ?? id;
 
@@ -99,8 +100,19 @@ export function Protocols({ capture, view }: { capture: CaptureInfo; view: ViewS
   const ruledOut = buses.flatMap((b) => b.rejections.map((r) => ({ ...r, on: channelList(b.bus.channels) })));
   const unexplained = buses.flatMap((b) => b.unexplained);
 
+  const whole = capture.wholePackets ?? null;
   return (
     <>
+      {whole !== null && (
+        <section className="form" aria-label="Where the decoders start">
+          <Switch
+            label={WHOLE}
+            note={capture.state === 'capturing' ? `${WHOLE_NOTE} It takes effect when the capture ends.` : WHOLE_NOTE}
+            value={whole}
+            onChange={(on) => void run('capture.wholePackets', { capture: capture.id, on })}
+          />
+        </section>
+      )}
       {capture.decoders.length > 0 && (
         <>
           <div className="hits__head">
@@ -118,6 +130,7 @@ export function Protocols({ capture, view }: { capture: CaptureInfo; view: ViewS
                     <span className="rows__time">
                       {count(d.frames, 'frame')}
                       {problems ? ` · ${int(problems)} with a problem` : ''}
+                      {d.start && !d.start.certain ? ' · start not certain' : ''}
                     </span>
                   </button>
                   <IconButton label={`Remove ${d.config.name}`} icon="x" onPress={() => void run('decoder.remove', { capture: capture.id, decoder: d.id })} />

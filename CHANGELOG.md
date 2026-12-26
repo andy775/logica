@@ -120,6 +120,15 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Added
 
+- **A ring capture can start each decoder at a whole packet** instead of where the oldest samples
+  were cut off, which can be in the middle of one. Off by default: "Start at whole packets", under
+  "Keep only the newest part" and afterwards above the capture's decoders; over MCP it is
+  `wholePackets` in `keep`. The samples before the start are kept, shown dimmed and still
+  measured, and each decoder says where it begins and why. On a line without pauses it begins at a
+  whole byte and says so. The command `capture.wholePackets` switches it afterwards too. Captures
+  saved with it open in older versions, which decode from the cut as before. An agent's session
+  summary and `logica inspect` say where each decoder starts. (#384, #385, #386, #387)
+
 - **Logica's DLA firmware keeps the first failure of its USB 3 link** and gives it to the bench
   program over the control endpoint, which can work when the analyser answers no command.
   `dla_fw usb3 failure` says in words what the firmware and the USB block each believed at that
@@ -430,6 +439,13 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   (#88)
 
 ### Fixed
+
+- **A capture that could not start says so.** `capture.start` with `wait` returned success with no
+  capture when the device failed before its first data, for example because it was busy with
+  another capture; a client had to notice the missing capture and got no reason. It now fails
+  with the device's reason ("The capture did not start on …"). `wait: false` is unchanged: the
+  window and the event stream report the failure as before. The MCP `capture` tool fails too,
+  and says that nothing was recorded, instead of reporting "Captured". (#281)
 
 - **The decoded table no longer shows frames twice or skips some** when a decoder decodes again
   while a next page is being read, and it stays as long as it was instead of going back to its

@@ -517,11 +517,18 @@ fn save_ring_capture(path: &str) -> u64 {
     let id = run(
         e,
         "capture.start",
-        serde_json::json!({ "device": device, "wait": false, "keep": { "seconds": 0.5 } }),
+        serde_json::json!({ "device": device, "wait": false, "keep": { "seconds": 0.5, "wholePackets": true } }),
     )["id"]
         .as_str()
         .unwrap()
         .to_string();
+    // it is there from its first data on
+    while run(e, "session.get", serde_json::json!({}))["captures"][0].is_null() {
+        e.poll();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let uart = serde_json::json!({ "capture": id, "protocol": "uart", "roles": { "data": 0 }, "settings": { "baud": 115200 } });
+    run(e, "decoder.add", uart);
     let began = std::time::Instant::now();
     loop {
         e.poll();
@@ -545,9 +552,12 @@ fn inspect_and_convert_keep_where_a_ring_capture_begins() {
     let (code, out, err) = logica(&["inspect", &ring]);
     assert_eq!(code, EXIT_OK, "{err}");
     assert!(out.contains("Kept       from sample ") && out.contains("a ring capture"), "{out}");
+    assert!(out.contains("Its start  sample ") && out.contains(": Starts at "), "{out}");
     let (_, out, _) = logica(&["inspect", "--json", &ring]);
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["firstSample"], first);
+    let start = v["decoders"][0]["start"].clone();
+    assert!(start["at"].as_u64() >= Some(first), "{start}");
 
     // converting keeps the sample numbers and where the kept part begins
     let copy = s.file("copy.lacap");
@@ -555,6 +565,7 @@ fn inspect_and_convert_keep_where_a_ring_capture_begins() {
     assert_eq!(code, EXIT_OK, "{err}");
     let (_, out, _) = logica(&["inspect", "--json", &copy]);
     let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["decoders"][0]["start"], start);
     assert_eq!(
         (v["firstSample"].as_u64(), v["sampleCount"].as_u64()),
         (Some(first), Some(12 * (1 << 24) + 999))

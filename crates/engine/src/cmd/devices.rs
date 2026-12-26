@@ -348,6 +348,10 @@ pub struct CaptureStartIn {
 pub struct CaptureKeep {
     pub seconds: Option<f64>,
     pub megabytes: Option<u64>,
+    /// Start each decoder at its first whole packet in the kept part instead of at the cut, which
+    /// can fall in the middle of one (default off). The samples before it are kept, and each
+    /// decoder's `start` says where it begins and why.
+    pub whole_packets: Option<bool>,
 }
 
 impl CaptureKeep {
@@ -603,7 +607,12 @@ pub(crate) fn start(e: &mut Engine, ctx: &Ctx, i: CaptureStartIn) -> Result<Done
     let wait = i.wait.unwrap_or(true);
     let mut capture = None;
     if wait {
-        e.finish_running(running);
+        if let Some(why) = e.finish_running(running) {
+            return Err(err(
+                ErrorCode::Failed,
+                format!("The capture did not start on {}: {}", ids.join(" and "), why.trim()),
+            ));
+        }
         capture = e.captures.get(&id).map(|c| CaptureSummary::of(&id, c));
     } else {
         e.running.push(running);

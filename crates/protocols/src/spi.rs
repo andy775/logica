@@ -47,6 +47,8 @@ pub struct SpiMachine {
     // with chip select
     cs_next: u64,
     window_start: Option<Sample>,
+    /// Whether chip select was seen to become active there (it may be active from the start).
+    window_seen: bool,
     // without chip select
     typical: Option<u64>,
     burst_first: u64,
@@ -81,6 +83,7 @@ impl SpiMachine {
             stats_lists,
             cs_next: 0,
             window_start: cs.and_then(|(_, level)| (level == cs_active).then_some(start)),
+            window_seen: false,
             typical: None,
             burst_first: 0,
             scan: 0,
@@ -88,8 +91,15 @@ impl SpiMachine {
         }
     }
 
-    /// Decodes one frame: the sampling clock edges `s` inside `[w0, w1]`.
-    fn frame(&mut self, ed: &Edges, w0: Sample, w1: Sample, s: &[Sample], out: &mut Out) -> Res<()> {
+    /// Decodes one frame: the sampling clock edges `s` inside `[w0, w1]`. `whole` when `w0` is
+    /// surely where it begins.
+    fn frame(
+        &mut self,
+        ed: &Edges,
+        (w0, w1, whole): (Sample, Sample, bool),
+        s: &[Sample],
+        out: &mut Out,
+    ) -> Res<()> {
         let word = self.word as usize;
         // read everything first
         let mut words: Vec<Vec<(u64, u32)>> = Vec::with_capacity(self.lines.len());
@@ -119,9 +129,13 @@ impl SpiMachine {
         if s.is_empty() {
             return Ok(());
         }
+        if whole {
+            out.start_point(w0, true);
+        }
         out.open_packet(w0, if self.cs.is_some() { "Chip-select frame" } else { "Clock burst" });
         let spacing = if s.len() > 1 { (s[s.len() - 1] - s[0]) as f64 / (s.len() - 1) as f64 } else { 4.0 };
         for (wi, j) in (0..).zip((0..).step_by(word).take_while(|j| j + word <= s.len())) {
+            out.start_point(s[j], false);
             let start = if j == 0 {
                 (w0 as f64).max(s[0] as f64 - spacing / 2.0)
             } else {
@@ -227,6 +241,7 @@ impl SpiMachine {
             let Some(e) = ed.edge(cs, self.cs_next)? else { return Ok(false) };
             if ed.level_after(cs, self.cs_next) == self.cs_active {
                 self.window_start = Some(e);
+                self.window_seen = true;
             }
             self.cs_next += 1;
             return Ok(true);
@@ -237,7 +252,7 @@ impl SpiMachine {
         // sample where chip select ends still belongs to the frame
         ed.level_at(0, w1)?;
         let s = self.sampling_edges(ed, w0, w1)?;
-        self.frame(ed, w0, w1, &s, out)?;
+        self.frame(ed, (w0, w1, self.window_seen), &s, out)?;
         self.window_start = None;
         if closing.is_none() {
             return Ok(false);
@@ -285,7 +300,9 @@ impl SpiMachine {
         let w0 = first.saturating_sub(typical).max(self.start);
         let w1 = last + typical;
         let s = self.sampling_edges(ed, first, last)?;
-        self.frame(ed, w0, w1, &s, out)?;
+        // the first burst may have begun before the decode did
+        let whole = self.burst_first > 0 || first - self.start > limit;
+        self.frame(ed, (w0, w1, whole), &s, out)?;
         self.burst_first = self.scan + 1;
         ed.release_index(0, self.burst_first);
         ed.release_before(last + 1);

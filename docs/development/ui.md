@@ -231,6 +231,12 @@ command exists for agents and the command line too (ADR 0001).
   in a notice with the engine's sentence (`capture.limit`, ADR 0018).
 - A Stream capture "until I stop it" can "keep only the newest part": the seconds to keep go to
   `capture.start` as `keep`, and a note says that older samples are dropped while it runs.
+- Under it, "Start at whole packets" (off at first, #378): each decoder begins at its first whole
+  packet after the cut instead of in the middle of one. The Decoders panel of such a capture has
+  the same switch, so it can be changed afterwards. While it is on, the time scale has a "Cut"
+  flag where the kept part begins, and each channel is dimmed up to where the first decoder that
+  reads it starts (without a decoder up to the cut). The decoder's view says why it starts there; a start that is not
+  certain is marked in the list too. The waveform's description says both to a screen reader.
 - Work that takes time (opening a file, saving, decoding, searching) is said in a card at the
   top of the window once it runs longer than 0.4 s, with the time it has run from 3 s on; a
   waveform says "Reading the waveform…" until its first data is drawn. A notice that

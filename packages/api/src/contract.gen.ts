@@ -224,6 +224,7 @@ inputs: {
 "capture.rename": CaptureRenameIn
 "capture.start": CaptureStartIn
 "capture.stop": DeviceRef
+"capture.wholePackets": WholePacketsIn
 "channel.colour": ChannelColourIn
 "channel.group": ChannelGroupIn
 "channel.hide": ChannelHideIn
@@ -279,6 +280,7 @@ outputs: {
 "capture.rename": Nothing
 "capture.start": CaptureStartOut
 "capture.stop": Nothing
+"capture.wholePackets": Nothing
 "channel.colour": Nothing
 "channel.group": Nothing
 "channel.hide": Nothing
@@ -529,12 +531,25 @@ with?: (string[] | null)
 export interface CaptureKeep {
 megabytes?: (number | null)
 seconds?: (number | null)
+/**
+ * Start each decoder at its first whole packet in the kept part instead of at the cut, which
+ * can fall in the middle of one (default off). The samples before it are kept, and each
+ * decoder's `start` says where it begins and why.
+ */
+wholePackets?: (boolean | null)
 }
 export interface DeviceRef {
 /**
  * A device id from device.list, such as "vla/127.0.0.1:7171".
  */
 device: string
+}
+export interface WholePacketsIn {
+capture: string
+/**
+ * Whether each decoder starts at its first whole packet instead of at the cut.
+ */
+on: boolean
 }
 export interface ChannelColourIn {
 capture: string
@@ -1628,6 +1643,12 @@ trigger?: (number | null)
  */
 unsaved: boolean
 view: View
+/**
+ * Whether a ring capture starts each decoder at its first whole packet instead of at the cut
+ * (`decoders[].start` says where, once it has ended); absent when it is no ring capture or
+ * dropped nothing.
+ */
+wholePackets?: (boolean | null)
 }
 export interface ChannelEntry {
 colour?: (string | null)
@@ -1663,6 +1684,11 @@ protocol?: number
 stuffing?: number
 timing?: number
 }
+/**
+ * Where it begins and why, in a ring capture that starts its decoders at whole packets
+ * (`wholePackets`); absent when it begins where the kept part does.
+ */
+start?: (DecoderStart | null)
 }
 /**
  * A decoder's configuration: what `decoder.add` takes and an undo restores.
@@ -1690,6 +1716,21 @@ roles: {
 settings: {
 [k: string]: SettingValue
 }
+}
+/**
+ * Where a decoder begins in a ring capture that starts its decoders at whole packets.
+ */
+export interface DecoderStart {
+/**
+ * The first sample it reads. Its channels keep their samples before it, which it leaves out.
+ */
+at: number
+because: string
+/**
+ * Whether a packet surely begins there; otherwise its first bytes or its first packet can be
+ * wrong, and `because` says why.
+ */
+certain: boolean
 }
 /**
  * A capture the engine ended before memory or disk ran out: which limit, and why as a sentence.

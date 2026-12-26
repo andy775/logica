@@ -1,6 +1,8 @@
 //! A ring capture says the same before and after it is saved and opened again (issue #230): every
 //! decoder, stacked decoder and virtual analog channel holds what decoding the kept samples alone
-//! gives, wherever the cut fell in the traffic, and nothing that began before the cut.
+//! gives, wherever the cut fell in the traffic, and nothing that began before the cut. With
+//! `keep.wholePackets` (issue #378) every decoder begins at its first whole packet there instead,
+//! where it says what a decode that never lost anything says, and that too survives the file.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -348,11 +350,91 @@ fn same(a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>, what: &str) {
     }
 }
 
+/// Where the decoders of a ring that starts them at whole packets began, over all cases.
+#[derive(Default)]
+struct Starts {
+    /// At a packet, by protocol.
+    whole: BTreeMap<String, usize>,
+    /// At a byte or beside the point of other settings, by protocol.
+    unsure: BTreeMap<String, usize>,
+    /// At the cut, as nothing was found, by protocol.
+    at_cut: BTreeMap<String, usize>,
+}
+
+/// A decoder began at `start` in the kept part of `g`: from there on it says what a decode of the
+/// whole signal says, and it passed over no packet that is whole.
+fn check_start(g: &GenCapture, d: &Decode, first: Sample, start: &Value, frames: &[Frame], n: &mut Starts) {
+    let (at, certain) = (start["at"].as_u64().unwrap(), start["certain"].as_bool().unwrap());
+    let because = start["because"].as_str().unwrap();
+    let last = first + (g.sample_count - first) / 10;
+    let what = format!("{} from {at}, cut at {first}: {because}", d.protocol);
+    assert!((first..=last).contains(&at), "{what}");
+    let all = kept_alone(g, 0, d);
+    // JTAG's point is a reset, not a packet; a CAN frame needs its idle time before it
+    let packets = !matches!(d.protocol.as_str(), "jtag" | "i2s" | "pwm");
+    if because.starts_with("Starts at the cut") {
+        assert!(!certain && at == first, "{what}");
+        let missed = all.packets.iter().find(|p| p.start > first + 1000 && p.start <= last);
+        assert!(!packets || missed.is_none(), "{what}, but {missed:?} was there");
+        *n.at_cut.entry(d.protocol.clone()).or_default() += 1;
+        return;
+    }
+    *if certain { &mut n.whole } else { &mut n.unsure }.entry(d.protocol.clone()).or_default() += 1;
+    let list = |f: &[Frame]| -> Vec<_> {
+        f.iter().filter(|f| f.start > at).map(|f| (f.start, f.label.clone(), f.lane)).collect()
+    };
+    let (now, whole) = (list(frames), list(&all.frames));
+    let differs = (0..now.len().max(whole.len())).find(|&i| now.get(i) != whole.get(i));
+    assert!(
+        differs.is_none(),
+        "{what}: {:?}, not {:?}",
+        differs.map(|i| now.get(i)),
+        differs.map(|i| whole.get(i))
+    );
+    if certain && packets {
+        let missed = all.packets.iter().find(|p| p.start > first + 1000 && p.start < at);
+        assert!(missed.is_none(), "{what}, but {missed:?} was whole");
+    }
+}
+
+static RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// A decoder's id, and that of the one stacked on it.
+type Ids = (String, Option<String>);
+
+/// A finished ring capture: its engine, working folder and id, and the decoders that followed it.
+struct Ring {
+    e: Engine,
+    dir: std::path::PathBuf,
+    id: String,
+    live: Vec<Ids>,
+}
+
+impl Drop for Ring {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+fn add_to(e: &mut Engine, id: &str, d: &Decode) -> Ids {
+    let input = json!({ "capture": id, "protocol": d.protocol, "roles": d.roles, "settings": d.settings });
+    let wires = run(e, "decoder.add", input)["decoder"]["id"].as_str().unwrap().to_string();
+    let stacked = d.stacked.map(|p| {
+        let o = run(e, "decoder.add", json!({ "capture": id, "protocol": p, "input": wires }));
+        o["decoder"]["id"].as_str().unwrap().to_string()
+    });
+    (wires, stacked)
+}
+
 /// Captures `g` with a ring that keeps about `keep` samples, its decoders there from the start,
-/// in pieces of `piece` samples. Then: what it holds is what the kept samples alone decode to, a
-/// decoder added now says the same, and so does the capture saved and opened again.
-fn check(t: &Traffic, g: GenCapture, keep: Sample, piece: Sample, what: &str) {
-    let dir = std::env::temp_dir().join(format!("logica-ring-reopen-{}-{}", t.name, std::process::id()));
+/// in pieces of `piece` samples; `whole` when they are to begin at whole packets.
+fn ring(t: &Traffic, g: GenCapture, keep: Sample, piece: Sample, whole: bool, what: &str) -> Ring {
+    let dir = std::env::temp_dir().join(format!(
+        "logica-ring-reopen-{}-{}-{}",
+        t.name,
+        std::process::id(),
+        RUNS.fetch_add(1, Ordering::SeqCst)
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     let mut e =
         Engine::new(EngineConfig { synthetic: true, data_dir: Some(dir.clone()), ..EngineConfig::default() });
@@ -365,7 +447,10 @@ fn check(t: &Traffic, g: GenCapture, keep: Sample, piece: Sample, what: &str) {
     run(&mut e, "device.configure", json!({ "device": PLAYER, "config": config }));
     #[allow(clippy::cast_precision_loss)]
     let seconds = keep as f64 / g.rate;
-    let start = json!({ "device": PLAYER, "wait": false, "keep": { "seconds": seconds } });
+    let mut start = json!({ "device": PLAYER, "wait": false, "keep": { "seconds": seconds } });
+    if whole {
+        start["keep"]["wholePackets"] = json!(true);
+    }
     let id = run(&mut e, "capture.start", start)["id"].as_str().unwrap().to_string();
     let began = Instant::now();
     let held = |e: &mut Engine| {
@@ -378,17 +463,7 @@ fn check(t: &Traffic, g: GenCapture, keep: Sample, piece: Sample, what: &str) {
         e.poll();
     }
 
-    let add = |e: &mut Engine, d: &Decode| {
-        let input =
-            json!({ "capture": id, "protocol": d.protocol, "roles": d.roles, "settings": d.settings });
-        let wires = run(e, "decoder.add", input)["decoder"]["id"].as_str().unwrap().to_string();
-        let stacked = d.stacked.map(|p| {
-            let o = run(e, "decoder.add", json!({ "capture": id, "protocol": p, "input": wires }));
-            o["decoder"]["id"].as_str().unwrap().to_string()
-        });
-        (wires, stacked)
-    };
-    let live: Vec<_> = t.decoders.iter().map(|d| add(&mut e, d)).collect();
+    let live: Vec<_> = t.decoders.iter().map(|d| add_to(&mut e, &id, d)).collect();
     let mut analog = Vec::new();
     for a in &t.analog {
         let mut a = a.clone();
@@ -428,20 +503,46 @@ fn check(t: &Traffic, g: GenCapture, keep: Sample, piece: Sample, what: &str) {
         assert!(began.elapsed() < Duration::from_secs(60), "{what}: the capture did not end");
         e.poll();
     }
+    Ring { e, dir, id, live }
+}
 
-    let before = derived(&mut e, &id);
+/// A capture of `g` by a [`ring`]; `starts` when its decoders are to begin at whole packets: what
+/// it holds is what the kept samples alone decode to, a decoder added now says the same, and so
+/// does the capture saved and opened again.
+fn check(
+    t: &Traffic,
+    g: GenCapture,
+    keep: Sample,
+    piece: Sample,
+    mut starts: Option<&mut Starts>,
+    what: &str,
+) {
+    let mut r = ring(t, g.clone(), keep, piece, starts.is_some(), what);
+    let (e, id, live, dir) = (&mut r.e, r.id.clone(), r.live.clone(), r.dir.clone());
+    let before = derived(e, &id);
     let first = before["first"].as_u64().unwrap();
     for (d, _) in &live {
         assert_ne!(before[&format!("{d} frames")], json!([]), "{what}: {d} decoded nothing");
     }
     assert_eq!(first, (g.sample_count - keep) / C * C, "{what}");
 
-    // the kept samples alone
-    for (d, (wires, _)) in t.decoders.iter().zip(&live) {
-        let r = kept_alone(&g, first, d);
+    // the kept samples alone, from where the decoder begins
+    let c = summary(e, &id);
+    assert_eq!(c["wholePackets"], json!(starts.is_some()), "{what}");
+    let of = |id: &str| c["decoders"].as_array().unwrap().iter().find(|d| d["id"] == id).unwrap().clone();
+    for (d, (wires, stacked)) in t.decoders.iter().zip(&live) {
+        let start = of(wires)["start"].clone();
+        assert_eq!(start.is_null(), starts.is_none(), "{what}: {wires} {start}");
+        if let Some(n) = &mut starts {
+            check_start(&g, d, first, &start, &decoded(e, &id, wires).0, n);
+        }
+        if let Some(s) = stacked {
+            assert_eq!(of(s)["start"]["at"], start["at"], "{what}: {s} starts where {wires} does");
+        }
+        let r = kept_alone(&g, start["at"].as_u64().unwrap_or(first), d);
         let of = |f, p| BTreeMap::from([("frames".to_string(), f), ("packets".to_string(), p)]);
         let (alone, now) = (of(json!(r.frames), json!(r.packets)), {
-            let (frames, packets) = decoded(&mut e, &id, wires);
+            let (frames, packets) = decoded(e, &id, wires);
             of(json!(frames), json!(packets))
         });
         same(&alone, &now, &format!("{what}: {wires}, kept part alone and live"));
@@ -449,21 +550,167 @@ fn check(t: &Traffic, g: GenCapture, keep: Sample, piece: Sample, what: &str) {
 
     // saved and opened again
     let path = dir.join("ring.lacap");
-    run(&mut e, "file.save", json!({ "capture": id, "path": path }));
-    let opened =
-        run(&mut e, "file.open", json!({ "path": path }))["capture"]["id"].as_str().unwrap().to_string();
-    same(&before, &derived(&mut e, &opened), &format!("{what}: live and reopened"));
+    run(e, "file.save", json!({ "capture": id, "path": path }));
+    let opened = run(e, "file.open", json!({ "path": path }))["capture"]["id"].as_str().unwrap().to_string();
+    same(&before, &derived(e, &opened), &format!("{what}: live and reopened"));
 
     // a decoder added after the capture ended
     for (d, (wires, stacked)) in t.decoders.iter().zip(&live) {
-        let (w, s) = add(&mut e, d);
+        let (w, s) = add_to(e, &id, d);
         for (old, new) in std::iter::once((wires, &w)).chain(stacked.iter().zip(&s)) {
-            let new = decoded(&mut e, &id, new);
-            assert_eq!(decoded(&mut e, &id, old), new, "{what}: {old} and one added later");
+            let new = decoded(e, &id, new);
+            assert_eq!(decoded(e, &id, old), new, "{what}: {old} and one added later");
         }
+        let c = summary(e, &id);
+        let start = |id: &str| {
+            c["decoders"].as_array().unwrap().iter().find(|d| d["id"] == id).unwrap()["start"].clone()
+        };
+        assert_eq!(start(wires), start(&w), "{what}");
     }
-    drop(e);
-    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A UART line every 100,000 samples, in a capture of 40 million.
+fn lines() -> (Traffic, GenCapture) {
+    let rate = 1e6;
+    let mut lane = Lane::high(rate);
+    uart_send(&mut lane, 1e-3, &text_bytes("a line\n"), UartOptions::baud(1e4));
+    let burst = make_capture("lines", rate, 10e-3, vec![(0, "TX", lane)]);
+    let starts: Vec<Sample> = (0..400).map(|k| 1000 + k * 100_000).collect();
+    let g = repeated(&burst, &starts, 40_000_000);
+    let decoders = vec![decode("uart", &[("data", 0)], json!({ "baud": 1e4 }), None)];
+    (Traffic { name: "lines", burst, decoders, analog: Vec::new() }, g)
+}
+
+#[test]
+fn a_ring_that_dropped_nothing_has_no_starts() {
+    let (t, g) = lines();
+    let mut r = ring(&t, g, 50_000_000, 10_000_000, true, "nothing dropped");
+    let c = summary(&mut r.e, &r.id);
+    assert_eq!((&c["firstSample"], &c["wholePackets"]), (&Value::Null, &Value::Null));
+    assert_eq!(c["decoders"][0]["start"], Value::Null);
+}
+
+#[test]
+fn a_decoder_says_why_it_starts_where_it_does() {
+    let (t, g) = lines();
+    let mut r = ring(&t, g, 20_000_000, 10_000_000, true, "lines");
+    let start = |e: &mut Engine, d: &str| {
+        let c = summary(e, &r.id);
+        let of = c["decoders"].as_array().unwrap().iter().find(|x| x["id"] == d).unwrap();
+        (
+            of["start"]["at"].as_u64().unwrap() - C,
+            of["start"]["certain"] == true,
+            of["start"]["because"].clone(),
+        )
+    };
+    let id = &r.live[0].0;
+    // the lines start at 2,000 + k * 100,000 samples
+    let at = 16_802_000 - C;
+    let first = "Starts at the first whole packet, 24.78 ms after the cut.";
+    assert_eq!(start(&mut r.e, id), (at, true, json!(first)));
+
+    // other settings: the same place, which is a packet's start only for the ones it had
+    let ask = |s: Value| json!({ "capture": r.id, "decoder": id, "settings": s });
+    run(&mut r.e, "decoder.update", ask(json!({ "baud": 4800 })));
+    let (now, certain, because) = start(&mut r.e, id);
+    assert!(now == at && !certain && because.as_str().unwrap().contains("other settings"), "{because}");
+    run(&mut r.e, "history.undo", json!({}));
+    assert_eq!(start(&mut r.e, id), (at, true, json!(first)));
+
+    // one that was not there while it ran
+    let input = json!({ "capture": r.id, "protocol": "dmx512", "roles": { "data": 0 } });
+    let added = run(&mut r.e, "decoder.add", input)["decoder"]["id"].as_str().unwrap().to_string();
+    let (now, certain, because) = start(&mut r.e, &added);
+    assert!(now == 0 && !certain && because.as_str().unwrap().contains("did not follow"), "{because}");
+
+    // removed and brought back
+    run(&mut r.e, "decoder.remove", json!({ "capture": r.id, "decoder": id }));
+    run(&mut r.e, "history.undo", json!({}));
+    assert_eq!(start(&mut r.e, id), (at, true, json!(first)));
+}
+
+#[test]
+fn switched_after_the_capture_it_is_as_if_it_was_captured_so() {
+    let t = buses();
+    let g = repeated(&t.burst, &[100, C - 3000, C + C / 2, 2 * C + 900], 40_000_000);
+    let made = |whole| ring(&t, g.clone(), 20_000_000, 7_000_000, whole, "switched");
+    let (mut off, mut on) = (made(false), made(true));
+    let (at_cut, at_packets) = (derived(&mut off.e, &off.id), derived(&mut on.e, &on.id));
+    assert_ne!(at_cut, at_packets);
+    let switch = |r: &mut Ring, to: bool| {
+        run(&mut r.e, "capture.wholePackets", json!({ "capture": r.id, "on": to }));
+    };
+    switch(&mut off, true);
+    same(&derived(&mut off.e, &off.id), &at_packets, "switched");
+    switch(&mut off, true);
+    same(&derived(&mut off.e, &off.id), &at_packets, "on already");
+    run(&mut off.e, "history.undo", json!({}));
+    run(&mut off.e, "history.undo", json!({}));
+    same(&derived(&mut off.e, &off.id), &at_cut, "undone");
+    switch(&mut on, false);
+    same(&derived(&mut on.e, &on.id), &at_cut, "switched");
+
+    // saved while off, it can still be switched on
+    let path = on.dir.join("off.lacap");
+    run(&mut on.e, "file.save", json!({ "capture": on.id, "path": path }));
+    let id =
+        run(&mut on.e, "file.open", json!({ "path": path }))["capture"]["id"].as_str().unwrap().to_string();
+    same(&derived(&mut on.e, &id), &at_cut, "switched");
+    run(&mut on.e, "capture.wholePackets", json!({ "capture": id, "on": true }));
+    same(&derived(&mut on.e, &id), &at_packets, "switched");
+}
+
+#[test]
+fn a_capture_without_a_cut_cannot_be_switched() {
+    let (t, g) = lines();
+    let mut r = ring(&t, g, 50_000_000, 10_000_000, true, "no cut");
+    let input = json!({ "capture": r.id, "on": true });
+    let ask = Invocation { command: "capture.wholePackets".into(), input };
+    let said = r.e.execute(&Actor::User, &ask).unwrap_err();
+    assert!(said.message.contains("already start where it begins"), "{}", said.message);
+}
+
+/// What v0.2.0 reads of the saved session: it ignores what it does not know, as its structs did.
+#[derive(serde::Deserialize)]
+struct SessionOfV020 {
+    decoders: BTreeMap<String, Value>,
+    markers: Vec<Value>,
+    groups: BTreeMap<String, Vec<u32>>,
+    hidden: Vec<u32>,
+}
+
+#[test]
+fn a_file_without_starts_or_with_impossible_ones_opens() {
+    let (t, g) = lines();
+    let mut r = ring(&t, g, 20_000_000, 10_000_000, true, "file");
+    let path = r.dir.join("ring.lacap");
+    run(&mut r.e, "file.save", json!({ "capture": r.id, "path": path }));
+    let file = || Arc::new(logica_formats::fs::StdFile::open(&path).unwrap());
+    let saved = logica_core::lacap::open(file(), 1 << 20).unwrap();
+    let old: SessionOfV020 = serde_json::from_value(saved.session.clone()).unwrap();
+    assert_eq!((old.decoders.len(), old.markers.len(), old.groups.len(), old.hidden.len()), (1, 0, 0, 0));
+
+    let mut open = |change: &dyn Fn(&mut Value)| {
+        let mut session = saved.session.clone();
+        change(&mut session);
+        let other = r.dir.join("changed.lacap");
+        let to = logica_formats::fs::StdFile::create(&other).unwrap();
+        logica_core::lacap::save_as(&saved.store, &saved.meta, &session, &to).unwrap();
+        run(&mut r.e, "file.open", json!({ "path": other }))["capture"].clone()
+    };
+    let as_saved = open(&|_| {});
+    assert_eq!(
+        (&as_saved["wholePackets"], &as_saved["decoders"][0]["start"]["certain"]),
+        (&json!(true), &json!(true))
+    );
+    // written before the option existed: from the cut, and there is nothing to switch
+    let before = open(&|s| _ = s.as_object_mut().unwrap().remove("wholePackets").unwrap());
+    assert_eq!((&before["wholePackets"], &before["decoders"][0]["start"]), (&Value::Null, &Value::Null));
+    for at in [0, C - 1, 40_000_000, u64::MAX] {
+        let c = open(&|s| s["wholePackets"]["starts"][0]["at"] = json!(at));
+        let start = &c["decoders"][0]["start"];
+        assert_eq!((&start["at"], &start["certain"]), (&json!(C), &json!(false)), "a start at {at}");
+    }
 }
 
 /// Where in a burst the cut falls: in its first packet, exactly at its first and last edges and a
@@ -478,7 +725,7 @@ fn cuts(burst: &GenCapture, rng: &mut Rng) -> Vec<Sample> {
     vec![a - 1, a, a + 1, b - 1, b, b + 1, on, a + any(b - a), a + any(b - a), a + any(b - a)]
 }
 
-fn check_all(t: &Traffic, seed: u64) {
+fn check_all(t: &Traffic, seed: u64, found: &mut Starts) {
     let mut rng = Rng(seed);
     for cut in cuts(&t.burst, &mut rng) {
         // traffic across every chunk start, cut at the same place, and some in between
@@ -490,20 +737,33 @@ fn check_all(t: &Traffic, seed: u64) {
         let keep = C + rng.below(2 * C);
         let piece = if rng.below(2) == 0 { C } else { C / 4 + rng.below(2 * C) };
         let g = repeated(&t.burst, &starts, samples);
-        check(t, g, keep, piece, &format!("{}, cut at {cut}, seed {seed}", t.name));
+        let what = format!("{}, cut at {cut}, seed {seed}", t.name);
+        check(t, g.clone(), keep, piece, None, &what);
+        check(t, g, keep, piece, Some(found), &format!("{what}, at whole packets"));
     }
 }
 
 #[test]
 fn uart_spi_i2c_and_the_decoders_on_them_say_the_same_live_and_reopened() {
+    let mut n = Starts::default();
     for seed in 1..=3 {
-        check_all(&buses(), seed);
+        check_all(&buses(), seed, &mut n);
     }
+    // the endless UART begins at a byte, never at a packet; the cut after the last packet finds none
+    for p in ["uart", "spi", "i2c"] {
+        assert!(n.whole[p] > 0 && n.at_cut[p] > 0, "{p}: {:?}, {:?}", n.whole, n.at_cut);
+    }
+    assert!(n.unsure["uart"] > 0, "{:?}", n.unsure);
 }
 
 #[test]
 fn every_other_protocol_says_the_same_live_and_reopened() {
+    let mut n = Starts::default();
     for (t, seed) in examples().iter().zip(10..) {
-        check_all(t, seed);
+        check_all(t, seed, &mut n);
     }
+    for p in ["ir-nec", "dht", "onewire", "ws2812", "can", "i2s", "swd", "jtag", "pwm"] {
+        assert!(n.whole.get(p).is_some_and(|&k| k > 0), "{p}: {:?}, {:?}", n.whole, n.at_cut);
+    }
+    println!("at a packet {:?}\nunsure {:?}\nat the cut {:?}", n.whole, n.unsure, n.at_cut);
 }

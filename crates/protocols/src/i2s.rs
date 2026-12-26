@@ -64,6 +64,8 @@ struct I2sMachine {
     next: u64,
     /// Word select at the previous rising clock edge.
     prev_ws: Option<Level>,
+    /// The previous rising clock edge.
+    prev_rise: Sample,
     /// Side of the next word and the clocks still to wait before it starts.
     pending: Option<(Side, u32)>,
     word: Option<Word>,
@@ -85,6 +87,7 @@ impl I2sMachine {
             opened: false,
             next: 0,
             prev_ws: None,
+            prev_rise: start,
             pending: None,
             word: None,
             samples: 0,
@@ -134,9 +137,12 @@ impl I2sMachine {
             if self.prev_ws.is_some() {
                 let side = if ws == self.left_level { Side::Left } else { Side::Right };
                 self.pending = Some((side, self.delay));
+                // a new decoder must see word select before it changes
+                out.start_point(self.prev_rise, true);
             }
             self.prev_ws = Some(ws);
         }
+        self.prev_rise = t;
         match self.pending {
             Some((side, 0)) => {
                 self.finish_word(t, out);
