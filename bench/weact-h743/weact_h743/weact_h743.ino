@@ -80,6 +80,12 @@
 //                                         1/240 us, 20 to 16777215 (timed.h)
 //   PLAY TIMED [LOOP] -> OK PLAY TIMED ...  sends them, once or again and again
 //   PLAY STOP, PLAY STATUS                as for PAT
+//   PULSE <period> <high> [<high>] [ONCE] -> OK PULSE ...  pulses by the timers on IN21, IN22, IN30 and IN31,
+//                                         in ticks of 1/240 us; the second length is for IN22 and IN31
+//   PULSE STOP, PULSE STATUS -> OK ...
+//   FAST LOAD <steps> -> as PLAY LOAD: 64 to 4092 steps for IN3, 6, 10, 20, 21, 22, 26 and 27
+//   FAST <steps/s> [COUNT] -> OK FAST ... sends them, or a count, again and again at 2 to 133 million a second
+//   FAST STOP, FAST STATUS -> OK ...
 //   PWM             -> OK PWM P0 ...      what the four PWM inputs carry: frequency and duty, or
 //                                         no signal and its level
 //   EDGES [0-3]     -> OK EDGES <n>       how sharp the outputs switch, 0 (soft) after a reset
@@ -131,6 +137,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "fast_out.h"
 #include "level.h"
 #include "loader.h"
 #include "pattern.h"
@@ -628,6 +635,11 @@ void streams_stop() {
 }
 
 void pattern_stop() {
+  if (fast::sends != fast::Sends::Nothing) {
+    fast::stop();
+    levels = 0;
+    write_levels();
+  }
   if (!pattern_on) return;
   streams_stop();
   levels = 0;
@@ -1046,6 +1058,13 @@ void describe(const char* busy = nullptr) {
     noInterrupts();
     state.late = sent_by_dma_alone() ? most_missed() : late;
     interrupts();
+  }
+  if (fast::sends != fast::Sends::Nothing) {
+    const bool pulses = fast::sends == fast::Sends::Pulses;
+    state.running = true;
+    state.pattern = pulses ? "pulse" : "fast";
+    state.step_hz = pulses ? timer_clock() / fast::pulse.period : fast::step_hz;
+    state.late = pulses ? 0 : fast::too_late;
   }
   state.driven = driven;
   if (!driven && static_cast<int32_t>(notice_until_ms - millis()) > 0) {
@@ -1545,6 +1564,139 @@ bool play_block_came(Received got, uint32_t done, uint32_t steps) {
   return false;
 }
 
+// ---- pulses and steps too fast for the DMA ---------------------------------------------------------------------
+
+void command_pulse(const char* rest) {
+  const fast::Pulse wanted = fast::parse_pulse(rest);
+  const bool on = fast::sends == fast::Sends::Pulses;
+  if (wanted.ask == fast::PulseAsk::Status) {
+    if (!on) {
+      reply("OK PULSE off");
+    } else {
+      const bool done = fast::pulse.once && !(TIM15->CR1 & TIM_CR1_CEN) && !(TIM12->CR1 & TIM_CR1_CEN);
+      reply("OK PULSE %s period %lu, high %lu and %lu ticks on %08lx", done ? "done" : "on",
+            static_cast<unsigned long>(fast::pulse.period), static_cast<unsigned long>(fast::pulse.high[0]),
+            static_cast<unsigned long>(fast::pulse.high[1]), static_cast<unsigned long>(fast::taken));
+    }
+    return;
+  }
+  if (wanted.ask == fast::PulseAsk::Stop) {
+    if (on) pattern_stop();
+    reply("OK");
+    return;
+  }
+  if (wanted.ask == fast::PulseAsk::Wrong) {
+    reply("ERR PULSE needs a period of 2 to 65536 ticks of 1/240 us and how many of them are high, for IN22 and "
+          "IN31 maybe another number, and maybe ONCE; or STOP or STATUS");
+    return;
+  }
+  if (!(driven & fast::PULSE_INPUTS)) {
+    reply("ERR PULSE drives IN21, IN22, IN30 and IN31, those of them OUT named, and it named none");
+    return;
+  }
+  if (fast::shortest(wanted) < fast::SHORTEST[edges]) {
+    reply("ERR a level of %lu ticks does not leave the pin at EDGES %u, which needs %lu; EDGES 1 needs 3, EDGES 2 "
+          "and 3 need 1", static_cast<unsigned long>(fast::shortest(wanted)), edges,
+          static_cast<unsigned long>(fast::SHORTEST[edges]));
+    return;
+  }
+  pattern_stop();
+  levels = 0;
+  write_levels();
+  fast::start_pulses(wanted, driven);
+  reply("OK PULSE period %lu, high %lu and %lu ticks on %08lx, %s", static_cast<unsigned long>(wanted.period),
+        static_cast<unsigned long>(wanted.high[0]), static_cast<unsigned long>(wanted.high[1]),
+        static_cast<unsigned long>(fast::taken), wanted.once ? "once" : "again and again");
+}
+
+void command_fast_load(uint32_t count) {
+  pattern_stop();
+  fast::step_count = 0;
+  describe("Loading");
+  screen::finish();
+  reply("OK FAST READY %u", LOAD_BLOCK);
+  for (uint32_t done = 0; done < count;) {
+    const uint32_t now = min(count - done, static_cast<uint32_t>(LOAD_BLOCK / 4));
+    if (!play_block_came(read_block(now * 4), done, count)) return;
+    for (uint32_t i = 0; i < now; i++) {
+      uint32_t word = 0;
+      memcpy(&word, &block[i * 4], 4);
+      fast::steps[done + i] = fast::packed(word);
+    }
+    done += now;
+    reply("OK BLOCK %lu", static_cast<unsigned long>(done));
+  }
+  fast::step_count = count;
+  reply("OK FAST LOAD %lu steps", static_cast<unsigned long>(count));
+}
+
+void command_fast(const char* rest) {
+  const play::Word first = play::next_word(rest);
+  const play::Word second = play::next_word(rest);
+  const bool more = play::next_word(rest).length > 0;
+  const bool on = fast::sends == fast::Sends::Steps;
+  if (second.length == 0 && play::is(first, "STATUS")) {
+    if (!on) {
+      reply("OK FAST off");
+      return;
+    }
+    const bool right = fast::runs_right();
+    fast::watch();
+    reply("OK FAST on %lu steps at %lu a second on %08lx, %lu times too late%s",
+          static_cast<unsigned long>(fast::step_count), static_cast<unsigned long>(fast::step_hz),
+          static_cast<unsigned long>(fast::taken), static_cast<unsigned long>(fast::too_late),
+          right ? "" : ", and the clock is wrong");
+    return;
+  }
+  if (second.length == 0 && play::is(first, "STOP")) {
+    if (on) pattern_stop();
+    reply("OK");
+    return;
+  }
+  if (play::is(first, "LOAD") && !more) {
+    const uint32_t count = play::number(second);
+    if (fast::right_steps(count)) {
+      command_fast_load(count);
+    } else {
+      reply("ERR FAST LOAD needs a number of steps from 64 to 4092, a multiple of 4");
+    }
+    return;
+  }
+  const uint32_t hz = play::number(first);
+  const bool count = play::is(second, "COUNT");
+  if (more || hz < fast::MIN_HZ || hz > fast::MAX_HZ || (second.length > 0 && !count)) {
+    reply("ERR FAST needs 2000000 to 133333333 steps a second and maybe COUNT; or LOAD <steps>, STOP or STATUS");
+    return;
+  }
+  if (!(driven & fast::FAST_MASK)) {
+    reply("ERR FAST drives IN3, 6, 10, 20, 21, 22, 26 and 27, those of them OUT named, and it named none");
+    return;
+  }
+  const fast::Clock clock = fast::clock_for(hz);
+  if (clock.hz() > fast::FASTEST[edges]) {
+    reply("ERR steps this short get lost at the pin at EDGES %u, which takes %lu a second; EDGES 1 takes "
+          "100000000, EDGES 2 and 3 all", edges, static_cast<unsigned long>(fast::FASTEST[edges]));
+    return;
+  }
+  if (!count && fast::step_count == 0) {
+    reply("ERR nothing is loaded; FAST LOAD first, or COUNT for a count on the eight outputs");
+    return;
+  }
+  pattern_stop();
+  levels = 0;
+  write_levels();
+  if (count) {
+    fast::step_count = fast::MAX_STEPS;
+    for (uint32_t i = 0; i < fast::MAX_STEPS; i++) fast::steps[i] = static_cast<uint8_t>(i);
+  }
+  if (!fast::start_steps(clock, driven)) {
+    reply("ERR the display controller's clock does not run as it should; nothing is sent");
+    return;
+  }
+  reply("OK FAST %lu steps at %lu a second on %08lx, again and again", static_cast<unsigned long>(fast::step_count),
+        static_cast<unsigned long>(fast::step_hz), static_cast<unsigned long>(fast::taken));
+}
+
 void begin_play_load(uint32_t stride, bool with_lengths) {
   pattern_stop();
   play_steps = 0;
@@ -1986,6 +2138,10 @@ void handle(char* text) {
     command_pattern(&save);
   } else if (strcmp(word, "PLAY") == 0) {
     command_play(save);
+  } else if (strcmp(word, "PULSE") == 0) {
+    command_pulse(save);
+  } else if (strcmp(word, "FAST") == 0) {
+    command_fast(save);
   } else if (strcmp(word, "ALL0") == 0) {
     pattern_stop();
     levels = 0;
@@ -2003,6 +2159,8 @@ void handle(char* text) {
     const char* how = strtok_r(nullptr, " \t", &save);
     if (how != nullptr && (how[0] < '0' || how[0] > '3' || how[1] != '\0')) {
       reply("ERR EDGES needs 0 (soft) to 3 (sharp), or nothing to ask");
+    } else if (how != nullptr && fast::sends != fast::Sends::Nothing) {
+      reply("ERR EDGES while PULSE or FAST sends; stop it first, as the shortest level depends on it");
     } else {
       if (how != nullptr) edges = how[0] - '0';
       for (uint8_t n = 0; n < INPUT_COUNT; n++) set_edge(n);
@@ -2078,6 +2236,7 @@ void loop() {
   watch_button();
   pwm_in::step();
   watch_streams();
+  fast::watch();
   static uint32_t described_ms = 0;
   if (millis() - described_ms >= FRAME_MS && screen::ready()) {
     described_ms = millis();
