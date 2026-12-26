@@ -144,6 +144,13 @@ pub(crate) fn open(e: &mut Engine, _: &Ctx, i: FileOpenIn) -> Result<Done, Comma
     meta.id = id.clone();
     meta.title = title.clone();
     e.add_capture(id.clone(), meta, store, Some(path.clone()), backed);
+    // before the decoders, which start by it
+    let c = e.capture_mut(&id)?;
+    let kept = c.store.first_sample()..c.store.sample_count();
+    c.whole_packets = session.whole_packets.filter(|_| kept.start > 0);
+    for s in c.whole_packets.iter_mut().flat_map(|w| &mut w.starts) {
+        s.at = s.at.filter(|at| kept.contains(at));
+    }
     // restore what was saved with the capture: a stacked decoder after the one it reads (one
     // whose decoder is not there fails below, with a note)
     let mut saved = session.decoders;
@@ -262,6 +269,7 @@ pub(crate) fn save(e: &mut Engine, _: &Ctx, i: FileSaveIn) -> Result<Done, Comma
         markers: c.markers.values().cloned().collect(),
         groups: c.groups.clone(),
         hidden: c.hidden.iter().copied().collect(),
+        whole_packets: c.whole_packets.clone(),
     };
     let session = out(&session);
     let fail = |x: lacap::LacapError| {

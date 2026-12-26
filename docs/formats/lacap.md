@@ -43,7 +43,8 @@ index       raw-deflate JSON (camelCase keys): format "lacap", version [major, m
             size (2^24), sample count, initial level per channel (needed when there are no
             chunks), capture metadata (channels, segments, notes, …), where each channel table
             blob is ([offset, length] per channel), and the session state saved with the capture
-            (decoder instances, virtual analog channel definitions, markers, range notes)
+            (decoder instances, virtual analog channel definitions, markers, range notes, and
+            where a ring capture's decoders can start)
 footer      u64 index offset, u64 index length, u32 CRC-32 of index, u32 reserved, "LACAPEND"
 ```
 
@@ -74,6 +75,11 @@ What a chunk, its kinds and the levels of detail (LOD) mean is in
   the level the kept part begins with. A reader refuses levels before it; one that does not know
   the key shows that run as a flat line. A `firstSample` that is not a chunk start within the
   capture, or with transitions before it, is damage.
+  `wholePackets` (in the session state) is only in a ring capture's file:
+  `{ on, starts: [{ protocol, roles, settings, at?, whole }] }`, the sample `at` which a decoder of
+  that protocol on those channels can begin in the kept part (absent: none was found), found while
+  the capture ran as the kept samples do not tell. With `on` the decoders begin there. A reader
+  that does not know it decodes from `firstSample`; an `at` outside the kept part is ignored.
 - **Quiet stretches: run records (1.1).** A run record stands for a run of quiet chunks at one
   level, starting at the chunk after the previous record's last one; it has no blob and no coarse
   LOD. It has no position of its own, so runs can neither overlap nor leave gaps. A table with run

@@ -8,10 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
 use logica_core::analog::{Envelope, Scaling, ValueSeries};
-use logica_core::capture::{CaptureMeta, CaptureState};
+use logica_core::capture::CaptureState;
 use logica_core::store::CaptureStore;
 use logica_protocols::analog::{Source, SourceOutput, source};
-use logica_protocols::analyse::{Batching, LiveDecode, Sourcing, decode_store_with};
+use logica_protocols::analyse::{Batching, LiveDecode, Sourcing, decode_store_from};
 use logica_protocols::types::{DecodeResult, ProblemCode, Roles, SettingSpec, Settings};
 
 /// How a channel is drawn: the value held until the next point, or a line between points.
@@ -110,8 +110,10 @@ impl Analog {
     }
 
     /// Computes a channel over a capture as it is now: a finished capture whole, a running one up
-    /// to its newest data and then live.
-    pub fn compute(config: AnalogConfig, store: &CaptureStore, meta: &CaptureMeta) -> Result<Self, String> {
+    /// to its newest data and then live. One that reads a bus begins where its decoder does
+    /// ([`crate::starts`]).
+    pub fn compute(config: AnalogConfig, c: &crate::state::Capture) -> Result<Self, String> {
+        let (store, meta) = (&c.store, &c.meta);
         let output = check(&config)?;
         let src = find_source(&config.source)?;
         let d = Sourcing(src.as_ref());
@@ -127,8 +129,11 @@ impl Analog {
             live.advance(store, &mut a.result)?;
             a.live = Some(live);
         } else {
-            a.result =
-                decode_store_with(&d, store, meta, &a.config.roles, &a.config.settings, Batching::Whole)?;
+            let (roles, settings) = (&a.config.roles, &a.config.settings);
+            let from = crate::cmd::protocol_for(&a.config.source)
+                .and_then(|p| crate::starts::for_source(c, p, roles, settings))
+                .unwrap_or(0);
+            a.result = decode_store_from(&d, store, meta, roles, settings, (from, Batching::Whole))?;
         }
         a.take_points();
         Ok(a)

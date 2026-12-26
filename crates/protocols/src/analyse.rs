@@ -378,9 +378,22 @@ pub fn decode_store_with(
     settings: &Settings,
     batching: Batching,
 ) -> Result<DecodeResult, String> {
+    decode_store_from(protocol, store, meta, roles, settings, (0, batching))
+}
+
+/// [`decode_store_with`] that starts at `from` if that is later: at one of the start points of a
+/// decoder that knew the samples before ([`crate::stream::StartPoint`]).
+pub fn decode_store_from(
+    protocol: &dyn Decodes,
+    store: &CaptureStore,
+    meta: &CaptureMeta,
+    roles: &Roles,
+    settings: &Settings,
+    (from, batching): (Sample, Batching),
+) -> Result<DecodeResult, String> {
     let bound = bind_role_specs(protocol.role_specs(), meta, roles)?;
     let count = store.sample_count();
-    let start = analysis_start(store, meta).min(count);
+    let start = analysis_start(store, meta).max(from).min(count);
     let slots: Vec<usize> = bound.iter().map(|(_, s)| *s).collect();
     let mut merger = store.merger(&slots, start, count).map_err(|e| e.to_string())?;
     let setup = DecoderSetup {

@@ -77,6 +77,13 @@
                 "number",
                 "null"
               ]
+            },
+            "wholePackets": {
+              "description": "Start each decoder at its first whole packet in the kept part instead of at the cut, which\ncan fall in the middle of one (default off). The samples before it are kept, and each\ndecoder's `start` says where it begins and why.",
+              "type": [
+                "boolean",
+                "null"
+              ]
             }
           },
           "type": "object"
