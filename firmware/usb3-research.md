@@ -1179,6 +1179,8 @@ examples have them **[O]**:
     were 70 to 102 gaps over 4 ms, 0.3 to 0.6 s together.
   - **So 32 reads are not enough on a busy computer**, and the driver keeps 256 waiting on
     macOS since. More than 256 were not tried.
+  - **Later (2026-12-26): real-time scheduling did help**, unlike the class for user-interactive work
+    (`docs/development/benchmarks.md`, "On a busy computer"; #381).
   - **A raised priority did nothing** beyond the spread of the repeats: the reading thread with
     the quality of service "user interactive", under ten `yes`, gave 181.6 MB/s with 32 reads
     and 230.7 with 256. The code was taken out again. The comparison says nothing, though: the

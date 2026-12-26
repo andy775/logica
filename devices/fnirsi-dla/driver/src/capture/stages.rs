@@ -453,6 +453,8 @@ pub fn run<R>(
         }
         let _closes = Closes(shared);
         let feed = Feed(shared, Cell::default());
+        // from here to the end of the reading, however it ends
+        let _in_time = logica_device::realtime::stream();
         (drive(&feed), feed.1.get())
     });
     let queues = [shared.pieces.lock().flow, shared.frames.lock().flow, shared.decoded.lock().flow];
@@ -808,6 +810,15 @@ mod tests {
         });
         assert!(outcome.error.is_none());
         assert_eq!(outcome.feeder.samples(), 5_000);
+    }
+
+    #[test]
+    fn the_link_is_read_in_real_time_on_macos_and_only_while_it_is_read() {
+        use logica_device::realtime;
+        let (_, feeder) = a_stream();
+        let (within, _) = run(Width::W8, StartRule::FromZero, feeder, &mut Nowhere, |_| realtime::reads());
+        assert_eq!(within, cfg!(target_os = "macos"));
+        assert!(!realtime::reads());
     }
 
     #[test]

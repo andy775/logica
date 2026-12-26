@@ -352,8 +352,13 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   holds back the one before it and the reads of the link last; order, losses and drops are
   reported as on one thread, and a failure of any stage ends all of them and is reported once.
   On macOS 256 reads of one burst each wait at once (4 larger ones elsewhere), which holds about
-  4 ms of the stream while that thread is held up on a busy computer. A raised priority of the
-  thread was tried and gave nothing (`firmware/usb3-research.md`, #255).
+  4 ms of the stream while that thread is held up on a busy computer; the system takes at most
+  1,024. While a stream is read, that thread and `nusb`'s event thread are scheduled in real time
+  on macOS (the time constraint policy of audio programs, `crates/device/src/realtime.rs`): with every
+  core busy, asking for one more read took about 40 us instead of 3, too long for 61,000 of them a
+  second. The class for user-interactive work did not help. Both threads go back to the standard
+  policy when the reading ends. Windows and Linux have no such protection yet (#395), and the numbers
+  are from one MacBook with an M5 (`docs/development/benchmarks.md`, "On a busy computer").
 - **The capture guard** (ADR 0018) looks at most once a second while a capture runs: at the
   memory the engine counts for capture data (`CaptureStore::resident_bytes`, the cache, decoded
   frames and value series) and the free space on the working folder's disk. It warns once per
