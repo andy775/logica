@@ -23,7 +23,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use logica_engine::commands::COMMANDS;
 use logica_engine::contract::Undo;
 use logica_engine::{Actor, CommandError, Engine, EngineConfig, ErrorCode, Invocation};
+use logica_protocols::synth::{Lane, UartOptions, make_capture, uart_send};
 
 /// How the model treats a command that changes something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +52,7 @@ enum Kind {
 const MUTATING: &[(&str, Kind)] = &[
     ("file.open", Kind::Undoable),
     ("capture.rename", Kind::Undoable),
+    ("capture.wholePackets", Kind::Undoable),
     ("lease.take", Kind::Undoable),
     ("lease.release", Kind::Undoable),
     ("channel.rename", Kind::Undoable),
@@ -96,6 +98,32 @@ fn agent() -> Actor {
 
 fn other() -> Actor {
     Actor::Agent("other".into())
+}
+
+/// A ring capture that lost its first chunk in the middle of a UART line, with a decoder on it
+/// that knows where the next one begins.
+fn ring_file(dir: &Path) -> PathBuf {
+    let rate = 1e7;
+    let mut tx = Lane::high(rate);
+    for k in 0..4 {
+        uart_send(&mut tx, 0.9 + 0.7 * f64::from(k), &[0x55; 500], UartOptions::baud(1e4));
+    }
+    let g = make_capture("ring", rate, 4.0, vec![(0, "TX", tx)]);
+    let mut store = g.store().unwrap();
+    let first = store.drop_before(1 << 24);
+    assert_eq!(first, 1 << 24);
+    let (roles, settings) = (json!({ "data": 0 }), json!({ "baud": 1e4 }));
+    let session = json!({
+        "decoders": { "uart-1": { "protocol": "uart", "name": "UART", "roles": roles, "settings": settings } },
+        "markers": [], "groups": {}, "hidden": [],
+        "wholePackets": { "on": true, "starts": [
+            { "protocol": "uart", "roles": roles, "settings": settings, "at": 23_000_000 - 1000, "whole": true },
+        ] },
+    });
+    let path = dir.join("ring.lacap");
+    let to = logica_formats::fs::StdFile::create(&path).unwrap();
+    logica_core::lacap::save_as(&store, &g.meta(), &session, &to).unwrap();
+    path
 }
 
 fn fixtures() -> PathBuf {
@@ -535,6 +563,11 @@ impl Case<'_> {
                 self.redo(by_id);
             }
             19..=21 => self.bad_history(),
+            22..=24 if self.rng.chance(50) => {
+                // refused, with the reason, for a capture that is no ring
+                let on = self.rng.chance(50);
+                self.model("capture.wholePackets", json!({ "capture": cid, "on": on }));
+            }
             22..=24 => {
                 let title =
                     if self.rng.chance(10) { "   ".to_string() } else { format!("Capture {}", self.name()) };
@@ -1155,6 +1188,12 @@ fn run_case(seed: u64, steps: u64, log: &RefCell<Vec<String>>, cover: &RefCell<C
     case.nevers = case.history().iter().filter_map(|x| x["id"].as_u64()).collect();
     case.states = vec![start];
     case.check_history();
+    if case.rng.chance(50) {
+        let path = ring_file(&case.dir);
+        case.model("file.open", json!({ "path": path, "title": "ring" }));
+        let ring = case.captures().into_iter().find(|c| c["title"] == "ring").unwrap();
+        assert_eq!(ring["wholePackets"], true, "{ring}");
+    }
     for _ in 0..steps {
         case.step();
     }

@@ -224,6 +224,7 @@ inputs: {
 "capture.rename": CaptureRenameIn
 "capture.start": CaptureStartIn
 "capture.stop": DeviceRef
+"capture.wholePackets": WholePacketsIn
 "channel.colour": ChannelColourIn
 "channel.group": ChannelGroupIn
 "channel.hide": ChannelHideIn
@@ -279,6 +280,7 @@ outputs: {
 "capture.rename": Nothing
 "capture.start": CaptureStartOut
 "capture.stop": Nothing
+"capture.wholePackets": Nothing
 "channel.colour": Nothing
 "channel.group": Nothing
 "channel.hide": Nothing
@@ -541,6 +543,13 @@ export interface DeviceRef {
  * A device id from device.list, such as "vla/127.0.0.1:7171".
  */
 device: string
+}
+export interface WholePacketsIn {
+capture: string
+/**
+ * Whether each decoder starts at its first whole packet instead of at the cut.
+ */
+on: boolean
 }
 export interface ChannelColourIn {
 capture: string
