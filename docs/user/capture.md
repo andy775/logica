@@ -55,6 +55,37 @@ the finished capture gives. `capture` with `stop` ends it early; what arrived is
 If data was lost, or if the device cannot tell whether any was (a DLA stream carries no counter),
 the capture says so in its notes, and every summary repeats it.
 
+## Keep only the newest part
+
+A Stream capture "until I stop it" can run for days when it keeps only its newest part: switch on
+"Keep only the newest part" and say how many seconds. Older samples are dropped while it runs.
+Times still count from the capture's start.
+
+The oldest samples are cut off wherever the traffic is, which can be in the middle of a packet, so
+the first bytes after the cut can be misread. "Start at whole packets" (off at first) avoids that:
+each decoder starts at its first whole packet after the cut. It can be switched before the capture,
+or afterwards above the decoders, and undone.
+
+- The samples before a decoder's start are kept. They are shown dimmed and can still be measured
+  and searched; "Cut" on the time scale marks where the kept part begins.
+- The decoder's view says where it starts and why. If no packet begins in the first tenth of what
+  is kept (a line without pauses), it starts at a whole byte and says that this is not certain. If
+  not even that is found, it starts at the cut.
+- Add the decoders before or while capturing: only one that followed the capture knows where
+  packets begin. One added later starts at the cut and says so, unless one with the same protocol
+  and channels was there.
+- The packet the cut falls into is lost: its beginning was already overwritten.
+
+| Protocol | Where it starts |
+| --- | --- |
+| UART, DMX512 | the first byte after a pause; without a pause, a whole byte |
+| SPI | the chip select, or the clock after a pause; without either, a whole word |
+| I²C, CAN | the start of a transfer or message |
+| SWD | a line reset, or a request with the right parity |
+| JTAG | the first reset of the port; without one, the cut |
+| I²S, PWM | the first whole word or cycle |
+| NEC infrared, DHT, 1-Wire, WS2812 | the start of a message |
+
 ## Several devices at once
 
 Several devices can capture at the same time, each into its own capture or all into one. In one

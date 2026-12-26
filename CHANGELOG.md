@@ -35,6 +35,9 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Fixed
 
+- **A screen reader now hears how many agent actions the Activity button counts.** The number was
+  shown on the button but was not part of its name. (#391)
+
 - **A capture that keeps only its newest part decodes the same after it is saved and opened again.**
   When it ends, its decoders and virtual analog channels now read the kept part from its beginning,
   as they do when the file is opened. So a packet that began in the dropped part is no longer shown,
@@ -115,6 +118,15 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   run on a device. (#302)
 
 ### Added
+
+- **A ring capture can start each decoder at a whole packet** instead of where the oldest samples
+  were cut off, which can be in the middle of one. Off by default: "Start at whole packets", under
+  "Keep only the newest part" and afterwards above the capture's decoders; over MCP it is
+  `wholePackets` in `keep`. The samples before the start are kept, shown dimmed and still
+  measured, and each decoder says where it begins and why. On a line without pauses it begins at a
+  whole byte and says so. The command `capture.wholePackets` switches it afterwards too. Captures
+  saved with it open in older versions, which decode from the cut as before. An agent's session
+  summary and `logica inspect` say where each decoder starts. (#384, #385, #386, #387)
 
 - **Logica's DLA firmware keeps the first failure of its USB 3 link** and gives it to the bench
   program over the control endpoint, which can work when the analyser answers no command.

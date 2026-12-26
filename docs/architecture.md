@@ -363,7 +363,11 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   chunks beyond it, the frames and packets that began in them and the value-series pages no longer
   needed. When it ends, its decoders and analog channels are computed again from the kept part
   alone, so they say what the saved file says when it is opened (#230): a decode begins at the
-  first sample kept, and a packet that lost its beginning is not shown as if it were whole. Sample
+  first sample kept, and a packet that lost its beginning is not shown as if it were whole. With
+  `keep.wholePackets` (off by default, #378) each decoder begins at its first whole packet in the
+  kept part instead (`starts.rs`), and the analog channels on the same bus with it; the summary's
+  `decoders[].start` says where and why, and the samples before it stay as they are.
+  `capture.wholePackets` switches it, also after the capture; one without a cut refuses it. Sample
   numbers count from the capture's start; the summary's `firstSample` says where
   the kept part begins. Every command that takes an optional range (detection and `summarize`,
   measurements, search, decoded frames, virtual analog values and their export, the picture)
@@ -408,8 +412,19 @@ A decoder buffers its channels' edges and runs a resumable loop. When it needs d
 arrived, it stops before emitting anything and runs again after the next push; edges it no longer
 needs are released, so memory follows the decoder's look-ahead, not the capture length.
 
+A decoder also says where a new one could start and read the same from there on: its **start
+points**, for a ring capture that starts its decoders at whole packets (issue #378). A point is
+where a packet begins (a word for I2S, a cycle for PWM, which have no packets) or, for UART and
+SPI, only a byte in the middle of one. It is not always the packet's first edge: CAN wants 7
+recessive bits before a frame, I2S the clock edge before word select changes, and JTAG is known only
+where its port is in reset. A decoder keeps the first point of each kind in each chunk (2^24
+samples), as a cut is always at a chunk's start, so an hour at 250 MS/s is about 54,000 chunks and
+2 MB at most. Stacked decoders have none of their own; they start where the decoder below does.
+
 Rules, each pinned by tests:
 
+- A decoder that starts at a start point gives the frames and packets of the whole decode from
+  there on, for valid, corrupted and random signals.
 - Identical output for one batch, batches of 1 and 3 edges, and snapshot and restore between
   batches, for every generated example and the fixtures; identical output when a signal straddles
   sample 2^32.

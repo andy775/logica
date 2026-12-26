@@ -266,7 +266,14 @@ test('what an agent does appears live, marked as the agent’s, and can be stopp
   await expect(page.getByText('claude-code moved your view.')).toBeVisible();
   await expect(page.locator('#wave-description')).toContainText('1 marker in view');
   await expect(page.locator('.state--agent')).toContainText('claude-code');
-  await page.getByRole('button', { name: /^Activity/ }).click();
+  // the count on the button is part of its name (axe label-content-name-mismatch)
+  const activity = page.getByRole('button', { name: /^Activity/ });
+  await expect(activity.locator('.badge')).toHaveText(/^\d+\+?$/);
+  await expect(activity).toHaveAccessibleName(`Activity: what you and agents did, ${await activity.locator('.badge').textContent()} from agents`);
+  const names = await new AxeBuilder({ page }).setLegacyMode(true).withRules(['label-content-name-mismatch']).analyze();
+  expect(names.violations).toEqual([]);
+  await activity.click();
+  await expect(activity).toHaveAccessibleName('Activity: what you and agents did');
   await expect(page.locator('.feed__item[data-agent]').first()).toContainText('claude-code');
   await page.getByRole('button', { name: 'Stop agent actions' }).click();
   await expect(page.getByText('Agents cannot capture or switch outputs')).toBeVisible();

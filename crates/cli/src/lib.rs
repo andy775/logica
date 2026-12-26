@@ -328,6 +328,9 @@ fn summary(path: &Path, c: &CaptureSummary, container: Option<((u16, u16), u64)>
             n => format!(", {n} problems"),
         };
         line("Decoder", format!("{} ({}): {} frames{problems}", d.config.name, roles.join(", "), d.frames));
+        if let Some(start) = &d.start {
+            line("Its start", format!("{}: {}", sample_at(start.at), start.because));
+        }
     }
     for m in &c.markers {
         let at = match m.end {

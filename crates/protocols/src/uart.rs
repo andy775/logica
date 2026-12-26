@@ -226,7 +226,14 @@ impl UartMachine {
                 },
             ));
         }
-        if self.last_end.is_none_or(|e| start as f64 - e > c.packet_gap) || out.packets_opened() == 0 {
+        // the first byte may be read out of step, so only one after a pause surely starts a packet
+        let after_pause = self.last_end.is_some_and(|e| start as f64 - e > c.packet_gap);
+        if after_pause {
+            out.start_point(start, true);
+        } else if stop_ok {
+            out.start_point(start, false);
+        }
+        if self.last_end.is_none() || after_pause || out.packets_opened() == 0 {
             out.open_packet(start, format!("Packet at sample {start}"));
         }
         let parity_text =

@@ -158,6 +158,16 @@ export const COMMANDS: readonly CommandSpec[] = [
     }
   },
   {
+    "name": "capture.wholePackets",
+    "summary": "Start each decoder of a ring capture at its first whole packet, or at the cut.",
+    "safety": "read",
+    "lease": false,
+    "longRunning": false,
+    "undo": {
+      "kind": "inverse"
+    }
+  },
+  {
     "name": "channel.colour",
     "summary": "Change a channel's colour.",
     "safety": "read",

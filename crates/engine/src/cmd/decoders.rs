@@ -6,16 +6,18 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
-use logica_protocols::analyse::{Batching, LiveDecode, decode_store};
+use logica_core::capture::CaptureState;
+use logica_protocols::analyse::{Batching, Decoding, LiveDecode, decode_store_from, decoding_protocol};
 use logica_protocols::format::as_text;
 use logica_protocols::protocol::Symptom;
 use logica_protocols::types::{
-    DataFormat, DecodeResult, Frame, FrameKind, Packet, ProblemCode, Roles, Settings,
+    DataFormat, DecodeResult, Frame, FrameKind, Packet, ProblemCode, Roles, SettingSpec, Settings,
 };
 
 use crate::contract::{CommandError, ErrorCode, Event};
 use crate::engine::{Ctx, Done, Engine, err};
 use crate::stack::{LiveStack, StackOption, options, readers, reads_decoder};
+use crate::starts::{DecoderStart, KeptStart};
 use crate::state::{Decoder, DecoderConfig, DecoderSummary, Live};
 
 use super::{Nothing, inv, kept_range, out};
@@ -35,7 +37,20 @@ pub(crate) fn decoder(e: &Engine, capture: &str, cfg: DecoderConfig, result: Dec
     if let Some(channels) = below {
         d.channels = channels;
     }
+    d.start = e.capture(capture).ok().and_then(|c| start_of(e, c, &d.config));
     d
+}
+
+/// All settings of a decoder, defaults filled in.
+fn all_settings(e: &Engine, cfg: &DecoderConfig) -> Settings {
+    let specs = e.registry.get(&cfg.protocol).map(|p| p.settings().to_vec()).unwrap_or_default();
+    SettingSpec::with_defaults(&specs, &cfg.settings)
+}
+
+/// Where a decoder begins in a ring capture that starts its decoders at whole packets.
+fn start_of(e: &Engine, c: &crate::state::Capture, cfg: &DecoderConfig) -> Option<DecoderStart> {
+    c.whole_packets.as_ref()?;
+    crate::starts::for_decoder(c, cfg, &all_settings(e, cfg))
 }
 
 /// Decodes a whole capture with a configuration (a capture that is not running).
@@ -75,7 +90,9 @@ fn decode_now(
     }
     if !running {
         let (p, r, s) = (&cfg.protocol, &cfg.roles, &cfg.settings);
-        return decode_store(&e.registry, &c.store, &c.meta, p, r, s, Batching::Whole)
+        let from = start_of(e, c, cfg).map_or(0, |s| s.at);
+        return decoding_protocol(&e.registry, p)
+            .and_then(|p| decode_store_from(&Decoding(p), &c.store, &c.meta, r, s, (from, Batching::Whole)))
             .map(|result| (result, None))
             .map_err(bad);
     }
@@ -114,6 +131,13 @@ fn follow_stack(e: &mut Engine, capture: &str, decoder_id: &str) {
 /// where a decode that starts at the cut is not yet, and counted problems of the dropped part
 /// (issue #230). Returns the decoders and channels, for their events.
 pub(crate) fn decode_kept(e: &mut Engine, capture: &str) -> (Vec<String>, Vec<String>) {
+    let followed = keep_starts(e, capture);
+    decode_again(e, capture, &followed)
+}
+
+/// Everything decoded of a finished capture is computed anew; what cannot be keeps what it had,
+/// also where `followed` names a decoder that is no longer live. Returns what [`decode_kept`] does.
+fn decode_again(e: &mut Engine, capture: &str, followed: &[String]) -> (Vec<String>, Vec<String>) {
     let Ok(c) = e.capture(capture) else { return Default::default() };
     let decoders = crate::stack::order(&c.decoders);
     let analog: Vec<String> = c.analog.keys().cloned().collect();
@@ -125,7 +149,9 @@ pub(crate) fn decode_kept(e: &mut Engine, capture: &str) -> (Vec<String>, Vec<St
         match made {
             Ok(made) => *d = made,
             // one that decoded keeps what it had; one that no longer fits its input said so before
-            Err(x) if d.live.take().is_some() => d.result.notes.push(kept_not_decoded(&x.message)),
+            Err(x) if d.live.take().is_some() || followed.contains(id) => {
+                d.result.notes.push(kept_not_decoded(&x.message))
+            }
             Err(_) => {}
         }
     }
@@ -144,6 +170,72 @@ pub(crate) fn decode_kept(e: &mut Engine, capture: &str) -> (Vec<String>, Vec<St
         crate::math::refresh(c);
     }
     (decoders, analog)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WholePacketsIn {
+    pub capture: String,
+    /// Whether each decoder starts at its first whole packet instead of at the cut.
+    pub on: bool,
+}
+
+/// Switches where a ring capture's decoders start. While it runs only the choice is kept: they
+/// follow it from what came before and start anew when it ends.
+pub(crate) fn whole_packets(e: &mut Engine, _: &Ctx, i: WholePacketsIn) -> Result<Done, CommandError> {
+    let c = e.capture_mut(&i.capture)?;
+    let ended = c.meta.state != CaptureState::Capturing;
+    let title = c.meta.title.clone();
+    let Some(w) = &mut c.whole_packets else {
+        return Err(err(
+            ErrorCode::InvalidInput,
+            format!(
+                "The decoders of {title} already start where it begins: only a capture that kept its newest \
+                 part has a cut, and only one made since this option exists knows where packets begin after it."
+            ),
+        ));
+    };
+    let was = std::mem::replace(&mut w.on, i.on);
+    let back = WholePacketsIn { capture: i.capture.clone(), on: was };
+    if was != i.on && ended {
+        let (decoders, analog) = decode_again(e, &i.capture, &[]);
+        for decoder in decoders {
+            e.emit(Event::DecoderUpdated { capture: i.capture.clone(), decoder });
+        }
+        for analog in analog {
+            e.emit(Event::AnalogUpdated { capture: i.capture.clone(), analog });
+        }
+    }
+    let at = if i.on { "whole packets" } else { "the cut" };
+    Ok(Done::edit(
+        out(&Nothing {}),
+        inv("capture.wholePackets", &back),
+        format!("made the decoders of {title} start at {at}"),
+    ))
+}
+
+/// The decoders on channels emit what is pending, and where each can start in the kept part is
+/// remembered with the capture: the samples left do not tell. Returns the decoders that followed it.
+fn keep_starts(e: &mut Engine, capture: &str) -> Vec<String> {
+    let Ok(c) = e.capture(capture) else { return Vec::new() };
+    let wires = |d: &&Decoder| matches!(d.live, Some(Live::Wires(_)));
+    let list = c.decoders.iter().filter(|(_, d)| wires(d));
+    let settings: Vec<(String, Settings)> =
+        list.map(|(id, d)| (id.clone(), all_settings(e, &d.config))).collect();
+    let Ok(c) = e.capture_mut(capture) else { return Vec::new() };
+    let (first, end) = (c.store.first_sample(), c.store.sample_count());
+    let (mut starts, mut followed) = (Vec::new(), Vec::new());
+    for (id, settings) in settings {
+        let Some(d) = c.decoders.get_mut(&id) else { continue };
+        d.finish_live(&c.store, end, None);
+        let of = (d.config.protocol.as_str(), &d.config.roles, settings);
+        starts.push(KeptStart::choose(of, &d.result.starts, first, end));
+        followed.push(id);
+    }
+    if let Some(w) = &mut c.whole_packets {
+        w.starts = starts;
+    }
+    followed
 }
 
 fn kept_not_decoded(why: &str) -> String {

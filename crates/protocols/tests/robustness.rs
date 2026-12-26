@@ -893,6 +893,121 @@ fn fuzz_round_trip(id: &str, name: &str) {
     });
 }
 
+// ------------------------------------------------------------------ start points
+
+/// The start points of a decode of `sig` with what a decoder that starts at each one says, against
+/// the rest of the whole decode. Returns how many there were of each kind (bytes, whole packets).
+fn check_starts(t: Target, cfg: &Config, sig: &Signal, what: &str) -> [usize; 2] {
+    let whole = Plan { name: "whole", cuts: vec![sig.end], snapshots: false };
+    let Ok(all) = decode(t, cfg, sig, &whole, false) else { return [0, 0] };
+    let mut found = [0, 0];
+    for p in &all.result.starts {
+        found[usize::from(p.whole)] += 1;
+        assert!(p.sample >= sig.start && p.sample < sig.end, "{} ({what}): {p:?} is outside", t.id);
+        let mut later = Signal { start: p.sample, ..sig.clone() };
+        for (lane, level) in later.lanes.iter_mut().zip(&mut later.initial) {
+            let before = lane.partition_point(|&e| e < p.sample);
+            *level = if before % 2 == 1 { !*level } else { *level };
+            lane.drain(..before);
+        }
+        let own = decode(t, cfg, &later, &whole, false).expect("the same setup is accepted again").result;
+        // what does depend on what came before: how wide an I2C mark is drawn, the edges of the
+        // first and last word of an SPI frame entered in its middle, and how long the port was
+        // in reset already
+        let width = |f: &Frame| match (t.id, p.whole) {
+            ("i2c", _) if f.kind != FrameKind::Data => (f.start, 0),
+            ("spi", false) => (0, 0),
+            ("jtag", _) => (f.start.max(p.sample), f.end),
+            _ => (f.start, f.end),
+        };
+        let frames = |r: &DecodeResult| -> Vec<_> {
+            let from = |f: &&Frame| match t.id {
+                "spi" | "jtag" => f.end > p.sample,
+                // the point is one clock before word select changes, which starts the next word
+                "i2s" => f.start > p.sample,
+                _ => f.start >= p.sample,
+            };
+            let list = r.frames.iter().filter(from);
+            // a message can count the clocks of the whole frame, so only what went wrong
+            let wrong = |f: &Frame| f.problems.iter().map(|p| p.code).collect::<Vec<_>>();
+            list.map(|f| (width(f), f.lane, f.kind, f.label.clone(), wrong(f))).collect()
+        };
+        let (mut a, b) = (frames(&all.result), frames(&own));
+        if t.id == "spi" && !p.whole {
+            // the word before ends where this one begins, to the rounding
+            a.drain(..a.len().saturating_sub(b.len()));
+        }
+        if let Some(i) = (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i)) {
+            panic!(
+                "{} ({what}): a decoder that starts at {p:?} differs at frame {i}: {:?}, not {:?}\nsettings {cfg:?}",
+                t.id,
+                b.get(i),
+                a.get(i)
+            );
+        }
+        let packets = |r: &DecodeResult| -> Vec<_> {
+            let list = r.packets.iter().filter(|x| x.start >= p.sample);
+            list.map(|x| (x.start, x.title.clone(), x.streams.clone())).collect()
+        };
+        if p.whole && t.id != "i2s" {
+            assert_eq!(packets(&own), packets(&all.result), "{} ({what}) from {p:?}", t.id);
+        }
+    }
+    found
+}
+
+/// Puts a chunk's start inside the signal, so that the first start point after it is any of them,
+/// not the signal's first.
+fn across_a_chunk(rng: &mut Rng, sig: &mut Signal) {
+    const CHUNK: u64 = 1 << 24;
+    let base = CHUNK * rng.range(1, 40) - rng.below(sig.end.clamp(1, CHUNK));
+    for e in sig.lanes.iter_mut().flatten() {
+        *e += base;
+    }
+    (sig.start, sig.end) = (base, sig.end + base);
+}
+
+#[test]
+fn a_decoder_that_starts_at_a_start_point_says_the_same_from_there() {
+    let found: Vec<[AtomicU64; 2]> = ALL.iter().map(|_| Default::default()).collect();
+    let no_select: [AtomicU64; 2] = Default::default();
+    soak("a_decoder_that_starts_at_a_start_point_says_the_same_from_there", |rng| {
+        for (t, n) in ALL.iter().zip(&found).filter(|(t, _)| t.below.is_none()) {
+            let mut v = valid(rng, t.id);
+            if t.id == "spi" {
+                // without its chip select, where a steady clock tells the pauses
+                let mut sig = v.signal.clone();
+                sig.lanes.remove(1);
+                sig.initial.remove(1);
+                across_a_chunk(rng, &mut sig);
+                let bare = Target { roles: &["clk", "mosi", "miso"], ..*t };
+                let k = check_starts(bare, &v.config, &sig, "traffic without chip select");
+                (0..2).for_each(|i| _ = no_select[i].fetch_add(k[i] as u64, Ordering::Relaxed));
+            }
+            if rng.chance(50) {
+                corrupt(rng, &mut v.signal);
+            }
+            across_a_chunk(rng, &mut v.signal);
+            let mut noisy = noise(rng, t.roles.len(), v.signal.rate);
+            across_a_chunk(rng, &mut noisy);
+            for (sig, what) in [(&v.signal, "traffic"), (&noisy, "random edges")] {
+                let k = check_starts(*t, &v.config, sig, what);
+                (0..2).for_each(|i| _ = n[i].fetch_add(k[i] as u64, Ordering::Relaxed));
+            }
+        }
+    });
+    assert!(
+        no_select.iter().all(|n| n.load(Ordering::Relaxed) > 0),
+        "SPI without chip select: {no_select:?}"
+    );
+    for (t, n) in ALL.iter().zip(&found).filter(|(t, _)| t.below.is_none()) {
+        let [bytes, whole] = [&n[0], &n[1]].map(|n| n.load(Ordering::Relaxed));
+        say(&format!("{}: {whole} starts of packets, {bytes} of bytes", t.id));
+        assert!(whole > 0, "{}: no packet start was found in any case", t.id);
+        assert_eq!(bytes > 0, matches!(t.id, "uart" | "dmx512" | "spi"), "{}: starts at a byte", t.id);
+    }
+}
+
 // ------------------------------------------------------------------ valid traffic
 
 type Expect = Box<dyn Fn(&DecodeResult) -> Result<(), String>>;

@@ -150,6 +150,7 @@ commands! {
     "file.save": FileSaveIn => FileSaveOut = files::save;
     "capture.close": CaptureRef => Nothing = files::close;
     "capture.rename": CaptureRenameIn => Nothing = files::rename;
+    "capture.wholePackets": WholePacketsIn => Nothing = decoders::whole_packets;
     "device.list": Nothing => DeviceListOut = devices::list;
     "device.connect": DeviceRef => DeviceEntry = devices::connect;
     "device.disconnect": DeviceRef => Nothing = devices::disconnect;

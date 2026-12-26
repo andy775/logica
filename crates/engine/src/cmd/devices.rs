@@ -348,6 +348,10 @@ pub struct CaptureStartIn {
 pub struct CaptureKeep {
     pub seconds: Option<f64>,
     pub megabytes: Option<u64>,
+    /// Start each decoder at its first whole packet in the kept part instead of at the cut, which
+    /// can fall in the middle of one (default off). The samples before it are kept, and each
+    /// decoder's `start` says where it begins and why.
+    pub whole_packets: Option<bool>,
 }
 
 impl CaptureKeep {

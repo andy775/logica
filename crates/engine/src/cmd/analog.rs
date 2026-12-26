@@ -140,7 +140,7 @@ fn compute(e: &Engine, capture: &str, cfg: AnalogConfig) -> Result<Analog, Comma
         // computed from its inputs once it is in the capture (`refresh_math`)
         return Analog::empty(cfg).map_err(bad);
     }
-    Analog::compute(cfg, &c.store, &c.meta).map_err(bad)
+    Analog::compute(cfg, c).map_err(bad)
 }
 
 /// Refuses a formula that reads an unknown channel, or the channel `id` itself, naming the chain.
@@ -207,6 +207,11 @@ pub fn source_for(protocol: &str) -> Option<&'static str> {
     }
 }
 
+/// The protocol whose decoders `source` reads: [`source_for`] the other way round.
+pub fn protocol_for(source: &str) -> Option<&'static str> {
+    ["spi", "i2c", "pwm"].into_iter().find(|p| source_for(p) == Some(source))
+}
+
 /// Takes a decoder's channels and all its settings (the bus's own, defaults filled in, so a
 /// setting the decoder went back to its default for is taken too) into a channel's definition.
 fn take_decoder(e: &Engine, cfg: &mut AnalogConfig, d: &crate::state::DecoderConfig) {
@@ -227,7 +232,7 @@ pub(crate) fn computed(c: &crate::state::Capture, cfg: AnalogConfig) -> Result<A
     if cfg.source == MATH {
         return Analog::empty(cfg);
     }
-    let mut a = Analog::compute(cfg, &c.store, &c.meta)?;
+    let mut a = Analog::compute(cfg, c)?;
     // its decoder was removed: it says so, as it did
     if let Some(did) = a.config.decoder.as_deref().filter(|d| !c.decoders.contains_key(*d)) {
         a.result.notes.push(removed_note(did));
@@ -272,7 +277,7 @@ pub(crate) fn follow_decoder(e: &mut Engine, capture: &str, decoder: &str) {
                     }
                     continue;
                 }
-                Analog::compute(cfg, &c.store, &c.meta)
+                Analog::compute(cfg, c)
                     .map_err(|m| format!("The change of decoder {decoder} could not be followed: {m}"))
             }
             None => Err(removed_note(decoder)),

@@ -96,6 +96,25 @@ fn a_ring_capture_line_says_where_its_kept_part_begins() {
     c["firstSample"] = json!(1u64 << 28);
     let ring = text::capture_line(&c);
     assert_eq!(ring, format!("{whole}, newest part kept from sample 268435456 (2.684 s dropped)"));
+    c["wholePackets"] = json!(false);
+    assert_eq!(text::capture_line(&c), ring);
+    c["wholePackets"] = json!(true);
+    assert_eq!(text::capture_line(&c), format!("{ring}, decoders start at whole packets"));
+}
+
+#[test]
+fn a_decoder_line_says_where_it_starts_in_a_ring_capture_and_why() {
+    let caps = text::Captures::from_session(&json!({ "captures": [] }));
+    let mut d = json!({
+        "id": "uart-1", "config": { "name": "UART", "roles": {}, "input": "x" },
+        "packets": 2, "frames": 9, "problemCounts": {}
+    });
+    let line = |d: &Value| text::decoder_line(&caps, "c1", d);
+    let from_cut = line(&d);
+    d["start"] = json!({ "at": 9, "certain": true, "because": "Starts at the first whole packet, 1 ms after the cut." });
+    assert_eq!(line(&d), format!("{from_cut}; starts at the first whole packet, 1 ms after the cut"));
+    d["start"] = json!({ "at": 9, "certain": false, "because": "Starts at the cut: why. It can be wrong." });
+    assert_eq!(line(&d), format!("{from_cut}; starts at the cut: why. It can be wrong (not certain)"));
 }
 
 #[test]
