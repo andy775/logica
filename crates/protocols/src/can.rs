@@ -144,6 +144,8 @@ impl CanMachine {
         self.stats.max_run = self.stats.max_run.max(f.max_run);
         let lane = c.lane;
         let t = c.t;
+        // a new decoder wants the same 7 recessive bits before the frame
+        out.start_point(sof.saturating_sub(num::ceil(7.0 * t)).max(self.prev), true);
         match f.body {
             None => {
                 self.stats.stuff_errors += 1;
@@ -673,12 +675,14 @@ mod tests {
             got.frames.extend(o.frames);
             got.packets.extend(o.packets);
             got.notes.extend(o.notes);
+            got.starts.extend(o.starts);
         }
         d.finish(end);
         let o = d.drain();
         got.frames.extend(o.frames);
         got.packets.extend(o.packets);
         got.notes.extend(o.notes);
+        got.starts.extend(o.starts);
         assert_eq!(got, expected, "streamed output differs");
         expected
     }

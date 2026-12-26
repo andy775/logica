@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use logica_core::analog::Point;
+use logica_core::store::CHUNK_SHIFT;
 use logica_core::store::edges::EdgeBatch;
 use logica_core::{Level, Sample};
 
@@ -260,6 +261,17 @@ fn level_after_count(start: Level, n: u64) -> Level {
 
 // ------------------------------------------------------------------ output
 
+/// A sample from which a new decoder of the same settings says the same as this one from there on
+/// (a ring capture that starts its decoders at whole packets needs one, ADR 0018).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartPoint {
+    pub sample: Sample,
+    /// A packet begins here (or a word or cycle, where the protocol has no packets). Otherwise
+    /// only a byte does, in the middle of a packet.
+    pub whole: bool,
+}
+
 /// What a decoder emitted since the last drain.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,6 +283,10 @@ pub struct Output {
     /// Packets that are complete (a later packet has started, or the stream ended).
     pub packets: Vec<Packet>,
     pub notes: Vec<String>,
+    /// The first start point of each kind in each chunk; the cut of a ring capture is always at a
+    /// chunk's start, so later ones are never needed.
+    #[serde(default)]
+    pub starts: Vec<StartPoint>,
 }
 
 /// A frame before it is attached to a packet.
@@ -336,6 +352,11 @@ pub struct Out {
     notes: Vec<String>,
     #[serde(default)]
     points: Vec<Point>,
+    #[serde(default)]
+    starts: Vec<StartPoint>,
+    /// The chunk after the last one with a start point, for bytes and for whole packets.
+    #[serde(default)]
+    starts_from: [u64; 2],
 }
 
 impl Out {
@@ -423,6 +444,16 @@ impl Out {
         }
     }
 
+    /// A new decoder can start at `sample` ([`StartPoint`]).
+    pub fn start_point(&mut self, sample: Sample, whole: bool) {
+        let chunk = sample >> CHUNK_SHIFT;
+        let from = &mut self.starts_from[usize::from(whole)];
+        if chunk >= *from && self.keep {
+            *from = chunk + 1;
+            self.starts.push(StartPoint { sample, whole });
+        }
+    }
+
     pub fn note(&mut self, text: impl Into<String>) {
         if self.keep {
             self.notes.push(text.into());
@@ -442,6 +473,7 @@ impl Out {
             packets: std::mem::take(&mut self.done),
             notes: std::mem::take(&mut self.notes),
             points: std::mem::take(&mut self.points),
+            starts: std::mem::take(&mut self.starts),
         }
     }
 }
@@ -554,6 +586,7 @@ pub fn collect_into(result: &mut DecodeResult, o: Output) {
     result.packets.extend(o.packets);
     result.notes.extend(o.notes);
     result.points.extend(o.points);
+    result.starts.extend(o.starts);
 }
 
 #[cfg(test)]
@@ -591,6 +624,24 @@ mod tests {
         assert_eq!(e.edge(0, 2), Ok(None));
         assert_eq!(e.level_at(0, 100), Ok(Level::High));
         assert_eq!(e.next_merged(&[2, 1]), Ok(None));
+    }
+
+    #[test]
+    fn the_first_start_point_of_each_kind_in_a_chunk_is_kept() {
+        const CHUNK: Sample = 1 << CHUNK_SHIFT;
+        let mut o = Out::new(true);
+        for (sample, whole) in [(5, false), (9, false), (10, true), (11, true), (CHUNK, false)] {
+            o.start_point(sample, whole);
+        }
+        let list = |o: &mut Out| o.drain().starts.iter().map(|p| (p.sample, p.whole)).collect::<Vec<_>>();
+        assert_eq!(list(&mut o), [(5, false), (10, true), (CHUNK, false)]);
+        // not again after a drain, and a chunk may have none
+        o.start_point(CHUNK + 1, false);
+        o.start_point(7 * CHUNK + 3, true);
+        assert_eq!(list(&mut o), [(7 * CHUNK + 3, true)]);
+        let mut trial = Out::new(false);
+        trial.start_point(5, true);
+        assert_eq!(list(&mut trial), []);
     }
 
     #[test]

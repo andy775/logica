@@ -247,6 +247,7 @@ impl SwdMachine {
             Act::EndReset(end) => {
                 if let Some(r) = self.reset.take() {
                     self.stats.resets += 1;
+                    out.start_point(r.start, true);
                     out.open_packet(r.start, "Line reset");
                     out.add(
                         NewFrame::new(r.start, end, self.lane, FrameKind::Reset, "line reset")
@@ -265,6 +266,9 @@ impl SwdMachine {
             self.stats.bad_parity += 1;
         }
         self.stats.requests += 1;
+        if t.parity_ok {
+            out.start_point(t.start, true);
+        }
         let reg = if t.ap {
             AP_NAMES[usize::from(t.a)]
         } else if t.read {

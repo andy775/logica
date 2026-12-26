@@ -274,6 +274,7 @@ impl I2cMachine {
                 self.stats.starts += 1;
                 self.tx_bits = 0;
                 self.title_packet(out);
+                out.start_point(at, true);
                 out.open_packet(at, "Transaction");
                 out.add(
                     NewFrame::new(at, mark_end, lane, FrameKind::Start, "S")

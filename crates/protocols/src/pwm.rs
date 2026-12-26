@@ -34,6 +34,7 @@ impl PwmMachine {
             self.active_end = Some(t);
             return Ok(true);
         }
+        out.start_point(t, true);
         // a cycle runs from one active-going edge to the next
         if let (Some(prev), Some(active_end)) = (self.prev, self.active_end)
             && active_end > prev
