@@ -368,8 +368,11 @@ has to be installed. That way was not tried.
 | `SET <n> <0 or 1>`, `SETM <hex>`, `ALL0` | steady levels on driven channels |
 | `PAT <kind> <steps/s> <start value>`, `PAT STOP`, `PAT STATUS` | a pattern on the driven channels; the kinds are in [acceptance.md](../../devices/fnirsi-dla/bench/acceptance.md#the-signals). `loop` goes [up to 30,000,000 steps a second](#how-fast-the-pattern-runs) |
 | `PLAY LOAD <steps>`, `PLAY <steps/s> [LOOP]`, `PLAY STOP`, `PLAY STATUS` | any signal, worked out by the computer: [below](#playing-a-signal) |
-| `EDGES [0 to 3]` | how sharp the outputs switch: the chip's four speeds, 0 the softest and as after a reset. Without a number it says which one is set. Leave it at 0 ([why](#four-grounds-and-soft-edges)) |
+| `EDGES [0 to 3]` | how sharp the outputs switch: the chip's four speeds, 0 the softest and as after a reset. Without a number it says which one is set. Leave it at 0 ([why](#four-grounds-and-soft-edges)), but for [very fast signals](#very-fast-signals) |
 | `DAC <mV> [<hex>]`, `DAC OFF` | the analogue level, 200 to 3,100 mV. The mask names the channels it is wired to, IN16 and IN24 for `DLA32` and IN0 and IN8 for the others; the board does not drive those meanwhile |
+| `PLAY TIMED LOAD <steps>`, `PLAY TIMED [LOOP]` | the same with a length for each step: [below](#steps-of-any-length) |
+| `PULSE <period> <high> [<high>] [ONCE]`, `PULSE STOP`, `PULSE STATUS` | pulses in steps of 4.17 ns on IN21, IN22, IN30 and IN31: [below](#very-fast-signals) |
+| `FAST LOAD <steps>`, `FAST <steps/s> [COUNT]`, `FAST STOP`, `FAST STATUS` | eight outputs at 2 to 133 million steps a second: [below](#very-fast-signals) |
 | `LEVEL <mV> [IN23]`, `LEVEL`, `LEVEL OFF` | the same level, measured and corrected; with `IN23` on that input's own wire: [below](#a-level-in-volts) |
 | `JTAG ...` | ID, wiring test, pins, state and loading a design, as [with the Nucleo](../../devices/fnirsi-dla/bench/nucleo.md#the-program). The four lines are let go by `JTAG OFF` and after a minute without a JTAG command |
 | `PWM` | frequency and duty on the four PWM inputs, or no signal and its level |
@@ -406,7 +409,7 @@ For the WeAct analyser the bar is amber and the bottom says `Never above 3.3 V` 
 3.3 V` in place of the PWM inputs; `OTHER` has a warning there too. The DLA's view has none: that this
 board's own pins take 3.3 V at most is in the [rules](#rules-before-connecting-anything) and the drawings.
 
-**It cannot stall a pattern.** The edges come from TIM1 and DMA1 alone. The display has no interrupt
+**It cannot stall a pattern.** The edges come from TIM1 and the DMA alone. The display has no interrupt
 and no DMA. A picture is drawn in memory about 30 times a second, and each turn of the main loop sends at
 most 48 changed dots of it, about 0.1 ms; the interrupt that computes the next steps goes before that at
 any moment. What is left is a few nanoseconds (assumed) when the display's command line and a pattern
@@ -433,7 +436,7 @@ display's command line.
 After a change, and after loading one:
 
 - `python3 bench/weact-h743/check_board.py /dev/cu.usbmodem...` sends every command but `BOOTLOADER` and the JTAG ones
-  that drive a line, and compares the answers: refusals, all pattern kinds, `loop` and `PLAY` up to 30,000,000 steps a
+  that drive a line, and compares the answers: refusals, all pattern kinds, `loop`, `PLAY` and `PLAY TIMED` up to 30,000,000 steps a
   second. It drives the outputs. About 40 s.
 - [`check_plain.cpp`](check_plain.cpp) tests the plain C++ on the computer; its first lines say how.
 
@@ -467,7 +470,7 @@ the analyser's trigger, for 5 to 12 s each and with every edge at most 45 ns fro
 Then `loop`, with the same wiring, at up to 30,000,000 steps a second for about 3 s each
 ([the runs](../../devices/fnirsi-dla/bench/acceptance.md#dense-signals)).
 
-On 2026-12-26, by the board alone: `check_board.py` with 355 right answers, `WIRES` with all 32 lines wired, and the
+On 2026-12-26, by the board alone: `check_board.py` with 880 right answers, `WIRES` with all 32 lines wired, and the
 counts of missed steps [below](#how-fast-the-pattern-runs).
 
 **Not run:** a long run (hours) on an analyser, `one<n>` with four grounds, the levels and edges on the pins
@@ -536,6 +539,97 @@ The steps are in the chip's SRAM1 and SRAM2, beside the DMA. From the larger AXI
 steps of a signal at 20 to 30 million a second. From the new place none was missed at 24 and 30 million, with
 the longest signal on 16, 26 and 32 channels, once and in a loop (2026-12-26).
 
+### Steps of any length
+
+`PLAY TIMED` sends steps that each have a length of their own, from 83 ns to 69.9 ms in ticks of 4.17 ns. So a UART
+takes one step for each change instead of one for each step of a fixed rate, two buses that share no clock fit into
+one signal, and one bit can be shorter than the others.
+
+```text
+PLAY TIMED LOAD 3000     then the blocks, as for PLAY LOAD
+OK PLAY TIMED LOAD 3000 steps in 3000 parts, 1250 us on 0000ffff
+PLAY TIMED LOOP
+OK PLAY TIMED 3000 parts, 1250 us on 0000ffff, again and again
+```
+
+- **A step is 8 bytes**, the low byte of each word first: 32 bits with the levels as for `PLAY LOAD`, then 32 bits with
+  the length. The length is the low 24 bits, 20 to 16,777,215 ticks of 1/240 µs. **The upper 8 bits must be 0**;
+  they are kept for what a step may need later.
+- **Wrong signals on purpose need nothing more from the board:** a flipped bit, a missing stop bit or a pulse of 100 ns
+  is a step like any other. The computer works out the signal with the fault in it.
+- **Length of a signal:** at most 43,626 parts with channels of one port driven, 26,150 with two ports and 18,660 with
+  three, and at least 16. A step is one part for each 65,536 ticks (273 µs) begun, so a pause of 10 ms takes 37.
+- `PLAY STOP` and `PLAY STATUS` are the same, and the status adds how many lengths came too late. It counts parts.
+  `PLAY` and `PLAY TIMED` use the same memory: the last upload counts.
+
+The timer takes each length from its own waiting register, and the DMA fills that a whole step before. The steps
+themselves come up to 13 ns late as in every pattern; the delays do not add up. 20 ticks is the limit because in
+trials with three ports all lengths were right at 20 and some wrong at 16.
+
+**What was measured** (2026-12-26): the board read its own pins every 33 ns while it sent. On each of the three ports,
+with all 32 channels driven, every step had the right levels and its right length to one or two readings: 3,000 steps
+of 20 ticks, 1,500 mixed ones up to 1,111 ticks, 20 long ones up to 0.55 ms, and about 100 rounds of a loop. The
+longest signals of 20 ticks ran in a loop for 20 s without a late step or length. The analyser has not seen them yet.
+
+### Very fast signals
+
+The DMA ends at 30 million steps a second. Two other parts of the chip go further on some of the wires as they are.
+Both drive only inputs that `OUT` named, both end with `STOP` and with every command that sends something else, and
+**the board's display goes on working**.
+
+**`PULSE` lets two timers make pulses.** Lengths are in ticks of 1/240 µs (4.17 ns).
+
+```text
+OUT 00600000
+EDGES 2
+PULSE 2400 1             one tick high every 10 µs
+PULSE 2400 100 103       IN22 rises 3 ticks before IN21, and both fall together
+PULSE 65536 5 ONCE       a single pulse
+```
+
+- The first length is for IN21 and IN30, the second for IN22 and IN31. Without a second both are the same.
+  IN21 and IN22 share a timer, IN30 and IN31 the other; between the two pairs the offset is not defined.
+- The high part is the end of each period, 2 to 65,536 ticks long (273 µs). Short low pulses are a long high part.
+
+**`FAST` lets the display controller send a signal on IN3, 6, 10, 20, 21, 22, 26 and 27**, again and again.
+
+```text
+OUT 0c700448
+EDGES 2
+FAST 125000000 COUNT     a count: IN3 is bit 0, IN27 is bit 7
+FAST LOAD 4092           then the blocks, 32 bits a step with bit n for INn, as for PLAY LOAD
+FAST 133333333
+```
+
+- **64 to 4,092 steps**, a multiple of 4. Behind each round all eight are low for 3 steps, and after 2,044 rounds for 3
+  rounds. The controller cannot do without these pauses.
+- **The rate** is the nearest the clock can do, within 1 %, and the answer names it: 2,000,000 to 133,333,333. 125, 100
+  and 50 million are exact. The board checks the clock before it lets the signal out.
+- `FAST STATUS` checks the clock again and says how often data came too late.
+
+**Such signals need sharper edges.** At `EDGES 0` short levels get lost at the pin, so the board refuses these:
+
+| `EDGES` | shortest level of `PULSE` | highest rate of `FAST` |
+| --- | --- | --- |
+| 0 | 5 ticks, 21 ns | 40,000,000 |
+| 1 | 3 ticks, 12.5 ns | 100,000,000 |
+| 2 and 3 | 1 tick, 4.17 ns | 133,333,333 |
+
+Sharp edges on many lines disturb the others ([why](#four-grounds-and-soft-edges)): name only the inputs needed in
+`OUT`, and set `EDGES 0` again afterwards.
+
+**What the board measured by itself** (2026-12-26). It read its own pins several 100,000 times, spread over all places of
+the repeated signal:
+
+- `PULSE`: every length from 1 tick on was right to 0.05 ticks at `EDGES 2` and `3`, and so were offsets of 1 and 3 ticks.
+  At `EDGES 0` and `1` some lengths near the limit were one tick off. `ONCE` gave one pulse.
+- `FAST`: 4,092 random steps came out right on all eight pins at every rate of the table that was tried, up to
+  133,333,333. In one of two runs at the top rate the readings left 3 of the 32,736 levels undecided. Above the
+  limits levels were lost: 5 to 9 % of the steps at `EDGES 0` and 60 million. Nothing came too late in 60 s.
+
+**Open, as it takes the analyser:** what arrives behind the wires, how far the eight outputs are apart, and whether
+other inputs see something.
+
 ### A level in volts
 
 `LEVEL 1500` puts 1,500 mV on PA5, 200 to 3,100 mV as with `DAC`. **`LEVEL 1500 IN23` puts it on IN23 with all wires
@@ -582,7 +676,7 @@ Looked at on 2026-12-25.
 | WeAct Studio, [MiniSTM32H7xx](https://github.com/WeActStudio/MiniSTM32H7xx) at `bac8d71`: `README.md`, `Hardware/README.md`, the schematic V1.2 of 2023-07-18, the board drawing and two photos | headers, what each pin also goes to, buttons, the loader, the supply |
 | `Datasheet/ST7735S_V1.5` in the same repository | the display |
 | ST, STM32H743 datasheet DS12110 revision 11 | pin functions and limits, the reference voltage, the amplifier |
-| ST, reference manual RM0433 revision 9 | timers, DMA, and where the amplifier is connected (table 245) |
+| ST, reference manual RM0433 revision 9 | timers, DMA, the display controller, and where the amplifier is connected (table 245) |
 | ST, AN2606 revision 71, "STM32H74xxx/75xxx devices" | the pins the built-in loader uses |
 | [Arduino core for STM32](https://github.com/stm32duino/Arduino_Core_STM32) 3.1.0 (BSD-3-Clause, Apache-2.0 for ST's headers): `boards.txt`, `platform.txt`, this board's variant | board names, clocks; its pin comments agree with the schematic |
 | WeAct Studio, [LogicAnalyzerV2](https://github.com/WeActStudio/WeActStudio.LogicAnalyzerV2) at `36a5053`: `README.md`, `Doc/usage.md`; issue #324 | the analyser's terminals and limits |
