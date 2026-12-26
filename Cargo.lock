@@ -516,6 +516,7 @@ dependencies = [
  "logica-fnirsi-dla-protocol",
  "logica-protocols",
  "nusb",
+ "rustix",
 ]
 
 [[package]]
