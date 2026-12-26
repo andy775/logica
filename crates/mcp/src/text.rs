@@ -121,6 +121,9 @@ pub fn capture_line(c: &Value) -> String {
             ", newest part kept from sample {first} ({} dropped)",
             format::time(first as f64 / rate.max(f64::MIN_POSITIVE))
         ));
+        if c["wholePackets"] == true {
+            line.push_str(", decoders start at whole packets");
+        }
     }
     // a capture that ended in failure says why; what arrived is kept
     if let Some(why) = c["failure"].as_str() {
@@ -175,13 +178,20 @@ pub fn decoder_line(caps: &Captures, capture: &str, d: &Value) -> String {
         Some(input) => format!("reads {input}"),
         None => roles_text(caps, capture, &d["config"]["roles"]),
     };
+    // in a ring capture: where it begins, and why there
+    let start = d["start"]["because"].as_str().map(|b| {
+        let certain = if d["start"]["certain"] == true { "" } else { " (not certain)" };
+        let (head, rest) = b.trim_end_matches('.').split_at(1);
+        format!("; {}{rest}{certain}", head.to_lowercase())
+    });
     format!(
-        "{} {} ({on}): {}, {}, {}",
+        "{} {} ({on}): {}, {}, {}{}",
         s(&d["id"]),
         s(&d["config"]["name"]),
         plural(d["packets"].as_u64().unwrap_or(0), "packet", "packets"),
         plural(d["frames"].as_u64().unwrap_or(0), "frame", "frames"),
-        problems_text(&d["problemCounts"])
+        problems_text(&d["problemCounts"]),
+        start.unwrap_or_default()
     )
 }
 
