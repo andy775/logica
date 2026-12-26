@@ -238,11 +238,11 @@ Same machine, no analyser. **What the table includes:** the driver's three stage
 read to the edges and bits they hand on, into a sink that only counts. **What it leaves out:** the
 USB reads, the capture store and the rest of the engine, so a whole capture gains less:
 
-| What is counted | Less processor time on busy signals, today's blocks |
+| What is counted | Less processor time on busy signals, plain blocks and runs |
 |---|---|
 | The driver's stages alone (the table below) | 61 to 87 % |
 | The stages and a capture store in memory | 40 to 73 % |
-| The whole process on a DLA-32 Plus, with the USB reads and the store | about 35 to 50 % (first runs; the exact numbers follow) |
+| The whole of `dla_flow` on a DLA-32 Plus: the USB reads and the stages, no store | 34 to 47 % |
 
 In the table below: processor seconds for a second of signal, median (least to most) of three rounds of two runs, before and after in turn, one-minute
 load 2.0 to 4.7. `moderate` is 8 million changes a second of one line, `dense` 9 to 70
@@ -279,7 +279,52 @@ steps on 16 and 32) are from five rounds more, 18 to 28 % less: in the first rou
 come out between equal and half slower. Such rows, at about twice the time and steady within a process,
 come up before and after alike on this machine, so compare only runs taken in turn.
 
-Where it went before (8 channels, dense, 256 MB/s): the wakes of the threads for every read of 4 KiB
+**On the analyser** (DLA-32 Plus, `dla_flow`, captures of 4 s, a busy signal from the test board,
+2026-12-26, median of five; before the real-time scheduling below was added), processor seconds of the
+process:
+
+| Mode | MB/s | Before | After | Less |
+|---|---|---|---|---|
+| 1 ch, 1 GS/s | 28 | 0.92 | 0.55 | 40 % |
+| 2 ch, 1 GS/s | 218 | 3.70 | 2.02 | 45 % |
+| 4 ch, 500 MS/s | 163 | 2.82 | 1.52 | 46 % |
+| 8 ch, 250 MS/s | 252 | 4.23 | 2.24 | 47 % |
+| 16 ch, 125 MS/s | 73 | 2.16 | 1.43 | 34 % |
+| 32 ch, 50 MS/s | 120 | 2.72 | 1.63 | 40 % |
+
+A quiet signal takes 0.05 to 0.13 s of the 4 s either way.
+
+#### On a busy computer
+
+Ten busy loops on the ten cores, 8 channels at 250 MS/s, a busy signal (252 MB/s), 60 captures of
+8 s for each row, the rows in random order within each of 60 rounds (2026-12-26, one MacBook with an M5):
+
+| Version | Captures with a drop | Slower than the signal | Processor seconds, median |
+|---|---|---|---|
+| `main` before this change | 10 of 60 | 10 | 8.9 |
+| The cheaper stages alone | 20 of 60 | 1 | 4.5 |
+| The same, reads of 64 KiB with 16 waiting | 0 of 60 | 38 | 3.7 |
+| The cheaper stages, the link read in real time | 0 of 60 | 0 | 4.7 |
+
+(Slower: no drop, but at 249.3 MB/s or less, 1 % behind the signal.) So **the cheaper stages alone dropped more
+often than `main`**, and the change is only in with the real-time scheduling. What held the stream
+back was asking for the next read: about 40 us in the kernel instead of 3 when every core has other work.
+Larger reads ask less often but are slower. How fast a stream that had waited in the analyser is taken in,
+by the size of a read:
+
+| A read | MB/s |
+|---|---|
+| 4 KiB (one burst) | 308 |
+| 8, 16 or 64 KiB | 262 |
+
+With 64 KiB the stream came at 249 MB/s under load, just behind the signal, so a longer capture would drop.
+macOS takes at most 1,024 waiting reads on an endpoint. The policy is
+`THREAD_TIME_CONSTRAINT_POLICY`, for the thread that reads and `nusb`'s event thread, only while the
+stream is read (`crates/device/src/realtime.rs`). Not measured: Windows, Linux and other Macs.
+
+#### Where it went
+
+Before (8 channels, dense, 256 MB/s): the wakes of the threads for every read of 4 KiB
 about a third; the checksum, the runs of plain blocks and the feeder about a sixth each. The
 unpacking alone (framer and decoder) was a fifth. What changed:
 
