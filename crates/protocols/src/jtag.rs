@@ -223,6 +223,10 @@ impl JtagMachine {
             self.shift_out.extend(tdo);
         }
         let next = self.state.next(tms);
+        // a new decoder takes the port to be in reset; this one knows once it saw it get there
+        if next == Tap::TestLogicReset && (self.state != next || self.ones_run >= 5) {
+            out.start_point(t, true);
+        }
         if next == self.state {
             return;
         }
