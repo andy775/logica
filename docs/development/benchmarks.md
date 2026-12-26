@@ -17,10 +17,10 @@ figures for `pattern16` on the MacBook, other builds running beside it (2026-12-
 | 4,096 | 333 MS/s (500 MB/s) | 240 MS/s (364 MB/s) |
 | 358,400 | 391 MS/s (587 MB/s) | 338 MS/s (512 MB/s) |
 
-### Blocks of changes (2026-12-24, issue #250, for testing only)
+### Blocks of changes (2026-12-24, issue #250)
 
-`LOGICA_BENCH_BLOCKS=changes` packs the same signals into blocks of changes (ADR 0021), which only a
-test design sends. The bus signals are models of dense traffic at the stock analyser's top rates.
+`LOGICA_BENCH_BLOCKS=changes` packs the same signals into blocks of changes (ADR 0021), which no
+released design sends yet. The bus signals are models of dense traffic at the stock analyser's top rates.
 MS/s, the best of 3 runs on the MacBook below, other light work beside it; "one thread" is the
 reader with the checksum and the decoder, "stages" the whole intake on its threads into a counting
 sink, "size" the bytes of changes against those of today's blocks for the same samples.

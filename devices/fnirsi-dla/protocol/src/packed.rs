@@ -13,7 +13,7 @@ use core::fmt;
 
 mod changes;
 use changes::Changes;
-pub use changes::{ChangesEncoder, FLAG_CHANGES, FULL, MOST_WORDS, SAVES_LITTLE};
+pub use changes::{ChangesEncoder, FLAG_CHANGES, FULL, MOST_WORDS, PLAIN_FROM, SAVES_LITTLE};
 mod reader;
 pub use reader::{Frame, Framer, Item, MOST_STRETCHES, MOST_UNREAD_IN_A_ROW, ReadError, Reader, Sequencer};
 mod words;
@@ -835,8 +835,8 @@ impl Decoder {
     }
 
     /// Whether blocks of changes (flag bit 6, `changes.rs`) are taken: for a design that says it
-    /// sends them (`design::Features::sends_changes`), a test design. Otherwise they are refused as
-    /// blocks with a flag that is not known.
+    /// sends them (`design::Features::sends_changes`). Otherwise they are refused as blocks with a
+    /// flag that is not known.
     #[must_use]
     pub const fn reading_changes(mut self, reads: bool) -> Self {
         self.reads_changes = reads;

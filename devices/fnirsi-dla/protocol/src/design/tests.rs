@@ -357,18 +357,46 @@ fn the_release_report_is_the_words_its_builds_send() {
 }
 
 #[test]
-fn the_test_build_with_changes_reports_the_release_under_another_name_and_that_it_sends_them() {
+fn the_builds_with_changes_report_the_release_under_other_names_and_that_they_send_them() {
     for (pattern, calibrated) in [(false, false), (false, true), (true, false), (true, true)] {
-        let changes = super::fast_changes(pattern, calibrated);
-        let words = changes.encode().unwrap();
-        assert_eq!(Report::decode(&words), Ok(changes.clone()));
-        // with the six status words it still goes into a frame
-        assert!(words.len() + 6 <= 64, "{} words", words.len());
         let release = super::fast_release(pattern, calibrated);
-        assert_ne!(changes.name, release.name, "nobody takes one for the other");
-        assert!(changes.features.sends_changes && !release.features.sends_changes);
-        let features = Features { sends_changes: false, ..changes.features };
-        assert_eq!(Report { name: release.name.clone(), features, ..changes }, release);
+        assert_eq!(release.features.interface, None, "what Logica from before captures with");
+        let (changes, needed) =
+            (super::fast_changes(pattern, calibrated), super::fast_needed(pattern, calibrated));
+        assert_ne!(changes.name, needed.name);
+        for report in [changes, needed] {
+            let words = report.encode().unwrap();
+            assert_eq!(Report::decode(&words), Ok(report.clone()));
+            // with the six status words it still goes into a frame
+            assert!(words.len() + 6 <= 64, "{} words", words.len());
+            assert_ne!(report.name, release.name, "nobody takes one for the other");
+            assert!(report.features.sends_changes && !release.features.sends_changes);
+            assert_eq!(report.features.interface, Some(INTERFACE_CHANGES));
+            assert_eq!(report.features.settings, release.features.settings, "the firmware's frames");
+            let features = Features { sends_changes: false, interface: None, ..report.features };
+            assert_eq!(Report { name: release.name.clone(), features, ..report }, release);
+        }
+    }
+}
+
+#[test]
+fn a_design_of_a_later_interface_is_told_apart_in_words() {
+    let of = |interface| {
+        let features = Features { interface, ..features() };
+        let words = Report { features, ..with_features() }.encode().unwrap();
+        Report::decode(&words).unwrap()
+    };
+    for known in [None, Some(INTERFACE), Some(INTERFACE_CHANGES)] {
+        assert_eq!(of(known).features.interface, known);
+        assert_eq!(of(known).too_new(), None);
+    }
+    let why = of(Some(INTERFACE_CHANGES + 1)).too_new().unwrap();
+    assert!(why.contains("interface 3") && why.contains("Update Logica"), "{why}");
+    let base = plain(&fast());
+    let tag = u32::from(TAG_INTERFACE) << 16;
+    for extra in [vec![tag], vec![tag | 1, 1, tag | 1, 1]] {
+        let words = seal(&[&base[2..base.len() - 1], &extra[..]].concat());
+        assert!(matches!(Report::decode(&words), Err(ReportError::Malformed(_))), "{extra:x?}");
     }
 }
 
@@ -417,6 +445,7 @@ fn features() -> Features {
         outputs: Some(OutputCaps { outputs: 4, unit_ps: 5_000, most_period: (1 << 28) - 1 }),
         settings: Some(SettingsCaps { version: SETTINGS_VERSION, status_words: 6, lanes_in_use: true }),
         sends_changes: false,
+        interface: None,
     }
 }
 

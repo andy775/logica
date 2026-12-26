@@ -3,8 +3,8 @@
 //! The fields a report says its settings frames with (tags 9 to 12, `docs/packed-stream.md`,
 //! "The design reports itself"): the trigger, the threshold in volts, the outputs and the
 //! settings protocol. A design without a field does not have the feature; a reader that does not
-//! know the tag skips it. Added 2026-12-23 (#241). And tag 15, for test designs only: the
-//! blocks it sends (#250).
+//! know the tag skips it. Added 2026-12-23 (#241). And tag 15, the blocks it sends, with
+//! tag 14, the interface number (#250).
 
 // the fields are bit fields of a word, cut to their width on purpose
 #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
@@ -27,7 +27,7 @@ pub const TAG_OUTPUTS: u16 = 11;
 pub const TAG_SETTINGS: u16 = 12;
 
 /// Tag 15: the blocks the design sends, besides plain ones and runs. One word of flags
-/// ([`BLOCKS_CHANGES`]). For test designs only (#250): no design that is released has the field.
+/// ([`BLOCKS_CHANGES`]). A design that has the field is of interface [`super::INTERFACE_CHANGES`].
 pub const TAG_BLOCKS: u16 = 15;
 
 /// In tag 15's flags: the design sends blocks of changes (`packed::FLAG_CHANGES`, ADR 0021).
@@ -140,8 +140,10 @@ pub struct Features {
     pub threshold: Option<ThresholdCaps>,
     pub outputs: Option<OutputCaps>,
     pub settings: Option<SettingsCaps>,
-    /// It sends blocks of changes ([`BLOCKS_CHANGES`]): a test design.
+    /// It sends blocks of changes ([`BLOCKS_CHANGES`]).
     pub sends_changes: bool,
+    /// Its interface number ([`super::TAG_INTERFACE`]); `None` when it does not say, which is 1.
+    pub interface: Option<u32>,
 }
 
 impl Features {
@@ -178,6 +180,9 @@ impl Features {
         }
         if self.sends_changes {
             fields.extend(field(TAG_BLOCKS, &[BLOCKS_CHANGES]));
+        }
+        if let Some(interface) = self.interface {
+            fields.extend(field(super::TAG_INTERFACE, &[interface]));
         }
     }
 
@@ -227,6 +232,10 @@ impl Features {
             TAG_BLOCKS => {
                 let [flags, ..] = *body else { return Err(short) };
                 self.sends_changes = flags & BLOCKS_CHANGES != 0;
+            }
+            super::TAG_INTERFACE => {
+                let [interface, ..] = *body else { return Err(short) };
+                self.interface = Some(interface);
             }
             _ => return Ok(false),
         }

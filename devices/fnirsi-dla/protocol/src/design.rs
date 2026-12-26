@@ -86,6 +86,10 @@ pub const TAG_OFFERED: u16 = 13;
 pub const TAG_INTERFACE: u16 = 14;
 /// The interface this version of Logica and of its firmware are made for.
 pub const INTERFACE: u32 = 1;
+/// The interface of a design that sends blocks of changes (ADR 0021): nothing else differs, but a
+/// host from before cannot read its stream. Our firmware says of every number but its own that the
+/// design does not fit, and a host from before then refuses the analyser when it is opened.
+pub const INTERFACE_CHANGES: u32 = 2;
 /// The stock analyser's sample rates in Hz, in the order of their index (`PROTOCOL.md`, "Rate
 /// index"): what the bits of tag 13 stand for.
 pub const STOCK_RATES_HZ: [u32; 15] = [
@@ -210,7 +214,7 @@ pub struct Report {
     /// The rates offered, as tag 13 has them ([`Report::offers_rate`]); `None` when the design
     /// does not say.
     pub rates_offered: Option<u32>,
-    /// What the settings frames can set (tags 9 to 12), and the blocks a test design sends (tag 15).
+    /// What the settings frames can set (tags 9 to 12), and the blocks it sends (tags 14 and 15).
     pub features: Features,
 }
 
@@ -331,13 +335,22 @@ pub fn fast_release(pattern: bool, calibrated: bool) -> Report {
     report
 }
 
-/// What the fast design's test builds with blocks of changes report (gateware/fast, "The test
-/// build with blocks of changes"; issue #250, never to be released): [`fast_release`] under
-/// another name, with the field that says it sends them.
+/// What the fast design's builds that send blocks of changes wherever they save something report
+/// (gateware/fast, "Blocks of changes"; issue #250): [`fast_release`] under another name, with the fields
+/// that say it sends them and that an older host cannot read it.
 pub fn fast_changes(pattern: bool, calibrated: bool) -> Report {
     let mut report = fast_release(pattern, calibrated);
     report.name = if pattern { "fast changes pattern" } else { "fast changes test" }.to_string();
     report.features.sends_changes = true;
+    report.features.interface = Some(INTERFACE_CHANGES);
+    report
+}
+
+/// The same of the builds that send blocks of changes only when needed (gateware/fast, "Changes when
+/// needed"): [`fast_changes`] under another name.
+pub fn fast_needed(pattern: bool, calibrated: bool) -> Report {
+    let mut report = fast_changes(pattern, calibrated);
+    report.name = if pattern { "fast needed pattern" } else { "fast needed" }.to_string();
     report
 }
 
@@ -358,6 +371,17 @@ fn field(tag: u16, body: &[u32]) -> Vec<u32> {
 }
 
 impl Report {
+    /// Why this version of Logica cannot use the design, in words for the person: it is of a later
+    /// interface than [`INTERFACE_CHANGES`]. `None` when it can.
+    pub fn too_new(&self) -> Option<String> {
+        let interface = self.features.interface.unwrap_or(INTERFACE);
+        (interface > INTERFACE_CHANGES).then(|| {
+            format!(
+                "The analyser's FPGA design has interface {interface}, and this version of Logica knows them up to {INTERFACE_CHANGES}, so it cannot capture with it. Update Logica."
+            )
+        })
+    }
+
     /// The report as the words of a frame, the way the reference says a design builds it.
     /// `Err` for a report that could not be read back: no modes, a width that is not 4, 8, 16
     /// or 32, a name that is too long or holds a zero byte.
@@ -517,7 +541,7 @@ impl Report {
             }
             let body = &words[at + 1..at + 1 + length];
             at += 1 + length;
-            if (1..=TAG_OFFERED).contains(&tag) || tag == TAG_BLOCKS {
+            if (1..=TAG_BLOCKS).contains(&tag) {
                 // a tag that is known twice is a design that is wrong, not one that is newer
                 if seen & (1 << tag) != 0 {
                     return Err(ReportError::Malformed("a field is there twice"));
