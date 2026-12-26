@@ -292,7 +292,7 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   {
     "name": "device.list",
-    "summary": "Connected and available devices with capabilities, lease holders and setup hints.",
+    "summary": "Connected and available devices with capabilities, lease holders and setup hints. New devices are looked for when no capture runs.",
     "safety": "read",
     "lease": false,
     "longRunning": false,

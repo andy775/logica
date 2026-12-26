@@ -254,6 +254,10 @@ start. Its memory follows activity, not length:
 - Other bucket sizes are derived by summing; sparse chunks answer from their offsets; quiet chunks
   need nothing. A query is exact for any bucket size. A saturated coarse bucket is answered from
   the chunk's fine level, which always exists then.
+- A bucket that begins or ends between two samples of a level needs the chunk's payload, 2 MiB read
+  back from the disk once the cache has pushed it out. An overview of a long capture would read
+  nearly all of it, so `waveform.get` lines its buckets up with a level once they are four times as long
+  as that level's: they begin less than a quarter of a bucket earlier, and `from` in the answer says where.
 
 A global fine level would cost about 2 bytes per 256 samples per channel even on idle lines (about
 330 MB for 5e9 samples on 8 channels); per-chunk levels avoid that.
@@ -336,12 +340,19 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   sample, one bit per channel), **per-channel bit blocks**, or **transition lists**. A sink writes
   them into the store.
 - The device runs on its own thread and hands its blocks over a bounded queue to the engine, which
-  writes them into the capture's store whenever it polls (before every command, and every 50 ms
-  while a capture runs). The capture is in the session from its first block, in the state
+  writes them into the capture's store whenever it polls (before every command, and 2 ms after the
+  last poll while a capture runs). The capture is in the session from its first block, in the state
   `capturing`, so it can be drawn, measured and decoded while it grows; the bound (64 MiB of data in
   flight, not a count of messages) holds memory steady (a faster device waits) while holding
   tens of milliseconds of a fast stream, so a pause of the poll does not stall the device's reads. Each poll takes in data for at most 25 ms so commands stay
-  responsive.
+  responsive, and for as long again as the commands since the last poll took (at most a second),
+  so that it catches up after them.
+- **Commands and the intake take turns** on the engine's one lock, so while a command runs, nothing
+  is taken in. The 64 MiB hold 0.27 s of a busy signal at 250 MB/s; after that the device waits, then
+  its own memory fills, and then it drops samples. So a command that is run while a capture
+  runs has to be short whatever the capture's length: `waveform.get` lines wide buckets up with the levels
+  of detail, and `device.list` asks no driver, as one may take a second to answer. A few commands are still
+  long, such as adding a decoder to a long capture (#396).
 - Our analyser's driver reads the link on the device thread and does the rest of the intake on
   three more, each with a queue bounded in bytes (`devices/fnirsi-dla/driver/src/capture/stages.rs`):
   framing (blocks and their checksums), decoding (blocks to runs; the samples of a plain block
