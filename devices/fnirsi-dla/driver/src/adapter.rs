@@ -93,8 +93,34 @@ fn our_firmware_note(version: [u8; 3], link: u8) -> String {
 fn our_firmware_info(mut transport: NusbTransport) -> Option<DeviceInfo> {
     let (port, link_speed) = (transport.port_path(), transport.link_speed());
     let serial = read_serial(&mut transport);
-    let firmware = Firmware::identify(UsbLink::new(transport)).ok()?;
-    Some(our_firmware_listing(firmware.description(), serial, port, link_speed))
+    let mut firmware = Firmware::identify(UsbLink::new(transport)).ok()?;
+    Some(listed_with_its_design(&mut firmware, serial, port, link_speed))
+}
+
+/// [`our_firmware_listing`], where the firmware knows less of the design than this version of
+/// Logica: the firmware fits one interface and says of any other that it does not fit it. The ones
+/// after it change what the design sends, not what the firmware does (ADR 0021), so the design is
+/// asked for its report then, and what that says counts.
+fn listed_with_its_design<L: Link>(
+    firmware: &mut Firmware<L>,
+    serial: Option<String>,
+    port: Option<String>,
+    link_speed: Option<String>,
+) -> DeviceInfo {
+    let mut description = *firmware.description();
+    let mut too_new = None;
+    if description.design == Some(ours_wire::DesignState::OtherInterface)
+        && let Ok(Some(Ok(report))) = firmware.design_report()
+    {
+        too_new = report.too_new();
+        description.design = Some(ours_wire::DesignState::Answered);
+    }
+    let mut info = our_firmware_listing(&description, serial, port, link_speed);
+    if too_new.is_some() {
+        // a newer Logica reads it; writing the firmware again would not help
+        (info.waiting, info.channels, info.needs_firmware) = (too_new, 0, false);
+    }
+    info
 }
 
 /// What the list says of an analyser with our firmware: one that captures on USB 3 with the
@@ -205,8 +231,9 @@ impl FnirsiDlaEngineDriver {
             let (port, link_speed) = (transport.port_path(), transport.link_speed());
             let serial = read_serial(&mut transport);
             let link = UsbLink::new(transport).counting(Arc::clone(&bench.reaps));
-            let firmware = Firmware::identify(link).map_err(|error| DeviceError::new(error.to_string()))?;
-            let info = our_firmware_listing(firmware.description(), serial, port, link_speed);
+            let mut firmware =
+                Firmware::identify(link).map_err(|error| DeviceError::new(error.to_string()))?;
+            let info = listed_with_its_design(&mut firmware, serial, port, link_speed);
             if let Some(why) = info.waiting {
                 return Err(DeviceError::new(why));
             }
@@ -499,6 +526,39 @@ mod tests {
         assert_eq!(listed(2, None, Some(Usb2Why::NoHost), relays), (true, false), "another port helps");
         assert_eq!(listed(2, None, None, relays), (true, false), "a firmware that does not say why");
         assert_eq!(listed(3, None, None, 0), (true, true), "a build that cannot relay");
+    }
+
+    /// The analyser with firmware as it is installed (the fake runs its command code), whose design
+    /// has `interface`, after the firmware read the design's report.
+    fn lists_a_design_of(interface: u32) -> (DeviceInfo, DeviceInfo) {
+        use crate::ours::tests::Fake;
+        use logica_fnirsi_dla_protocol::design::fast_needed;
+        let mut report = fast_needed(false, true);
+        report.features.interface = Some(interface);
+        let mut fake = Fake::new(ours_wire::MODEL_DLA32);
+        fake.commands.set_link(logica_dla_firmware::commands::LINK_USB3);
+        fake.chip.report = Some(report.encode().unwrap());
+        let mut firmware = Firmware::identify(&mut fake).unwrap();
+        firmware.design_report().unwrap();
+        let description = firmware.describe().unwrap();
+        let before = our_firmware_listing(&description, None, Some("1-2".into()), None);
+        (before, listed_with_its_design(&mut firmware, None, Some("1-2".into()), None))
+    }
+
+    #[test]
+    fn a_design_with_blocks_of_changes_is_refused_by_the_firmwares_word_and_taken_by_its_report() {
+        use logica_fnirsi_dla_protocol::design::{INTERFACE, INTERFACE_CHANGES};
+        // a Logica from before goes by what the firmware says: it says why before any capture
+        let (before, now) = lists_a_design_of(INTERFACE_CHANGES);
+        assert!(before.waiting.unwrap().contains("does not fit this firmware"));
+        assert_eq!((now.waiting, now.channels, now.needs_firmware), (None, 32, false));
+        // today's design with today's interface: nothing changes
+        let (before, now) = lists_a_design_of(INTERFACE);
+        assert_eq!((before.waiting, now.waiting, now.channels), (None, None, 32));
+        // and one from after this version of Logica
+        let (_, now) = lists_a_design_of(INTERFACE_CHANGES + 1);
+        assert!(now.waiting.unwrap().contains("Update Logica"));
+        assert_eq!((now.channels, now.needs_firmware), (0, false));
     }
 
     fn described(link: u8) -> ours_wire::Description {

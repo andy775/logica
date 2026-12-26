@@ -1389,7 +1389,7 @@ impl<L: Link + Send> OurAnalyser<L> {
         } else {
             trigger.map_or(StartRule::FromZero, |trigger| StartRule::BeforeTrigger(u64::from(trigger.before)))
         };
-        // only a test design says that it sends blocks of changes (#250); from any other they are
+        // a design says that it sends blocks of changes (ADR 0021); from any other they are
         // refused, as blocks with a flag that is not known
         let changes = self.report.as_ref().is_some_and(|report| report.features.sends_changes);
         let mut wrong: Option<DeviceError> = None;
@@ -1609,6 +1609,10 @@ impl<L: Link + Send> Device for OurAnalyser<L> {
     }
 
     fn configure(&mut self, config: &CaptureConfig) -> Result<(), DeviceError> {
+        // firmware that says what it finds has the list refuse it already
+        if let Some(why) = self.report.as_ref().and_then(Report::too_new) {
+            return Err(DeviceError::new(why));
+        }
         self.capabilities.check(config)?;
         if config.mode != CaptureMode::Stream {
             return Err(DeviceError::new("Logica's capture design streams; choose Stream."));
