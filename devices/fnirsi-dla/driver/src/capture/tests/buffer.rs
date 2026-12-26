@@ -50,6 +50,28 @@ fn check(sink: &Recorder, lines: &[u32], truth: &[u32], what: &str) {
 }
 
 #[test]
+fn an_empty_plain_block_after_a_gap_does_not_move_the_end() {
+    for (width, lines) in [(Width::W8, [0, 1]), (Width::W16, [0, 9]), (Width::W32, [0, 20])] {
+        let mut sink = Recorder::default();
+        let mut feeder = feeder(&lines, 1, 1 << 40, 0, &mut sink);
+        feeder.block(0, &[(0, 9)], &mut sink).unwrap();
+        let taken = Taken {
+            sequence: 2,
+            first: 1_000,
+            samples: 0,
+            gap: None,
+            last: false,
+            trigger: false,
+            start: Start::Known(0),
+        };
+        feeder.words(width, &taken, &[], &mut sink).unwrap();
+        assert_eq!(feeder.samples(), 10, "{width:?}");
+        feeder.send(&mut sink).unwrap();
+        assert_eq!(sink.end, 10, "{width:?}");
+    }
+}
+
+#[test]
 fn a_change_right_after_a_full_buffer_is_kept() {
     // the sample that begins the capture, a buffer of samples that change each time, and then
     // the level the buffer did not end on, for long

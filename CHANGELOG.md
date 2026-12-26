@@ -10,8 +10,8 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 ### Changed
 
 - **A live capture with Logica's firmware on the DLA uses less of the computer's processor.** Taking in
-  a busy signal needs 13 to 39 % of the processor time it did, depending on the channels and the
-  signal. Measured with generated streams on macOS; not run on a device. (#381)
+  a busy signal needs about 35 to 50 % less processor time in all, with the USB reads and the storing:
+  measured on a DLA-32 Plus on macOS, where the gain is largest. (#381)
 
 - **An analyser with Logica's firmware has a name on USB,** "Logica DLA-32 Plus" from "Logica", so
   that it can be told from other makers' devices with the same USB ID. Logica accepts these names,

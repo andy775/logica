@@ -24,6 +24,8 @@ logica-dla-bootloader = { path = "../../../firmware/bootloader", features = ["si
 logica-dla-firmware = { path = "../../../firmware/application" }
 # dla_play has the test board play generated signals and compares what is decoded from the capture
 logica-protocols.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
 # benches/intake_cpu reads the process's and a thread's processor time, which the standard library
 # does not give (in the lock file already, through nusb)
 rustix = { version = "1.1", default-features = false, features = ["time"] }

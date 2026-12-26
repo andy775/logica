@@ -457,6 +457,10 @@ impl Feeder {
         words: &[u32],
         sink: &mut dyn BlockSink,
     ) -> Result<(), DeviceError> {
+        // a block of no samples says nothing of the gap before it: the end stays where it was
+        if words.is_empty() {
+            return Ok(());
+        }
         let whole = words.len() as u64 * u64::from(32 / width.bits()) == taken.samples;
         // where it begins in the capture, if it is all in it (an index can be anything there is)
         let kept = |base: u64| {

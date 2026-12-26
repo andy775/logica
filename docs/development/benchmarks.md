@@ -234,8 +234,17 @@ numbers, and no device was used.
 What the rate tables above do not say: how much of the computer a capture takes at the analyser's
 own pace. `cargo bench -p logica-fnirsi-dla --bench intake_cpu` gives the driver's stages a
 generated stream in reads of 4,096 bytes, as macOS does, and measures the processor time of all threads.
-Same machine, no analyser; the reads of the link are not in it. Processor seconds for a second of
-signal, median (least to most) of three rounds of two runs, before and after in turn, one-minute
+Same machine, no analyser. **What the table includes:** the driver's three stages, from the bytes of a
+read to the edges and bits they hand on, into a sink that only counts. **What it leaves out:** the
+USB reads, the capture store and the rest of the engine, so a whole capture gains less:
+
+| What is counted | Less processor time on busy signals, today's blocks |
+|---|---|
+| The driver's stages alone (the table below) | 61 to 87 % |
+| The stages and a capture store in memory | 40 to 73 % |
+| The whole process on a DLA-32 Plus, with the USB reads and the store | about 35 to 50 % (first runs; the exact numbers follow) |
+
+In the table below: processor seconds for a second of signal, median (least to most) of three rounds of two runs, before and after in turn, one-minute
 load 2.0 to 4.7. `moderate` is 8 million changes a second of one line, `dense` 9 to 70
 million, `steps` all lines at a new level 8 million times a second. A quiet signal takes 0.003 or
 less either way.

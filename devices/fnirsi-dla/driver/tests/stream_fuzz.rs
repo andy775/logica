@@ -388,13 +388,18 @@ fn a_stream_with_garbage_and_lost_bytes_gives_the_edges_of_the_blocks_that_came_
 }
 
 /// A stream whose signal is by turns quiet, moderate, busy and noise, so that plain blocks and
-/// blocks of runs follow each other, from either encoder.
+/// blocks of runs follow each other, from either encoder, and mostly with a trigger.
 fn turns(rng: &mut Rng, width: Width, length: u64) -> Vec<Packed> {
     let mut blocks = Vec::new();
     let mut out = |block: &Packed| blocks.push(*block);
     let (mut value, mut percent) = (rng.next() as u32, 0);
-    let mut sample = |rng: &mut Rng| {
-        if rng.chance(1) && rng.chance(10) {
+    // samples of noise from the trigger's on are a plain block that carries it
+    let (fires, noise) = (rng.chance(80), rng.chance(50));
+    let trigger = rng.below(length);
+    let mut sample = |rng: &mut Rng, fired: bool| {
+        if fired && noise {
+            percent = 100;
+        } else if rng.chance(1) && rng.chance(10) {
             percent = [0, 2, 30, 100][rng.below(4) as usize];
         }
         if rng.chance(percent) {
@@ -405,8 +410,12 @@ fn turns(rng: &mut Rng, width: Width, length: u64) -> Vec<Packed> {
     if rng.chance(50) {
         // its last block may end inside a word
         let mut encoder = Encoder::new(width);
-        for _ in 0..length {
-            encoder.push(sample(rng), &mut out);
+        for at in 0..length {
+            let fired = fires && at == trigger;
+            if fired {
+                encoder.trigger(&mut out);
+            }
+            encoder.push(sample(rng, fired), &mut out);
             if rng.below(5_000) == 0 {
                 encoder.drop_samples(rng.range(1, 3_000), &mut out);
             }
@@ -416,7 +425,12 @@ fn turns(rng: &mut Rng, width: Width, length: u64) -> Vec<Packed> {
         let mut encoder = WordEncoder::new(width, rng.range(300, 20_000));
         let per_word = 32 / width.bits();
         for clock in 0..length / u64::from(per_word) {
-            let word = (0..per_word).fold(0, |word, place| word | sample(rng) << (place * width.bits()));
+            let fired = fires && clock == trigger / u64::from(per_word);
+            if fired {
+                encoder.cut(&mut out);
+            }
+            let word =
+                (0..per_word).fold(0, |word, place| word | sample(rng, fired) << (place * width.bits()));
             encoder.push(word, clock, &mut out);
             if rng.below(2_000) == 0 {
                 encoder.drop_words(rng.range(1, 400), &mut out);
@@ -428,25 +442,29 @@ fn turns(rng: &mut Rng, width: Width, length: u64) -> Vec<Packed> {
 }
 
 /// The slow way that the fast ones are held against: one run of equal samples at a time, folded
-/// samples taken apart here, without `Feeder::block` and `Feeder::words`.
+/// samples taken apart here, without `Feeder::block` and `Feeder::words`. Says whether the trigger
+/// came. The stages still tell it from a block after the capture's end (`late`), the intake not.
 fn a_run_at_a_time(
     bytes: &[u8],
     width: Width,
     times: u64,
     wanted: u64,
+    late: bool,
     feeder: Feeder,
     sink: &mut Recorder,
-) -> Feeder {
+) -> (Feeder, bool) {
     let mut feeder = feeder.awaiting_start();
+    let mut fired = false;
     let mut runs: Vec<Run> = Vec::new();
     let _ = Reader::with_start(width, StartRule::FromZero).push(bytes, &mut |item| {
-        if feeder.done() {
-            return;
-        }
+        let was_done = feeder.done();
         match item {
             Item::Run(run) => runs.push(run),
             Item::Block(taken) => {
                 for run in runs.drain(..) {
+                    if feeder.done() {
+                        break;
+                    }
                     let lines = 4 / times;
                     let parts = |time| (run.value >> (time * lines)) & ((1 << lines) - 1);
                     if times == 1 || (1..times).all(|time| parts(time) == parts(0)) {
@@ -467,21 +485,31 @@ fn a_run_at_a_time(
                         }
                     }
                 }
-                if !feeder.done() {
+                let fires = taken.trigger && !fired;
+                if !feeder.done() || (fires && (late || !was_done)) {
                     feeder.start(&taken, sink).unwrap();
                     match &taken.gap {
                         Some(gap) if gap.blocks > 0 => feeder.lost(gap, taken.sequence),
                         Some(gap) => feeder.dropped(gap.at, gap.samples),
                         None => {}
                     }
+                    if fires {
+                        fired = true;
+                        if !feeder.start_unknown()
+                            && let Some(place) = feeder.trigger_place(taken.first)
+                        {
+                            sink.trigger(place);
+                        }
+                    }
                 }
             }
+            _ if was_done => {}
             Item::Skipped { bytes } => feeder.skipped(bytes),
             Item::Refused(error) => feeder.refused(&error),
         }
     });
     feeder.send(sink).unwrap();
-    feeder
+    (feeder, fired)
 }
 
 /// The stages take plain blocks as they are, the intake on one thread makes runs of them as the
@@ -502,6 +530,16 @@ fn the_stages_and_the_intake_give_what_a_run_at_a_time_gives() {
                 blocks[at][place] ^= 1 << rng.below(32);
                 blocks[at][255] = crc32(&blocks[at][..255]);
             }
+            if rng.chance(30) && blocks.len() > 2 {
+                // or one that ends with a block of no samples, mostly after one that is lost
+                if rng.chance(70) {
+                    blocks.remove(blocks.len() - 2);
+                }
+                let last = blocks.last_mut().unwrap();
+                last[0] &= !(1 << 2);
+                last[4..255].fill(0);
+                last[255] = crc32(&last[..255]);
+            }
             let mut bytes: Vec<u8> = blocks.iter().flat_map(block_to_bytes).collect();
             if rng.chance(40) {
                 bytes = edit(rng, &bytes, 0).0;
@@ -513,28 +551,30 @@ fn the_stages_and_the_intake_give_what_a_run_at_a_time_gives() {
             };
             let wanted = if rng.chance(50) { 1 << 40 } else { rng.range(1, length * u64::from(times)) };
             let skip = if rng.chance(50) { 0 } else { rng.range(1, 3_000) };
-            let feeder = || {
+            let new_feeder = || {
                 let infos = lines.iter().map(|&line| info(line)).collect();
                 Feeder::new(lines.clone(), infos, 1e6, wanted).folded(times).skipping(skip)
             };
             let piece = rng.range(1, 9_000) as usize;
 
             let mut one = Recorder::default();
-            let mut intake = Intake::new(width, StartRule::FromZero, feeder());
+            let mut intake = Intake::new(width, StartRule::FromZero, new_feeder());
             let failed = bytes.chunks(piece).find_map(|piece| intake.push(piece, &mut one).err());
             let mut many = Recorder::default();
-            let ((), outcome) = stages::run(width, StartRule::FromZero, feeder(), &mut many, |feed| {
+            let ((), outcome) = stages::run(width, StartRule::FromZero, new_feeder(), &mut many, |feed| {
                 let _ = bytes.chunks(piece).all(|piece| feed.push(piece));
             });
 
-            let mut slow = Recorder::default();
-            let reference = a_run_at_a_time(&bytes, width, times.into(), wanted, feeder(), &mut slow);
-
             let what = format!("{width:?}, {times} times, lines {lines:?}, wanted {wanted}, skip {skip}");
             assert_eq!(outcome.error, failed, "{what}");
-            for (way, sink, feeder) in
-                [("the intake", &one, &intake.feeder), ("the stages", &many, &outcome.feeder)]
-            {
+            for (way, late, sink, feeder, fired) in [
+                ("the intake", false, &one, &intake.feeder, intake.fired()),
+                ("the stages", true, &many, &outcome.feeder, outcome.fired),
+            ] {
+                let mut slow = Recorder::default();
+                let (reference, slow_fired) =
+                    a_run_at_a_time(&bytes, width, times.into(), wanted, late, new_feeder(), &mut slow);
+                assert_eq!((fired, sink.trigger), (slow_fired, slow.trigger), "{way}, {what}: the trigger");
                 assert!(sink.initial == slow.initial, "{way}, {what}: the first levels");
                 assert!(sink.edges == slow.edges, "{way}, {what}: the edges");
                 assert_eq!(sink.end, slow.end, "{way}, {what}: the end");

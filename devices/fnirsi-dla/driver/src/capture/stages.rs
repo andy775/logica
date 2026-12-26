@@ -356,9 +356,24 @@ impl Feed<'_> {
     /// [`Feed::done`] and [`Feed::started`] say how things are: for a read that found the link
     /// quiet, which is when it matters.
     pub fn settle(&self) {
+        #[cfg(test)]
+        let mut moved = (0, Instant::now());
         while !self.aborted()
             && self.0.finished.load(Ordering::Acquire) < self.0.given.load(Ordering::Acquire)
         {
+            // in the tests stages that stand still fail, and do not hang
+            #[cfg(test)]
+            {
+                let finished = self.0.finished.load(Ordering::Acquire);
+                if finished != moved.0 {
+                    moved = (finished, Instant::now());
+                }
+                let given = self.0.given.load(Ordering::Acquire);
+                assert!(
+                    moved.1.elapsed() < tests::HUNG,
+                    "the stages stand still: {finished} of {given} pieces are finished"
+                );
+            }
             std::thread::sleep(std::time::Duration::from_micros(200));
         }
     }
@@ -596,6 +611,10 @@ mod tests {
     use super::*;
 
     const LATE: Duration = Duration::from_millis(100);
+    /// Only a failure waits this long: no computer is so busy that a wake takes it.
+    pub const HUNG: Duration = Duration::from_secs(10);
+    /// A limit that is not what ends a wait here.
+    const NEVER: Duration = Duration::from_secs(3_600);
 
     #[test]
     fn a_queue_that_is_full_or_empty_counts_who_waited_and_how_long() {
@@ -640,10 +659,23 @@ mod tests {
         assert_eq!(queue.lock().flow.empty.times, 0);
     }
 
-    /// What one call takes, and whether it says there may be more.
-    fn many(queue: &Queue<u8>, enough: usize, within: Duration) -> (bool, Vec<u8>) {
-        let mut taken = Vec::new();
-        (queue.pop_many(enough, within, &mut taken), taken)
+    /// What one call takes on a thread of its own, and whether it says there may be more, while
+    /// `meanwhile` runs on this one. A call that does not return fails.
+    fn many(queue: &Queue<u8>, enough: usize, within: Duration, meanwhile: impl FnOnce()) -> (bool, Vec<u8>) {
+        std::thread::scope(|scope| {
+            let (tell, told) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let mut taken = Vec::new();
+                let more = queue.pop_many(enough, within, &mut taken);
+                let _ = tell.send((more, taken));
+            });
+            meanwhile();
+            told.recv_timeout(HUNG).unwrap_or_else(|_| {
+                let held = queue.lock().bytes;
+                queue.abort();
+                panic!("the one that empties the queue was not woken: {held} bytes are in it")
+            })
+        })
     }
 
     #[test]
@@ -653,53 +685,129 @@ mod tests {
             assert!(queue.push(item, 4));
         }
         // whole items, so the last may reach over
-        assert_eq!(many(&queue, 10, LATE * 100), (true, vec![0, 1, 2]));
+        assert_eq!(many(&queue, 10, NEVER, || ()), (true, vec![0, 1, 2]));
         queue.close();
-        assert_eq!(many(&queue, 10, LATE * 100), (true, vec![3, 4]));
-        assert_eq!(many(&queue, 10, LATE * 100), (false, vec![]));
+        assert_eq!(many(&queue, 10, NEVER, || ()), (true, vec![3, 4]));
+        assert_eq!(many(&queue, 10, NEVER, || ()), (false, vec![]));
     }
 
     #[test]
-    fn few_items_wait_for_more_but_not_for_long_and_enough_wakes_at_once() {
+    fn few_items_wait_for_more_but_not_for_long() {
         let queue: Queue<u8> = Queue::new(100);
         assert!(queue.push(1, 4));
         let since = Instant::now();
-        assert_eq!(many(&queue, 10, LATE), (true, vec![1]));
+        assert_eq!(many(&queue, 10, LATE, || ()), (true, vec![1]));
         assert!(since.elapsed() >= LATE);
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| many(&queue, 10, LATE * 600));
-            for item in 2..5 {
-                std::thread::sleep(LATE / 10);
-                assert!(queue.push(item, 4));
-            }
-            assert_eq!(reader.join().unwrap(), (true, vec![2, 3, 4]));
-        });
     }
 
     #[test]
-    fn on_a_quiet_queue_the_first_item_wakes_and_so_do_the_end_and_a_failure() {
+    fn enough_items_the_end_and_a_failure_wake_at_once() {
+        let later = |queue: &Queue<u8>, items: &[u8]| {
+            for &item in items {
+                std::thread::sleep(LATE / 10);
+                assert!(queue.push(item, 4));
+            }
+        };
         let queue: Queue<u8> = Queue::new(100);
-        std::thread::scope(|scope| {
-            // the time to wait is long over when it comes
-            let reader = scope.spawn(|| many(&queue, 10, Duration::from_millis(1)));
+        assert_eq!(many(&queue, 10, NEVER, || later(&queue, &[1, 2, 3])), (true, vec![1, 2, 3]));
+        let ends = || {
+            later(&queue, &[4]);
+            queue.close();
+        };
+        assert_eq!(many(&queue, 10, NEVER, ends), (true, vec![4]));
+        let queue: Queue<u8> = Queue::new(100);
+        let fails = || {
+            later(&queue, &[1]);
+            queue.abort();
+        };
+        assert_eq!(many(&queue, 10, NEVER, fails), (false, vec![]));
+        assert!(!queue.push(2, 4));
+    }
+
+    #[test]
+    fn on_a_quiet_queue_the_first_item_wakes() {
+        let queue: Queue<u8> = Queue::new(100);
+        let comes = || {
+            // the time to wait for more is over by then
             std::thread::sleep(LATE);
             assert!(queue.push(1, 4));
-            assert_eq!(reader.join().unwrap(), (true, vec![1]));
-            let reader = scope.spawn(|| many(&queue, 10, LATE * 600));
-            std::thread::sleep(LATE / 10);
-            assert!(queue.push(2, 4));
-            queue.close();
-            assert_eq!(reader.join().unwrap(), (true, vec![2]));
+        };
+        assert_eq!(many(&queue, 10, Duration::ZERO, comes), (true, vec![1]));
+    }
+
+    struct Nowhere;
+
+    impl BlockSink for Nowhere {
+        fn begin(
+            &mut self,
+            _: &[logica_core::capture::ChannelInfo],
+            _: &[logica_core::store::Level],
+            _: f64,
+        ) -> Result<(), DeviceError> {
+            Ok(())
+        }
+        fn block(&mut self, _: logica_device::Block<'_>) -> Result<(), DeviceError> {
+            Ok(())
+        }
+        fn note(&mut self, _: logica_core::capture::Note) {}
+    }
+
+    /// 5,000 samples of 8 lines, and a feeder for one of them.
+    fn a_stream() -> (Vec<u8>, Feeder) {
+        let mut encoder = logica_fnirsi_dla_protocol::packed::Encoder::new(Width::W8);
+        let mut bytes = Vec::new();
+        let mut out = |block: &_| {
+            bytes.extend_from_slice(&logica_fnirsi_dla_protocol::packed::block_to_bytes(block));
+        };
+        for sample in 0..5_000 {
+            encoder.push(sample & 0xFF, &mut out);
+        }
+        encoder.finish(&mut out);
+        let info = logica_core::capture::ChannelInfo {
+            index: 0,
+            name: "CH0".into(),
+            colour: None,
+            enabled: true,
+            threshold_volts: None,
+        };
+        (bytes, Feeder::new(vec![0], vec![info], 1e6, 1 << 40))
+    }
+
+    #[test]
+    fn pieces_that_are_taken_together_are_all_counted_as_finished() {
+        // one stage after the other on this thread: what is queued is taken at once
+        let (bytes, feeder) = a_stream();
+        let shared = Shared::new();
+        let pieces = bytes.chunks(400);
+        let given = pieces.len() as u64;
+        assert!(given > 10 && bytes.len() < ENOUGH_BYTES);
+        for piece in pieces {
+            assert!(shared.pieces.push(piece.to_vec(), piece.len()));
+        }
+        shared.pieces.close();
+        let mut feeder = feeder.awaiting_start();
+        framing(&shared);
+        assert_eq!(shared.frames.lock().items.len(), 1, "one step for all of them");
+        decoding(&shared, Width::W8, StartRule::FromZero);
+        feeding(&shared, Width::W8, &mut feeder, &mut false, &mut Nowhere);
+        assert_eq!(feeder.samples(), 5_000);
+        assert_eq!(shared.finished.load(Ordering::Acquire), given);
+    }
+
+    #[test]
+    fn a_little_after_a_quiet_time_goes_through_though_no_more_comes() {
+        let (bytes, feeder) = a_stream();
+        let (first, rest) = bytes.split_at(1_024);
+        let ((), outcome) = run(Width::W8, StartRule::FromZero, feeder, &mut Nowhere, |feed| {
+            std::thread::sleep(GATHER * 10);
+            assert!(feed.push(first));
+            feed.settle();
+            assert!(feed.started());
+            assert!(feed.push(rest));
+            feed.settle();
         });
-        let queue: Queue<u8> = Queue::new(100);
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| many(&queue, 10, LATE * 600));
-            std::thread::sleep(LATE / 10);
-            assert!(queue.push(1, 4));
-            queue.abort();
-            assert_eq!(reader.join().unwrap(), (false, vec![]));
-            assert!(!queue.push(2, 4));
-        });
+        assert!(outcome.error.is_none());
+        assert_eq!(outcome.feeder.samples(), 5_000);
     }
 
     #[test]

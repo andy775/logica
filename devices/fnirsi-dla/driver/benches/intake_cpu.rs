@@ -1,7 +1,8 @@
 #![allow(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss)]
 //! What the computer's processor spends on taking a packed stream in, without the analyser
 //! (`docs/development/benchmarks.md`, "The processor time of the intake"). Run with
-//! `cargo bench -p logica-fnirsi-dla --bench intake_cpu`.
+//! `cargo bench -p logica-fnirsi-dla --bench intake_cpu` on macOS or Linux; on Windows it builds and
+//! measures nothing.
 //!
 //! For each stream mode of the DLA-32 Plus and four signals it makes the packed stream with the
 //! packer's reference and measures what is below. The signals are `quiet`; `moderate`, 8 million
@@ -34,7 +35,6 @@ use logica_fnirsi_dla::capture::{Feeder, stages};
 use logica_fnirsi_dla_protocol::packed::{
     Framer, Item, Sequencer, StartRule, Width, WordEncoder, block_to_bytes,
 };
-use rustix::time::{ClockId, clock_gettime};
 
 /// A stream mode: `rate` samples of `width` a second, each of `times` sample times.
 struct Mode {
@@ -194,9 +194,29 @@ impl BlockSink for Counting {
     fn note(&mut self, _: Note) {}
 }
 
-fn spent(clock: ClockId) -> f64 {
-    let time = clock_gettime(clock);
+/// Whose processor time.
+#[derive(Clone, Copy)]
+enum Whose {
+    Process,
+    Thread,
+}
+
+#[cfg(unix)]
+fn spent(whose: Whose) -> f64 {
+    use rustix::time::{ClockId, clock_gettime};
+    let time = clock_gettime(match whose {
+        Whose::Process => ClockId::ProcessCPUTime,
+        Whose::Thread => ClockId::ThreadCPUTime,
+    });
     time.tv_sec as f64 + time.tv_nsec as f64 / 1e9
+}
+
+/// Not read here (`main` says so and measures nothing).
+#[cfg(not(unix))]
+fn spent(whose: Whose) -> f64 {
+    match whose {
+        Whose::Process | Whose::Thread => f64::NAN,
+    }
 }
 
 /// The median of `runs` and how far they reach, as text.
@@ -210,13 +230,13 @@ fn unpack(mode: &Mode, bytes: &[u8]) -> f64 {
     let mut framer = Framer::with_checksum(crc32fast::hash);
     let mut sequencer = Sequencer::with_start(mode.width, StartRule::FromZero);
     let mut found = 0u64;
-    let from = spent(ClockId::ThreadCPUTime);
+    let from = spent(Whose::Thread);
     for piece in bytes.chunks(64 << 10) {
         framer.push(piece, &mut |frame| {
             sequencer.frame(&frame, &mut |item| found += u64::from(matches!(item, Item::Block(_)))).unwrap();
         });
     }
-    let took = spent(ClockId::ThreadCPUTime) - from;
+    let took = spent(Whose::Thread) - from;
     assert_eq!(found, bytes.len() as u64 / 1024);
     took
 }
@@ -241,11 +261,11 @@ fn at_its_pace(bytes: &[u8], seconds: f64, take: &mut dyn FnMut(&[u8])) {
 
 /// The processor time of the pace alone, which is the bench's and not the driver's.
 fn pace(bytes: &[u8], seconds: f64) -> f64 {
-    let from = spent(ClockId::ProcessCPUTime);
+    let from = spent(Whose::Process);
     at_its_pace(bytes, seconds, &mut |piece| {
         std::hint::black_box(piece);
     });
-    spent(ClockId::ProcessCPUTime) - from
+    spent(Whose::Process) - from
 }
 
 /// The processor time of all threads.
@@ -260,11 +280,11 @@ fn chain(mode: &Mode, bytes: &[u8], seconds: f64, sink: &mut dyn BlockSink) -> f
     let channels = 0..mode.channels;
     let feeder = Feeder::new(channels.clone().collect(), channels.map(infos).collect(), 1e9, u64::MAX >> 12)
         .folded(mode.times);
-    let from = spent(ClockId::ProcessCPUTime);
+    let from = spent(Whose::Process);
     let ((), outcome) = stages::run(mode.width, StartRule::FromZero, feeder, sink, |feed| {
         at_its_pace(bytes, seconds, &mut |piece| assert!(feed.push(piece)));
     });
-    let took = spent(ClockId::ProcessCPUTime) - from;
+    let took = spent(Whose::Process) - from;
     assert!(outcome.error.is_none());
     assert!(outcome.feeder.samples() as f64 >= (seconds * mode.rate - 8.0) * f64::from(mode.times));
     if std::env::var_os("LOGICA_BENCH_FLOW").is_some() {
@@ -281,6 +301,10 @@ fn load() -> String {
 }
 
 fn main() {
+    if cfg!(not(unix)) {
+        println!("This benchmark reads the processor time with clocks that only macOS and Linux have.");
+        return;
+    }
     let seconds = number("LOGICA_BENCH_SECONDS", 1.0);
     let runs = number("LOGICA_BENCH_RUNS", 7.0).max(1.0) as usize;
     let only = std::env::var("LOGICA_BENCH_ONLY").unwrap_or_default();
