@@ -314,7 +314,9 @@ data, only what it draws. While the view moves, one read is always under way and
 for where the view is by then (`newest.ts`), so the picture follows a wheel or a drag instead of
 waiting for it to rest; each read covers the view and as much again to either side
 (`readRange`), so what comes into view while panning or zooming out is drawn before its own
-answer arrives. What was read but lies outside the view is not drawn, and a stretch that reaches
+answer arrives. The minimap and the look for devices keep to one read at a time too, and a window that cannot be
+seen (minimised, hidden or covered) asks for none of these (`asking.ts`): every read takes the engine's time
+from a running capture (#396). What was read but lies outside the view is not drawn, and a stretch that reaches
 out of the view (the selection, a marker's stretch) is cut off just outside it (`stretchToX`): a
 canvas computes with too little precision for an end billions of pixels away. A live view that
 follows the newest data reads only itself. The person's own panning is sent to the engine throttled and not
