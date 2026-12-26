@@ -56,8 +56,17 @@
 //
 // With CHANGES = 1 (with RELEASE = 1 too; rtl/fast_changes_top.v) the packer makes blocks of changes
 // in place of blocks of runs (gateware/packer/rtl/changes_packer.v; issue #250) and the report says
-// so (rtl/fast_changes_report.v). FOR TESTING ONLY, never in a release: README.md, "The test build
-// with blocks of changes". With 0 the design is what it was without the parameter.
+// so (rtl/fast_changes_report.v): README.md, "Blocks of changes". With 0 the design is what it was
+// without the parameter.
+//
+// With PLAIN_FROM under 1,920 too (rtl/fast_needed_top.v) the packer chooses by how full the memory is
+// (README.md, "Changes when needed"): while the link keeps up, a block whose changes take PLAIN_FROM
+// groups of 4 bits or more goes plain, which the computer reads with less work; once the memory holds
+// 2^PRESSED_LOG words of 16 bytes, only what changes would hardly make smaller does, until it holds
+// fewer than 2^EASED_LOG again. Without the memory, and until it is calibrated, the link never counts
+// as keeping up. For the bench a start's word 1 can name other levels for its capture: bits 17:14
+// PLAIN_FROM / 128 (15: always changes), 22:18 PRESSED_LOG, 27:23 EASED_LOG, each 0 for what the
+// design was built with.
 //
 // The builds with the modes also say in status words after the report which settings are in force
 // (rtl/fast_settings.v): the start's nonce, and how many frames were refused. TAKES says which
@@ -98,7 +107,11 @@ module fast_design #(
     parameter PACKED = 0,       // 1, with MODES = 1: the packer at a word a clock (above)
     parameter FLUSH_BITS = 17,  // with PACKED = 1: a block goes out 2^FLUSH_BITS word clocks (1 ms) after it began
     parameter RELEASE = 0,      // 1: the report offers the first release's rates (above)
-    parameter CHANGES = 0,      // 1: blocks of changes, for testing only (above)
+    parameter CHANGES = 0,      // 1: blocks of changes (above)
+    parameter PLAIN_FROM = 1920,            // with CHANGES = 1: under 1,920, changes when needed (above);
+                                            // a multiple of 128
+    parameter PRESSED_LOG = 21,             // 2^21 words of 16 bytes: 32 MiB
+    parameter EASED_LOG = 18,               // 4 MiB
     parameter [2:0] TAKES = 3'd0    // the settings frames taken: bit 0 trigger tables, 1 outputs, 2 light
 ) (
     input  wire        clk_50m,
@@ -173,6 +186,7 @@ module fast_design #(
     wire [31:0] start_more;
     wire [31:0] start_lanes_used;       // word 10: a bit a lane in use, 0 for all
     wire        setting_given;
+    wire [31:0] setting;                // word 1: the threshold, and the levels above
     wire [1:0]  asked_width = start_word[25:24];
     wire [1:0]  asked_times = start_word[27:26];
     wire [23:0] asked_ns = start_word[23:0];
@@ -315,6 +329,15 @@ module fast_design #(
     always @(posedge clk)
         width_code <= mode_asked == 3'd0 ? 2'd0 : mode_asked == 3'd1 ? 2'd1
                     : mode_asked == 3'd2 ? 2'd2 : 2'd3;
+    // whether the link keeps up (below), on the word clock: it may come a clock sooner or later
+    reg         pressed = 1'b1;
+    reg  [1:0]  easy_met = 2'b00;
+    always @(posedge clk_word) easy_met <= {easy_met[0], !pressed};
+    // the level from which a block goes plain meanwhile; crosses as the mode
+    localparam [3:0] PLAIN_AS_BUILT = PLAIN_FROM / 128;
+    reg  [3:0]  easy_from = PLAIN_AS_BUILT;
+    always @(posedge clk_word) if (!active)
+        easy_from <= setting_given && setting[17:14] != 4'd0 ? setting[17:14] : PLAIN_AS_BUILT;
     // the blocks' width code on the word clock, for the packer: crosses as the mode
     wire [1:0]  word_width = mode_word == 3'd0 ? 2'd0 : mode_word == 3'd1 ? 2'd1
                            : mode_word == 3'd2 ? 2'd2 : 2'd3;
@@ -347,7 +370,8 @@ module fast_design #(
             wire [1:0]  fold = mode_word == 3'd4 ? 2'd1 : mode_word == 3'd5 ? 2'd2 : 2'd0;
             changes_packer #(.FLUSH_BITS(FLUSH_BITS)) packer (
                 .clk(clk_word), .active(gate_active), .width(word_width), .fold(fold),
-                .in_valid(gate_valid), .in_word(gate_word), .in_cut(gate_cut),
+                .in_valid(gate_valid), .in_word(gate_word), .in_cut(gate_cut), .in_easy(easy_met[1]),
+                .easy_from(easy_from),
                 .out_valid(packed_valid), .out_word(packed_word),
                 .out_room(packed_room), .done(words_done), .lost());
             wire [31:0] block_data;
@@ -376,7 +400,6 @@ module fast_design #(
         end
     endgenerate
 
-    wire [31:0] setting;
     wire        core_wr_valid, core_rd_ready;
     wire [31:0] probe;
     // The report a describe frame gets (rtl/fast_report.v, from the protocol crate's
@@ -387,6 +410,11 @@ module fast_design #(
     generate
         if (RELEASE != 0 && CHANGES == 0) begin : release_report
             fast_release_report #(.PATTERN(PATTERN)) report (
+                .uncalibrated(report_uncalibrated),
+                .calibrated(report_calibrated),
+                .last(report_last));
+        end else if (CHANGES != 0 && PLAIN_FROM < 1920) begin : needed_report
+            fast_needed_report #(.PATTERN(PATTERN)) report (
                 .uncalibrated(report_uncalibrated),
                 .calibrated(report_calibrated),
                 .last(report_last));
@@ -522,6 +550,22 @@ module fast_design #(
         end
     end
     assign probe = {MEMORY != 0 && mem_ok, dropped_since, 4'b1010, most_held};
+
+    // ---- with changes when needed: whether the link keeps up, by what the memory holds ----
+    // The levels are powers of two, so that comparing takes little logic with a start's levels too.
+    wire [4:0]  pressed_log = setting_given && setting[22:18] != 5'd0 ? setting[22:18] : PRESSED_LOG[4:0];
+    wire [4:0]  eased_log = setting_given && setting[27:23] != 5'd0 ? setting[27:23] : EASED_LOG[4:0];
+    reg  [25:0] pressed_bits = 26'h3FFFFFF << PRESSED_LOG;  // the bits of `held` that say it is reached
+    reg  [25:0] eased_bits = 26'h3FFFFFF << EASED_LOG;
+    reg         held_much = 1'b0, held_little = 1'b0;
+    always @(posedge clk) begin
+        pressed_bits <= 26'h3FFFFFF << pressed_log;
+        eased_bits <= 26'h3FFFFFF << eased_log;
+        held_much <= |(held & pressed_bits);
+        held_little <= ~|(held & eased_bits);
+        if (PLAIN_FROM >= 1920 || MEMORY == 0 || !mem_ok || held_much) pressed <= 1'b1;
+        else if (held_little) pressed <= 1'b0;
+    end
 
     // ---- the threshold: an 11-bit PWM and its sign, as gateware/inputs sets them ----
     reg  [10:0] pwm_count = 11'd0;

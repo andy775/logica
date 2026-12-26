@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// A test build, NEVER TO BE RELEASED (issue #250): the first release's design
+// The build that always sends blocks of changes where they save something: the first release's design
 // (rtl/fast_release_top.v) whose packer makes blocks of changes in place of blocks of runs
 // (CHANGES = 1, gateware/packer/rtl/changes_packer.v) and whose report says so
-// (rtl/fast_changes_report.v). Only a Logica that reads such blocks can capture with it.
-// README.md ("The test build with blocks of changes") says how it is built and used.
+// (rtl/fast_changes_report.v). Only a Logica that reads such blocks can capture with it. For the
+// bench, to compare with rtl/fast_needed_top.v; README.md ("Blocks of changes") says how.
 
 `default_nettype none
 
