@@ -39,6 +39,9 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Fixed
 
+- **A screen reader now hears how many agent actions the Activity button counts.** The number was
+  shown on the button but was not part of its name. (#391)
+
 - **A capture that keeps only its newest part decodes the same after it is saved and opened again.**
   When it ends, its decoders and virtual analog channels now read the kept part from its beginning,
   as they do when the file is opened. So a packet that began in the dropped part is no longer shown,
