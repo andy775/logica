@@ -20,6 +20,7 @@ import { clampRange, pan, readRange, sampleToX, stretchToX, wheelAction, xToSamp
 import { newest, type Newest } from '../newest.ts';
 import { place, SNAP_EDGES, snapTo, type Fetched, type Snap } from '../measuretool.ts';
 import { withoutMod } from '../commands.ts';
+import { dimmedUntil } from '../ring.ts';
 
 type Wave = Output<'waveform.get'>;
 type Values = Output<'analog.values'>;
@@ -351,6 +352,30 @@ export function Waveform({
       g.globalAlpha = 1;
     };
 
+    // in a ring capture whose decoders start at whole packets: where the kept part begins, and up
+    // to where each channel's samples are not decoded
+    const cut = capture.wholePackets ? (capture.firstSample ?? 0) : 0;
+    const dimmed = cut > 0 ? dimmedUntil(capture.decoders) : new Map<number, number>();
+    /** Dims a channel's row up to where its first decoder starts, with a line there; without a decoder up to the cut. */
+    const dimStart = (l: Line) => {
+      const start = Math.max(cut, dimmed.get(l.channel ?? -1) ?? cut);
+      if (cut <= 0 || x(start) < 0) return;
+      const to = Math.min(width, x(start));
+      g.globalAlpha = 0.6;
+      g.fillStyle = k.bg0;
+      g.fillRect(0, l.y + 1, to, l.h - 2);
+      g.globalAlpha = 1;
+      if (start === cut || x(start) > width) return;
+      g.strokeStyle = k.text3;
+      g.lineWidth = 1;
+      g.setLineDash([2, 2]);
+      g.beginPath();
+      g.moveTo(Math.round(to) + 0.5, l.y + 1);
+      g.lineTo(Math.round(to) + 0.5, l.y + l.h - 1);
+      g.stroke();
+      g.setLineDash([]);
+    };
+
     const drawChannel = (l: Line) => {
       const hi = l.y + TOP;
       const lo = l.y + l.h - BOTTOM;
@@ -400,6 +425,7 @@ export function Waveform({
           }
         }
       }
+      dimStart(l);
       levelLabel('1', hi);
       levelLabel('0', lo);
     };
@@ -625,6 +651,10 @@ export function Waveform({
       const shown = stretchToX(a, b, view, width);
       g.fillRect(shown.x, 0, shown.w, height);
     }
+    if (cut > 0 && inView(x(cut))) {
+      vline(x(cut), k.text3, [4, 3]);
+      flag(s, x(cut), 'Cut', k.text3, k.bg0, k);
+    }
     if (capture.trigger !== null && capture.trigger !== undefined && inView(x(capture.trigger))) {
       vline(x(capture.trigger), k.warn, [2, 3]);
       flag(s, x(capture.trigger), 'T', k.warn, k.bg0, k);
@@ -656,7 +686,7 @@ export function Waveform({
       vline(x(sample), k.accent);
       flag(s, x(sample), name, k.accent, k.accentText, k);
     }
-  }, [width, height, view, blocks, data, capture.markers, capture.analog, capture.decoders, capture.trigger, values, rate, empty, moving]);
+  }, [width, height, view, blocks, data, capture.markers, capture.analog, capture.decoders, capture.trigger, capture.wholePackets, capture.firstSample, values, rate, empty, moving]);
 
   // the session has the virtual analog channels anew (the new height arrived): show those
   useEffect(() => {
@@ -677,7 +707,10 @@ export function Waveform({
   useEffect(() => {
     const t = window.setTimeout(() => {
       const names = blocks.flatMap((b) => b.lines.filter((l) => l.kind === 'channel').map((l) => l.label));
-      const decoders = capture.decoders.map((d) => `${d.config.name} (${d.frames} frames${d.config.packetLine ? ', with a packet line' : ''})`);
+      const decoders = capture.decoders.map(
+        (d) =>
+          `${d.config.name} (${d.frames} frames${d.config.packetLine ? ', with a packet line' : ''}${d.start ? `, starting at ${at(d.start.at, rate)}${d.start.certain ? '' : ', not certain'}` : ''})`,
+      );
       const marks = capture.markers.filter((m) => m.at >= view.from && m.at < view.to).length;
       const analog = capture.analog.map((a) => {
         const unit = a.config.unit ?? '';
@@ -690,6 +723,7 @@ export function Waveform({
       setDescription(
         `${capture.title}: ${time(view.from / rate)} to ${time(view.to / rate)}. Channels ${names.join(', ') || 'none'}. ` +
           `${decoders.length ? `Decoders ${decoders.join(', ')}. ` : ''}` +
+          (capture.wholePackets && capture.firstSample ? `What is kept begins at ${at(capture.firstSample, rate)}; samples before a decoder's start are dimmed. ` : '') +
           `${analog.length ? `Virtual analog channels ${analog.join(', ')}. ` : ''}${marks} marker${marks === 1 ? '' : 's'} in view.` +
           (view.cursorA !== null ? ` Cursor A at ${at(view.cursorA, rate)}.` : '') +
           (view.cursorB !== null ? ` Cursor B at ${at(view.cursorB, rate)}.` : ''),

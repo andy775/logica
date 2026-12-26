@@ -156,6 +156,11 @@ function DecoderView({ capture, decoder: d }: { capture: CaptureInfo; decoder: D
             'no problems'
           )}
         </p>
+        {d.start && (
+          <p className="note">
+            {!d.start.certain && <Icon name="warn" size={13} />} {d.start.because}
+          </p>
+        )}
         {d.notes.map((n) => (
           <p key={n} className="note">
             {n}

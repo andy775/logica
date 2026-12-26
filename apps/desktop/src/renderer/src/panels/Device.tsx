@@ -31,7 +31,7 @@ import {
   type TriggerLevel,
 } from '../captureplan.ts';
 import { alignInput, alongPlan, sharedDefault, togetherProblems, type Along } from '../together.ts';
-import { DEFAULT_KEEP, keepInput, keepText, type Keep } from '../ring.ts';
+import { DEFAULT_KEEP, keepInput, keepText, WHOLE, WHOLE_NOTE, type Keep } from '../ring.ts';
 
 type DeviceEntry = Session['devices'][number];
 
@@ -399,6 +399,12 @@ function Setup({ device, others }: { device: DeviceEntry; others: DeviceEntry[] 
                     onChange={(seconds) => setStored((s) => ({ ...s, keep: { ...(s.keep ?? DEFAULT_KEEP), seconds } }))}
                   />
                   <p className="note">{keepText(stored.keep.seconds)}</p>
+                  <Switch
+                    label={WHOLE}
+                    note={WHOLE_NOTE}
+                    value={stored.keep.whole ?? false}
+                    onChange={(whole) => setStored((s) => ({ ...s, keep: { ...(s.keep ?? DEFAULT_KEEP), whole } }))}
+                  />
                 </>
               )}
             </>
