@@ -618,14 +618,14 @@ FAST 133333333
 Sharp edges on many lines disturb the others ([why](#four-grounds-and-soft-edges)): name only the inputs needed in
 `OUT`, and set `EDGES 0` again afterwards.
 
-**What the board measured by itself** (2026-12-26). It read its own pins some 100,000 times, spread over all places of
+**What the board measured by itself** (2026-12-26). It read its own pins several 100,000 times, spread over all places of
 the repeated signal:
 
 - `PULSE`: every length from 1 tick on was right to 0.05 ticks at `EDGES 2` and `3`, and so were offsets of 1 and 3 ticks.
   At `EDGES 0` and `1` some lengths near the limit were one tick off. `ONCE` gave one pulse.
 - `FAST`: 4,092 random steps came out right on all eight pins at every rate of the table that was tried, up to
-  133,333,333. In one of three runs at the top rate the readings left 3 of the 32,736 levels undecided. Above the
-  limits levels were lost: about 6 to 9 % of the steps at `EDGES 0` and 60 million. Nothing came too late in 60 s.
+  133,333,333. In one of two runs at the top rate the readings left 3 of the 32,736 levels undecided. Above the
+  limits levels were lost: 5 to 9 % of the steps at `EDGES 0` and 60 million. Nothing came too late in 60 s.
 
 **Open, as it takes the analyser:** what arrives behind the wires, how far the eight outputs are apart, and whether
 other inputs see something.
