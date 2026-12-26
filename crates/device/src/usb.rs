@@ -212,19 +212,46 @@ impl NusbTransport {
     /// The next completion of `p`'s endpoint within `wait`; a zero wait only looks.
     fn poll(&mut self, p: Pending, wait: Duration) -> Option<nusb::transfer::Completion> {
         if wait.is_zero() {
-            let mut cx = Context::from_waker(Waker::noop());
-            let ready = match p.kind {
-                Kind::In => self.ins.get_mut(&p.endpoint)?.poll_next_complete(&mut cx),
-                Kind::Out => self.outs.get_mut(&p.endpoint)?.poll_next_complete(&mut cx),
-            };
-            return match ready {
-                Poll::Ready(completion) => Some(completion),
-                Poll::Pending => None,
-            };
+            return self.look(p, Waker::noop());
+        }
+        if let Some(waker) = crate::realtime::waker() {
+            return self.wait_woken_by(p, wait, &waker);
         }
         match p.kind {
             Kind::In => self.ins.get_mut(&p.endpoint)?.wait_next_complete(wait),
             Kind::Out => self.outs.get_mut(&p.endpoint)?.wait_next_complete(wait),
+        }
+    }
+
+    fn look(&mut self, p: Pending, waker: &Waker) -> Option<nusb::transfer::Completion> {
+        let mut cx = Context::from_waker(waker);
+        let ready = match p.kind {
+            Kind::In => self.ins.get_mut(&p.endpoint)?.poll_next_complete(&mut cx),
+            Kind::Out => self.outs.get_mut(&p.endpoint)?.poll_next_complete(&mut cx),
+        };
+        match ready {
+            Poll::Ready(completion) => Some(completion),
+            Poll::Pending => None,
+        }
+    }
+
+    /// [`Self::poll`] with a waker that unparks this thread.
+    fn wait_woken_by(
+        &mut self,
+        p: Pending,
+        wait: Duration,
+        waker: &Waker,
+    ) -> Option<nusb::transfer::Completion> {
+        let until = Instant::now() + wait;
+        loop {
+            if let Some(completion) = self.look(p, waker) {
+                return Some(completion);
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            std::thread::park_timeout(left);
         }
     }
 

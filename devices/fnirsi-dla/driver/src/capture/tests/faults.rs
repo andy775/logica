@@ -481,9 +481,11 @@ impl BlockSink for StopsAt {
 
 #[test]
 fn a_stop_at_any_point_ends_the_capture_cleanly_and_the_next_one_starts() {
-    // before the start, at the first sink call (begin), and at each call after it
+    // Before the start, at the first sink call (begin), and at each call after it. The stages take
+    // all of the stream that is there at once, so it holds the edges of more calls than that.
+    let blocks = blocks_of(1_000_000);
     for at in 0..8 {
-        let mut faulty = Faulty::new(&blocks_of(200_000));
+        let mut faulty = Faulty::new(&blocks);
         let stop = StopSignal::new();
         if at == 0 {
             stop.stop();
@@ -491,7 +493,7 @@ fn a_stop_at_any_point_ends_the_capture_cleanly_and_the_next_one_starts() {
         let mut sink = StopsAt { inner: Recorder::default(), stop: stop.clone(), at, calls: 0 };
         let outcome = {
             let mut device = device(&mut faulty);
-            device.configure(&stream_config(vec![9], 10e6, 1_000_000)).unwrap();
+            device.configure(&stream_config(vec![9], 10e6, 5_000_000)).unwrap();
             device.run(&mut sink, &stop).unwrap()
         };
         assert!(outcome.stopped, "stop at {at}: {outcome:?}");

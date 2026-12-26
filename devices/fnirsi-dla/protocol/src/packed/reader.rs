@@ -6,8 +6,8 @@
 use core::fmt;
 
 use super::{
-    BLOCK_BYTES, CRC, Decoder, MAGIC, PackedError, Run, StartRule, Taken, VERSION, Width, block_from_bytes,
-    crc32,
+    BLOCK_BYTES, Decoder, MAGIC, PackedError, Run, StartRule, Taken, VERSION, Width, block_from_bytes,
+    crc32_of,
 };
 
 /// The most bytes in a row that may be unreadable (skipped, or in blocks that were refused)
@@ -74,7 +74,11 @@ pub struct Framer {
     /// The start of a block that did not come whole yet: what is left of the pieces before.
     held: [u8; BLOCK_BYTES],
     len: usize,
+    checksum: Checksum,
 }
+
+/// A CRC-32 of bytes, the one of [`super::crc32`].
+pub type Checksum = fn(&[u8]) -> u32;
 
 impl Default for Framer {
     fn default() -> Self {
@@ -84,7 +88,13 @@ impl Default for Framer {
 
 impl Framer {
     pub const fn new() -> Self {
-        Self { held: [0; BLOCK_BYTES], len: 0 }
+        Self::with_checksum(crc32_of_bytes)
+    }
+
+    /// A framer that computes the blocks' CRC-32 with `checksum`: a host has processor
+    /// instructions for it, which this crate (`core` only) cannot use.
+    pub const fn with_checksum(checksum: Checksum) -> Self {
+        Self { held: [0; BLOCK_BYTES], len: 0, checksum }
     }
 
     /// Bytes held back: the start of a block that has not come whole.
@@ -102,7 +112,7 @@ impl Framer {
                     self.len = rest.len();
                     return;
                 };
-                rest = &rest[frame(window, out)..];
+                rest = &rest[frame(window, self.checksum, out)..];
             } else {
                 let take = (BLOCK_BYTES - self.len).min(rest.len());
                 self.held[self.len..self.len + take].copy_from_slice(&rest[..take]);
@@ -112,7 +122,7 @@ impl Framer {
                     return;
                 }
                 let window = self.held;
-                let used = frame(&window, out);
+                let used = frame(&window, self.checksum, out);
                 self.held.copy_within(used.., 0);
                 self.len = BLOCK_BYTES - used;
             }
@@ -131,8 +141,8 @@ impl Framer {
 /// Looks at the bytes in front: a block (1,024 bytes used) or not one (some of the bytes passed
 /// over; a place needs four bytes to be told, so the last three are kept for the next look).
 /// Returns how many bytes it used.
-fn frame<F: FnMut(Frame) + ?Sized>(window: &[u8; BLOCK_BYTES], out: &mut F) -> usize {
-    if let Some(block) = whole_block(window) {
+fn frame<F: FnMut(Frame) + ?Sized>(window: &[u8; BLOCK_BYTES], checksum: Checksum, out: &mut F) -> usize {
+    if let Some(block) = whole_block(window, checksum) {
         out(Frame::Block(block));
         return BLOCK_BYTES;
     }
@@ -162,6 +172,16 @@ impl Sequencer {
             stretches: 0,
             in_stretch: false,
         }
+    }
+
+    /// The samples of plain blocks are not handed on as runs: only the block's [`Item::Block`]
+    /// comes, and whoever has the frame takes them from it as they are ([`super::plain_words`]).
+    /// A busy stream is all plain blocks, and a run for each change of it costs more than the
+    /// samples do.
+    #[must_use]
+    pub const fn leaving_plain(mut self) -> Self {
+        self.decoder.leaves_plain = true;
+        self
     }
 
     /// The decoder behind it, for the numbers it keeps.
@@ -284,12 +304,17 @@ impl Reader {
 
 /// The block that begins here, if its mark, version and checksum all agree: a place that only
 /// looks like one needs the 24 bits and 32 bits to match by chance.
-fn whole_block(window: &[u8; BLOCK_BYTES]) -> Option<super::Block> {
+fn whole_block(window: &[u8; BLOCK_BYTES], checksum: Checksum) -> Option<super::Block> {
     if next_mark(window, 0) != Some(0) {
         return None;
     }
-    let block = block_from_bytes(window);
-    (block[CRC] == crc32(&block[..CRC])).then_some(block)
+    let (content, sum) = window.split_last_chunk::<4>()?;
+    (u32::from_le_bytes(*sum) == checksum(content)).then(|| block_from_bytes(window))
+}
+
+/// [`super::crc32`] of whole words as bytes.
+fn crc32_of_bytes(bytes: &[u8]) -> u32 {
+    crc32_of(bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)))
 }
 
 /// The first place from `from` on where a block's mark and version are (they are bytes 1 to 3 of
