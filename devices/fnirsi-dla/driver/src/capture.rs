@@ -35,7 +35,7 @@ use super::outputs::{KEEP_EVERY, Keeper, Outputs, lock, of_design};
 use super::threshold::{Threshold, volts_of};
 use logica_fnirsi_dla_protocol::design::status::{Status, TriggerState};
 use logica_fnirsi_dla_protocol::packed::{
-    Gap, Item, PackedError, Reader, Run, Sequencer, Start, StartRule, Taken, Width,
+    Gap, Item, PackedError, Reader, Run, Sequencer, Start, StartRule, Taken, Width, runs_of_words,
 };
 use logica_fnirsi_dla_protocol::settings::{self, StartSettings, TriggerTable};
 
@@ -60,11 +60,14 @@ const RELAY_BURSTS: u32 = u32::MAX / PACKETS as u32;
 const EDGES_AT_ONCE: usize = 16_384;
 /// Samples gathered before they go to the engine as bits (a word for 64 samples of a channel).
 const WORDS_AT_ONCE: usize = 16_384;
-/// A block whose runs hold fewer than this many samples on average goes to the engine as bits
-/// of each channel that changes in it, not as edges: a run that short has about as many edges
-/// as samples, and an edge costs several times what a sample does as a bit. Longer runs stay
-/// edges (a quiet signal costs nothing per sample that way).
-const SAMPLES_PER_RUN_AS_BITS: u64 = 32;
+/// The bytes written at once of a run of samples, over its end: so many that how many stores a
+/// busy signal's next run takes can be guessed, which costs less than the bytes do.
+const AT_A_STORE: usize = 32;
+/// A block with an edge in fewer than this many levels (a sample of one line) goes to the engine
+/// as bits of each channel that changes in it, not as edges: writing a level down, moving its bit
+/// and storing it cost about this much less than an edge does. A quiet signal costs nothing per
+/// sample as edges.
+const LEVELS_PER_EDGE_AS_BITS: u64 = 32;
 /// How long a read waits before the stop signal is looked at again.
 const LOOK: Duration = Duration::from_millis(250);
 /// Once the samples come, a design sends a block at least every 1.3 ms: this long without one
@@ -222,8 +225,8 @@ pub struct Feeder {
     held_since: Option<u32>,
     /// Busy blocks may go as bits: every enabled line is one of the low eight, so a sample is
     /// a byte (4 and 8 channels).
-    words: bool,
-    /// The samples gathered as bytes, not yet sent, with 8 bytes of room after them.
+    in_bytes: bool,
+    /// The samples gathered as bytes, not yet sent, with room for a store after them.
     samples: Vec<u8>,
     held: usize,
     /// The capture's sample the first gathered one is, and the sample before it.
@@ -239,6 +242,8 @@ pub struct Feeder {
     /// channels into 4-lane samples (`fpga::fast_fold`). Every index and count the decoder gives
     /// is in samples of the stream; the capture's are in sample times.
     times: u64,
+    /// The runs of a plain block that must go a run at a time.
+    plain_runs: Vec<(u32, u32)>,
     /// A folded block's runs, unfolded.
     unfolded: Vec<(u32, u32)>,
     /// For each value of a folded sample: its sample times as bytes (the enabled lines of each,
@@ -275,7 +280,7 @@ const NAMED: usize = 3;
 impl Feeder {
     pub fn new(lines: Vec<u32>, infos: Vec<ChannelInfo>, rate_hz: f64, wanted: Sample) -> Self {
         let slots = lines.len();
-        let words = !lines.is_empty() && lines.iter().all(|&line| line < 8);
+        let in_bytes = !lines.is_empty() && lines.iter().all(|&line| line < 8);
         let mut slot_of = [0; 32];
         let mut enabled = 0;
         for (slot, &line) in lines.iter().enumerate() {
@@ -305,7 +310,7 @@ impl Feeder {
             pending: Vec::new(),
             settled: None,
             held_since: None,
-            words,
+            in_bytes,
             samples: Vec::new(),
             held: 0,
             held_at: 0,
@@ -314,6 +319,7 @@ impl Feeder {
             skip: 0,
             begun: false,
             times: 1,
+            plain_runs: Vec::new(),
             unfolded: Vec::new(),
             fold_words: [0; 16],
             fold_last: [0; 16],
@@ -358,7 +364,7 @@ impl Feeder {
     /// that the tests compare the other way to.
     #[must_use]
     pub fn edges_only(mut self) -> Self {
-        self.words = false;
+        self.in_bytes = false;
         self
     }
 
@@ -441,6 +447,114 @@ impl Feeder {
         self.base
     }
 
+    /// The samples of a plain block that was taken, as they are in `words`. The samples of up to
+    /// 8 lines go into the byte buffer many at a time, and wider ones are compared with the one
+    /// before; no run is made of them. What the engine gets is what the block's runs would give.
+    pub fn words(
+        &mut self,
+        width: Width,
+        taken: &Taken,
+        words: &[u32],
+        sink: &mut dyn BlockSink,
+    ) -> Result<(), DeviceError> {
+        // a block of no samples says nothing of the gap before it: the end stays where it was
+        if words.is_empty() {
+            return Ok(());
+        }
+        let whole = words.len() as u64 * u64::from(32 / width.bits()) == taken.samples;
+        // where it begins in the capture, if it is all in it (an index can be anything there is)
+        let kept = |base: u64| {
+            let at = taken.first.checked_mul(self.times)?.checked_sub(base)?;
+            (at.checked_add(taken.samples * self.times)? <= self.wanted).then_some(at)
+        };
+        match self.base.filter(|_| self.begun && whole).and_then(kept) {
+            Some(at) if self.in_bytes => self.plain_bytes(width, at, words, sink),
+            Some(at) if matches!(width, Width::W16 | Width::W32) => self.plain_edges(width, at, words, sink),
+            // the capture's start or its end is near, or not known: a run at a time
+            _ => {
+                let mut runs = std::mem::take(&mut self.plain_runs);
+                runs.clear();
+                // a block's count of samples is far below 2^32
+                #[allow(clippy::cast_possible_truncation)]
+                runs_of_words(width, words, taken.samples as usize, 0, &mut |run| {
+                    runs.push((run.value, (run.count - 1) as u32));
+                });
+                let result = self.block(taken.first, &runs, sink);
+                self.plain_runs = runs;
+                result
+            }
+        }
+    }
+
+    /// Whole words of samples from the capture's sample `at` on, all of which it keeps, into the
+    /// byte buffer.
+    #[allow(clippy::cast_possible_truncation)] // the lines are of a byte
+    fn plain_bytes(
+        &mut self,
+        width: Width,
+        mut at: Sample,
+        mut words: &[u32],
+        sink: &mut dyn BlockSink,
+    ) -> Result<(), DeviceError> {
+        // what was gathered as edges goes first: a channel's bits must follow its edges
+        if self.gathered > 0 {
+            self.send(sink)?;
+        }
+        if self.samples.is_empty() {
+            self.samples = vec![0; WORDS_AT_ONCE + AT_A_STORE];
+        }
+        // the samples must follow the ones held (a gap in the stream ends them)
+        if self.held > 0 && at != self.held_at + self.held as u64 {
+            self.send_samples(sink)?;
+        }
+        // the lines of a sample time, and its bytes in a word
+        let lines = width.bits() / self.times as u32;
+        let in_word = 32 / lines as usize;
+        while !words.is_empty() {
+            let room = (WORDS_AT_ONCE - self.held) / in_word;
+            if room == 0 {
+                self.send_samples(sink)?;
+                continue;
+            }
+            let (now, rest) = words.split_at(room.min(words.len()));
+            words = rest;
+            if self.held == 0 {
+                self.held_at = at;
+                self.held_after = (self.last & self.enabled) as u8;
+            }
+            let count = now.len() * in_word;
+            bytes_of(now, lines, self.enabled as u8, &mut self.samples[self.held..self.held + count]);
+            self.held += count;
+            at += count as u64;
+            self.last = now[now.len() - 1] >> (32 - lines);
+            self.end = at;
+        }
+        Ok(())
+    }
+
+    /// Whole words of samples of 16 or 32 lines from the capture's sample `at` on, all of which
+    /// it keeps, as edges.
+    fn plain_edges(
+        &mut self,
+        width: Width,
+        mut at: Sample,
+        words: &[u32],
+        sink: &mut dyn BlockSink,
+    ) -> Result<(), DeviceError> {
+        for &word in words {
+            let samples = if width == Width::W16 { &[word & 0xFFFF, word >> 16][..] } else { &[word] };
+            for &sample in samples {
+                self.edges_to(sample, at);
+                at += 1;
+            }
+        }
+        self.end = at;
+        if self.gathered >= EDGES_AT_ONCE {
+            self.send(sink)?;
+        }
+        Ok(())
+    }
+
     /// One run of equal samples, as the decoder gives them.
     pub fn run(&mut self, run: Run, sink: &mut dyn BlockSink) -> Result<(), DeviceError> {
         let base = match self.base {
@@ -463,10 +577,10 @@ impl Feeder {
     }
 
     /// The runs of one block that was taken, as the decoder gave them (a value and its count
-    /// less one), `first` the index of the first sample. A block of short runs (a busy signal)
+    /// less one), `first` the index of the first sample. A block with many edges (a busy signal)
     /// goes to the engine as the bits of each channel that changes in it, many samples a step;
-    /// one of long runs as edges.
-    // a sample is a byte here (`words`: every line is below 8), and a count in the buffer is small
+    /// one with few as edges.
+    // a sample is a byte here (`in_bytes`: every line is below 8), and a count in the buffer is small
     #[allow(clippy::cast_possible_truncation)]
     pub fn block(
         &mut self,
@@ -480,14 +594,15 @@ impl Feeder {
         let first = first * self.times;
         // a busy block goes into the byte buffer as it is; for the rest (and until the capture
         // has its start) the runs are unfolded
-        if self.begun && self.base.is_some_and(|base| first >= base) && self.words {
+        if self.begun && self.base.is_some_and(|base| first >= base) && self.in_bytes {
             let (mut samples, mut unfolded_runs) = (0u64, 0u64);
             for &(value, less_one) in runs {
                 let count = (u64::from(less_one) + 1) * self.times;
                 samples += count;
                 unfolded_runs += if self.fold_uniform[value as usize & 15] { 1 } else { count };
             }
-            if samples < SAMPLES_PER_RUN_AS_BITS * unfolded_runs {
+            // a run ends with an edge at least
+            if samples * u64::from(self.enabled.count_ones()) < LEVELS_PER_EDGE_AS_BITS * unfolded_runs {
                 return self.block_of_times(first, runs, true, sink);
             }
         }
@@ -563,24 +678,37 @@ impl Feeder {
             rest = tail;
         }
         let Some(base) = self.base else { return Ok(()) };
-        let samples: u64 = rest.iter().map(|&(_, less_one)| u64::from(less_one) + 1).sum();
-        if !folded && (!self.words || samples >= SAMPLES_PER_RUN_AS_BITS * rest.len() as u64) {
+        let busy = || {
+            let (mut samples, mut edges, mut last) = (0, 0, self.last);
             for &(value, less_one) in rest {
-                if self.done() {
+                samples += u64::from(less_one) + 1;
+                edges += u64::from(((value ^ last) & self.enabled).count_ones());
+                last = value;
+            }
+            samples * u64::from(self.enabled.count_ones()) < LEVELS_PER_EDGE_AS_BITS * edges
+        };
+        if !folded && !(self.in_bytes && busy()) {
+            // as `place` does it for each run
+            self.send_samples(sink)?;
+            let mut at = index.saturating_sub(base);
+            for &(value, less_one) in rest {
+                if at >= self.wanted {
+                    // (a block after a gap can begin behind the capture's end)
+                    self.end = self.wanted;
                     break;
                 }
-                let count = u64::from(less_one) + 1;
-                self.place(Run { index, value, count }, base, sink)?;
-                index += count;
+                self.edges_to(value, at);
+                at += u64::from(less_one) + 1;
+                self.end = at.min(self.wanted);
             }
-            return Ok(());
+            return if self.gathered >= EDGES_AT_ONCE { self.send(sink) } else { Ok(()) };
         }
         // what was gathered as edges goes first: a channel's bits must follow its edges
         if self.gathered > 0 {
             self.send(sink)?;
         }
         if self.samples.is_empty() {
-            self.samples = vec![0; WORDS_AT_ONCE + 8];
+            self.samples = vec![0; WORDS_AT_ONCE + AT_A_STORE];
         }
         let mut at = index.saturating_sub(base);
         // the samples must follow the ones held (a gap in the stream ends them)
@@ -640,11 +768,14 @@ impl Feeder {
                 }
                 continue;
             }
-            // eight bytes a store, over the end by up to seven (the room after the samples)
+            // over the end, into the room after the samples
             let mut from = put;
-            while from < end {
-                self.samples[from..from + 8].copy_from_slice(&word);
-                from += 8;
+            loop {
+                self.samples[from..from + AT_A_STORE].copy_from_slice([word; AT_A_STORE / 8].as_flattened());
+                from += AT_A_STORE;
+                if from >= end {
+                    break;
+                }
             }
             (put, last, at) = (end, after, at + count);
         }
@@ -665,7 +796,7 @@ impl Feeder {
         sink: &mut dyn BlockSink,
     ) -> Result<(), DeviceError> {
         if self.samples.is_empty() {
-            self.samples = vec![0; WORDS_AT_ONCE + 8];
+            self.samples = vec![0; WORDS_AT_ONCE + AT_A_STORE];
         }
         // the samples must follow the ones held (a gap in the stream ends them). A buffer that is
         // full already (`block_of_times` may fill it to the brim) goes first too, so that the
@@ -763,19 +894,25 @@ impl Feeder {
             self.end = self.wanted;
             return Ok(());
         }
-        let mut changed = (run.value ^ self.last) & self.enabled;
-        self.last = run.value;
+        self.edges_to(run.value, at);
+        self.end = (at + run.count).min(self.wanted);
+        if self.gathered >= EDGES_AT_ONCE {
+            self.send(sink)?;
+        }
+        Ok(())
+    }
+
+    /// The edges of the lines that change to `value` at the capture's sample `at`.
+    #[inline]
+    fn edges_to(&mut self, value: u32, at: Sample) {
+        let mut changed = (value ^ self.last) & self.enabled;
+        self.last = value;
         while changed != 0 {
             let line = changed.trailing_zeros() as usize;
             changed &= changed - 1;
             self.edges[self.slot_of[line]].push(at);
             self.gathered += 1;
         }
-        self.end = (at + run.count).min(self.wanted);
-        if self.gathered >= EDGES_AT_ONCE {
-            self.send(sink)?;
-        }
-        Ok(())
     }
 
     /// `samples` the analyser dropped from `at` on (an index of the stream): the levels are
@@ -943,6 +1080,47 @@ fn push_run(out: &mut Vec<(u32, u32)>, value: u32, mut count: u64) {
         #[allow(clippy::cast_possible_truncation)]
         out.push((value, (part - 1) as u32));
         count -= part;
+    }
+}
+
+/// The samples in `words`, of 1, 2, 4, 8, 16 or 32 `lines`, as a byte each: those of the first
+/// eight lines that are `enabled`. `bytes` has room for just as many.
+#[allow(clippy::cast_possible_truncation)] // the first eight lines are what is meant
+fn bytes_of(words: &[u32], lines: u32, enabled: u8, bytes: &mut [u8]) {
+    let keep = u64::from(enabled) * 0x0101_0101_0101_0101;
+    match lines {
+        1 => eights_of::<1, 4>(words, keep, bytes),
+        2 => eights_of::<2, 2>(words, keep, bytes),
+        4 => eights_of::<4, 1>(words, keep, bytes),
+        8 => {
+            for (four, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+                *four = (word & keep as u32).to_le_bytes();
+            }
+        }
+        _ => {
+            let in_word = 32 / lines as usize;
+            for (samples, word) in bytes.chunks_exact_mut(in_word).zip(words) {
+                for (place, byte) in samples.iter_mut().enumerate() {
+                    *byte = (word >> (16 * place)) as u8 & enabled;
+                }
+            }
+        }
+    }
+}
+
+/// [`bytes_of`] for samples of `LINES` lines, 1, 2 or 4: a word holds `EIGHTS` times eight of them.
+fn eights_of<const LINES: u32, const EIGHTS: usize>(words: &[u32], keep: u64, bytes: &mut [u8]) {
+    let (bytes, _) = bytes.as_chunks_mut::<8>();
+    for (eights, &word) in bytes.as_chunks_mut::<EIGHTS>().0.iter_mut().zip(words) {
+        for (place, eight) in (0..).zip(eights) {
+            // eight samples side by side, then halves of them moved apart three times
+            let side_by_side = u64::from(word >> (8 * LINES * place)) & ((1 << (8 * LINES)) - 1);
+            let four = (side_by_side | side_by_side << (32 - 4 * LINES))
+                & (((1 << (4 * LINES)) - 1) * 0x1_0000_0001);
+            let two = (four | four << (16 - 2 * LINES)) & (((1 << (2 * LINES)) - 1) * 0x0001_0001_0001_0001);
+            let one = (two | two << (8 - LINES)) & (((1 << LINES) - 1) * 0x0101_0101_0101_0101);
+            *eight = (one & keep).to_le_bytes();
+        }
     }
 }
 

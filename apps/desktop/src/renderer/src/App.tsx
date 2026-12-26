@@ -169,6 +169,8 @@ function Main() {
 
   const agents = [...new Set(session.recent.map((h) => h.actor).filter(isAgent))];
   const fromAgents = session.recent.filter((h) => isAgent(h.actor) && !h.undone).length;
+  // the count on the rail's button, which its accessible name has to contain
+  const badge = fromAgents > 0 && side !== 'activity' ? (fromAgents > 99 ? '99+' : String(fromAgents)) : null;
   const connected = session.devices.filter((d) => d.connected);
   const onDrop = (e: React.DragEvent) => {
     e.preventDefault();
@@ -234,8 +236,8 @@ function Main() {
       <div className="main" data-side={side ?? (showInspector ? 'inspector' : undefined)} style={{ ['--side-w' as string]: `${sideWidth}px` }}>
         <nav className="rail" aria-label="Panels">
           <IconButton label="Analyser: capture from a device" icon="device" shortcut={[mod(), 'D']} placement="left" isSelected={side === 'device'} onPress={() => toggleSide('device')} />
-          <IconButton label="Activity: what you and agents did" icon="activity" shortcut={[mod(), 'B']} placement="left" isSelected={side === 'activity'} onPress={() => toggleSide('activity')}>
-            {fromAgents > 0 && side !== 'activity' && <span className="badge">{fromAgents > 99 ? '99+' : fromAgents}</span>}
+          <IconButton label={`Activity: what you and agents did${badge ? `, ${badge} from agents` : ''}`} icon="activity" shortcut={[mod(), 'B']} placement="left" isSelected={side === 'activity'} onPress={() => toggleSide('activity')}>
+            {badge && <span className="badge">{badge}</span>}
           </IconButton>
           {/* the panels of the capture in front; they open here, next to the rail, like the
               others, and are not there without a capture */}

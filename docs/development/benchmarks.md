@@ -185,8 +185,8 @@ The first target is met with 1.8 times headroom. 512 MB/s is met on 16 and 32 ch
 packed and plain; on 8 channels plain is at 93 % and packed at 72 % of it, and on 4 channels
 the rates (1 GS/s) are not reached: 4 and 8 channels are limited by the cost of a sample, not of a
 byte (the host's intake alone does 585 MS/s on plain 8 and 644 on plain 4, the store's append
-takes an edge in about 2.8 ns, and these signals have 0.7 to 1 edge a sample). Not tried: decoding plain blocks a word at a time into
-edge masks instead of runs, and a store append a word at a time (above).
+takes an edge in about 2.8 ns, and these signals have 0.7 to 1 edge a sample). Not tried: a store append a word at a time
+(above). Plain blocks no longer become runs since: "The processor time of the intake".
 
 Fix 3 (#203): busy blocks as bits, not edges. After the store took edges faster (#220) the
 whole engine did 399 / 503 MS/s (packed pattern / plain busy bus) on 4 channels and 340 / 424 on
@@ -256,6 +256,122 @@ blocks of long runs are unfolded into runs, which are one run for a value whose 
 and one for each time otherwise. The host side is no limit for 1 GS/s on 1 or 2 channels (1.4
 to 4 times what it needs); the link's 128 and 256 MB/s are. The USB reads are not in these
 numbers, and no device was used.
+
+### The processor time of the intake (December 2026)
+
+What the rate tables above do not say: how much of the computer a capture takes at the analyser's
+own pace. `cargo bench -p logica-fnirsi-dla --bench intake_cpu` gives the driver's stages a
+generated stream in reads of 4,096 bytes, as macOS does, and measures the processor time of all threads.
+Same machine, no analyser. **What the table includes:** the driver's three stages, from the bytes of a
+read to the edges and bits they hand on, into a sink that only counts. **What it leaves out:** the
+USB reads, the capture store and the rest of the engine, so a whole capture gains less:
+
+| What is counted | Less processor time on busy signals, plain blocks and runs |
+|---|---|
+| The driver's stages alone (the table below) | 61 to 87 % |
+| The stages and a capture store in memory | 40 to 73 % |
+| The whole of `dla_flow` on a DLA-32 Plus: the USB reads and the stages, no store | 34 to 47 % |
+
+In the table below: processor seconds for a second of signal, median (least to most) of three rounds of two runs, before and after in turn, one-minute
+load 2.0 to 4.7. `moderate` is 8 million changes a second of one line, `dense` 9 to 70
+million, `steps` all lines at a new level 8 million times a second. A quiet signal takes 0.003 or
+less either way.
+
+| Mode, signal | MB/s | Before | After | MB/s with changes | Before | After |
+|---|---|---|---|---|---|---|
+| 1 ch, 1 GS/s, moderate | 126 | 0.49 (0.48 to 0.50) | 0.13 (0.13 to 0.14) | 11 | 0.23 (0.23 to 0.44) | 0.17 (0.17 to 0.18) |
+| 1 ch, 1 GS/s, dense | 128 | 0.96 (0.95 to 1.21) | 0.14 (0.13 to 0.14) | 55 | 0.79 (0.78 to 0.97) | 0.52 (0.52 to 0.53) |
+| 1 ch, 1 GS/s, steps | 29 | 0.11 (0.11 to 0.12) | 0.04 (0.04 to 0.05) | 6 | 0.10 (0.10 to 0.10) | 0.07 (0.07 to 0.08) |
+| 2 ch, 1 GS/s, moderate | 154 | 0.51 (0.51 to 0.51) | 0.14 (0.14 to 0.14) | 13 | 0.22 (0.22 to 0.24) | 0.16 (0.16 to 0.17) |
+| 2 ch, 1 GS/s, dense | 256 | 1.54 (1.53 to 1.59) | 0.21 (0.20 to 0.21) | 59 | 1.12 (1.08 to 1.14) | 0.67 (0.66 to 0.68) |
+| 2 ch, 1 GS/s, steps | 256 | 0.80 (0.77 to 0.81) | 0.21 (0.20 to 0.22) | 13 | 0.16 (0.16 to 0.17) | 0.13 (0.13 to 0.14) |
+| 4 ch, 500 MS/s, moderate | 35 | 0.13 (0.13 to 0.14) | 0.04 (0.03 to 0.07) | 13 | 0.14 (0.13 to 0.16) | 0.10 (0.10 to 0.10) |
+| 4 ch, 500 MS/s, dense | 232 | 0.94 (0.92 to 1.08) | 0.19 (0.18 to 0.19) | 61 | 0.70 (0.67 to 0.75) | 0.43 (0.41 to 0.44) |
+| 4 ch, 500 MS/s, steps | 256 | 0.81 (0.78 to 0.82) | 0.17 (0.16 to 0.18) | 21 | 0.18 (0.17 to 0.18) | 0.12 (0.12 to 0.12) |
+| 8 ch, 250 MS/s, moderate | 33 | 0.23 (0.23 to 0.24) | 0.05 (0.05 to 0.08) | 14 | 0.23 (0.22 to 0.26) | 0.10 (0.10 to 0.10) |
+| 8 ch, 250 MS/s, dense | 256 | 1.07 (1.06 to 1.22) | 0.15 (0.15 to 0.17) | 115 | 0.81 (0.81 to 1.01) | 0.64 (0.62 to 0.71) |
+| 8 ch, 250 MS/s, steps | 256 | 0.75 (0.73 to 0.77) | 0.15 (0.15 to 0.15) | 33 | 0.27 (0.27 to 0.28) | 0.15 (0.14 to 0.15) |
+| 16 ch, 125 MS/s, moderate | 33 | 0.13 (0.13 to 0.14) | 0.05 (0.04 to 0.07) | 15 | 0.14 (0.13 to 0.14) | 0.10 (0.10 to 0.10) |
+| 16 ch, 125 MS/s, dense | 74 | 0.30 (0.29 to 0.33) | 0.10 (0.10 to 0.10) | 33 | 0.28 (0.28 to 0.32) | 0.20 (0.19 to 0.22) |
+| 16 ch, 125 MS/s, steps | 66 | 0.28 (0.27 to 0.29) | 0.09 (0.09 to 0.10) | 45 | 0.26 (0.26 to 0.28) | 0.15 (0.15 to 0.15) |
+| 32 ch, 50 MS/s, moderate | 66 | 0.20 (0.20 to 0.20) | 0.06 (0.06 to 0.10) | 17 | 0.13 (0.13 to 0.14) | 0.09 (0.08 to 0.09) |
+| 32 ch, 50 MS/s, dense | 74 | 0.23 (0.22 to 0.24) | 0.07 (0.06 to 0.07) | 19 | 0.15 (0.14 to 0.17) | 0.10 (0.10 to 0.10) |
+| 32 ch, 50 MS/s, steps | 82 | 0.34 (0.33 to 0.34) | 0.12 (0.12 to 0.13) | 56 | 0.30 (0.29 to 0.30) | 0.16 (0.15 to 0.17) |
+
+The columns with changes are blocks of changes (ADR 0021) with plain blocks where they are smaller, read with the
+draft reader of #250 merged on the measuring machine; `main` has no reader for them yet.
+
+With a capture store in memory behind the stages (one round of two runs), today's blocks take 40 to
+73 % less and blocks of changes 19 to 47 % less. Five of the rows with changes (moderate on 1, 2 and 4 channels,
+steps on 16 and 32) are from five rounds more, 18 to 28 % less: in the first round they had
+come out between equal and half slower. Such rows, at about twice the time and steady within a process,
+come up before and after alike on this machine, so compare only runs taken in turn.
+
+**On the analyser** (DLA-32 Plus, `dla_flow`, captures of 4 s, a busy signal from the test board,
+2026-12-26, median of five; before the real-time scheduling below was added), processor seconds of the
+process:
+
+| Mode | MB/s | Before | After | Less |
+|---|---|---|---|---|
+| 1 ch, 1 GS/s | 28 | 0.92 | 0.55 | 40 % |
+| 2 ch, 1 GS/s | 218 | 3.70 | 2.02 | 45 % |
+| 4 ch, 500 MS/s | 163 | 2.82 | 1.52 | 46 % |
+| 8 ch, 250 MS/s | 252 | 4.23 | 2.24 | 47 % |
+| 16 ch, 125 MS/s | 73 | 2.16 | 1.43 | 34 % |
+| 32 ch, 50 MS/s | 120 | 2.72 | 1.63 | 40 % |
+
+A quiet signal takes 0.05 to 0.13 s of the 4 s either way.
+
+#### On a busy computer
+
+Ten busy loops on the ten cores, 8 channels at 250 MS/s, a busy signal (252 MB/s), 60 captures of
+8 s for each row, the rows in random order within each of 60 rounds (2026-12-26, one MacBook with an M5):
+
+| Version | Captures with a drop | Slower than the signal | Processor seconds, median |
+|---|---|---|---|
+| `main` before this change | 10 of 60 | 10 | 8.9 |
+| The cheaper stages alone | 20 of 60 | 1 | 4.5 |
+| The same, reads of 64 KiB with 16 waiting | 0 of 60 | 38 | 3.7 |
+| The cheaper stages, the link read in real time | 0 of 60 | 0 | 4.7 |
+
+(Slower: no drop, but at 249.3 MB/s or less, 1 % behind the signal.) So **the cheaper stages alone dropped more
+often than `main`**, and the change is only in with the real-time scheduling. What held the stream
+back was asking for the next read: about 40 us in the kernel instead of 3 when every core has other work.
+Larger reads ask less often but are slower. How fast a stream that had waited in the analyser is taken in,
+by the size of a read:
+
+| A read | MB/s |
+|---|---|
+| 4 KiB (one burst) | 308 |
+| 8, 16 or 64 KiB | 262 |
+
+With 64 KiB the stream came at 249 MB/s under load, just behind the signal, so a longer capture would drop.
+macOS takes at most 1,024 waiting reads on an endpoint. The policy is
+`THREAD_TIME_CONSTRAINT_POLICY`, for the thread that reads and `nusb`'s event thread, only while the
+stream is read (`crates/device/src/realtime.rs`). Not measured: Windows, Linux and other Macs.
+
+All of this is `dla_flow`: the driver without the engine and the window. In the app, a window that follows the
+capture costs samples at this rate with and without this change (#396).
+
+#### Where it went
+
+Before (8 channels, dense, 256 MB/s): the wakes of the threads for every read of 4 KiB
+about a third; the checksum, the runs of plain blocks and the feeder about a sixth each. The
+unpacking alone (framer and decoder) was a fifth. What changed:
+
+- the framing stage takes 256 KiB at once, or what came in 4 ms;
+- a plain block's samples go into the feeder's buffer as they are, not as runs;
+- the checksum uses the processor's instructions for it (`crc32fast`, in the driver only);
+- a block goes to the engine as bits when it has an edge in fewer than 32 levels (samples times
+  lines). It was 32 samples a run, which took a moderate signal on 8 channels as bits although
+  edges cost about half there.
+
+Blocks of changes alone make `steps` cheap, because almost nothing goes out plain then, but not
+`dense`, where a change is a run of its own. What is left with them is the feeder's work for each
+run, then the reader's for each change. Handing blocks with a change in 16 words or fewer on as
+words instead of runs was tried on an earlier state of this change (two runs each): on the dense
+signal a half less on 1 channel, 40 % on 2, 10 % on 4 and 20 % on 8, but 40 to 70 % more on the
+moderate signal on 2 to 8. Only blocks with many more changes should go that way; it belongs to #250.
 
 ## The engine and the MCP tools, before and after a round of speed-ups (December 2026)
 

@@ -16,9 +16,10 @@ use logica_core::Sample;
 use logica_core::capture::{ChannelInfo, Note};
 use logica_core::store::Level;
 use logica_device::{Block, BlockSink, DeviceError};
-use logica_fnirsi_dla::capture::{Feeder, Intake};
+use logica_fnirsi_dla::capture::{Feeder, Intake, stages};
 use logica_fnirsi_dla_protocol::packed::{
-    BLOCK_BYTES, Block as Packed, Decoder, Encoder, StartRule, Width, block_to_bytes,
+    BLOCK_BYTES, Block as Packed, Decoder, Encoder, Item, Reader, Run, StartRule, Width, WordEncoder,
+    block_to_bytes, crc32,
 };
 
 /// SplitMix64.
@@ -384,6 +385,209 @@ fn a_stream_with_garbage_and_lost_bytes_gives_the_edges_of_the_blocks_that_came_
             }
         },
     );
+}
+
+/// A stream whose signal is by turns quiet, moderate, busy and noise, so that plain blocks and
+/// blocks of runs follow each other, from either encoder, and mostly with a trigger.
+fn turns(rng: &mut Rng, width: Width, length: u64) -> Vec<Packed> {
+    let mut blocks = Vec::new();
+    let mut out = |block: &Packed| blocks.push(*block);
+    let (mut value, mut percent) = (rng.next() as u32, 0);
+    // samples of noise from the trigger's on are a plain block that carries it
+    let (fires, noise) = (rng.chance(80), rng.chance(50));
+    let trigger = rng.below(length);
+    let mut sample = |rng: &mut Rng, fired: bool| {
+        if fired && noise {
+            percent = 100;
+        } else if rng.chance(1) && rng.chance(10) {
+            percent = [0, 2, 30, 100][rng.below(4) as usize];
+        }
+        if rng.chance(percent) {
+            value ^= if rng.chance(50) { 1 << rng.below(32) } else { rng.next() as u32 };
+        }
+        value & mask(width)
+    };
+    if rng.chance(50) {
+        // its last block may end inside a word
+        let mut encoder = Encoder::new(width);
+        for at in 0..length {
+            let fired = fires && at == trigger;
+            if fired {
+                encoder.trigger(&mut out);
+            }
+            encoder.push(sample(rng, fired), &mut out);
+            if rng.below(5_000) == 0 {
+                encoder.drop_samples(rng.range(1, 3_000), &mut out);
+            }
+        }
+        encoder.finish(&mut out);
+    } else {
+        let mut encoder = WordEncoder::new(width, rng.range(300, 20_000));
+        let per_word = 32 / width.bits();
+        for clock in 0..length / u64::from(per_word) {
+            let fired = fires && clock == trigger / u64::from(per_word);
+            if fired {
+                encoder.cut(&mut out);
+            }
+            let word =
+                (0..per_word).fold(0, |word, place| word | sample(rng, fired) << (place * width.bits()));
+            encoder.push(word, clock, &mut out);
+            if rng.below(2_000) == 0 {
+                encoder.drop_words(rng.range(1, 400), &mut out);
+            }
+        }
+        encoder.finish(&mut out);
+    }
+    blocks
+}
+
+/// The slow way that the fast ones are held against: one run of equal samples at a time, folded
+/// samples taken apart here, without `Feeder::block` and `Feeder::words`. Says whether the trigger
+/// came. The stages still tell it from a block after the capture's end (`late`), the intake not.
+fn a_run_at_a_time(
+    bytes: &[u8],
+    width: Width,
+    times: u64,
+    wanted: u64,
+    late: bool,
+    feeder: Feeder,
+    sink: &mut Recorder,
+) -> (Feeder, bool) {
+    let mut feeder = feeder.awaiting_start();
+    let mut fired = false;
+    let mut runs: Vec<Run> = Vec::new();
+    let _ = Reader::with_start(width, StartRule::FromZero).push(bytes, &mut |item| {
+        let was_done = feeder.done();
+        match item {
+            Item::Run(run) => runs.push(run),
+            Item::Block(taken) => {
+                for run in runs.drain(..) {
+                    if feeder.done() {
+                        break;
+                    }
+                    let lines = 4 / times;
+                    let parts = |time| (run.value >> (time * lines)) & ((1 << lines) - 1);
+                    if times == 1 || (1..times).all(|time| parts(time) == parts(0)) {
+                        let value = if times == 1 { run.value } else { parts(0) };
+                        if !feeder.done() {
+                            let run = Run { index: run.index * times, value, count: run.count * times };
+                            feeder.run(run, sink).unwrap();
+                        }
+                        continue;
+                    }
+                    // (a faulty design's run can be longer than any capture)
+                    for sample in 0..run.count.min(wanted + 4_000) {
+                        for time in 0..times {
+                            let index = (run.index + sample) * times + time;
+                            if !feeder.done() {
+                                feeder.run(Run { index, value: parts(time), count: 1 }, sink).unwrap();
+                            }
+                        }
+                    }
+                }
+                let fires = taken.trigger && !fired;
+                if !feeder.done() || (fires && (late || !was_done)) {
+                    feeder.start(&taken, sink).unwrap();
+                    match &taken.gap {
+                        Some(gap) if gap.blocks > 0 => feeder.lost(gap, taken.sequence),
+                        Some(gap) => feeder.dropped(gap.at, gap.samples),
+                        None => {}
+                    }
+                    if fires {
+                        fired = true;
+                        if !feeder.start_unknown()
+                            && let Some(place) = feeder.trigger_place(taken.first)
+                        {
+                            sink.trigger(place);
+                        }
+                    }
+                }
+            }
+            _ if was_done => {}
+            Item::Skipped { bytes } => feeder.skipped(bytes),
+            Item::Refused(error) => feeder.refused(&error),
+        }
+    });
+    feeder.send(sink).unwrap();
+    (feeder, fired)
+}
+
+/// The stages take plain blocks as they are, the intake on one thread makes runs of them as the
+/// decoder gives them: what the engine gets and what is said of the stream must be the same as
+/// from one run at a time, also when it is damaged, folded, cut short or begins inside a block.
+#[test]
+fn the_stages_and_the_intake_give_what_a_run_at_a_time_gives() {
+    soak("the_stages_and_the_intake_give_what_a_run_at_a_time_gives", |rng| {
+        for (width, times) in
+            [(Width::W4, 1), (Width::W4, 2), (Width::W4, 4), (Width::W8, 1), (Width::W16, 1), (Width::W32, 1)]
+        {
+            let length = rng.range(2_000, 60_000);
+            let mut blocks = turns(rng, width, length);
+            if rng.chance(40) {
+                // a faulty design: a valid checksum, any fields
+                let at = rng.below(blocks.len() as u64) as usize;
+                let place = if rng.chance(50) { 254 } else { rng.below(255) as usize };
+                blocks[at][place] ^= 1 << rng.below(32);
+                blocks[at][255] = crc32(&blocks[at][..255]);
+            }
+            if rng.chance(30) && blocks.len() > 2 {
+                // or one that ends with a block of no samples, mostly after one that is lost
+                if rng.chance(70) {
+                    blocks.remove(blocks.len() - 2);
+                }
+                let last = blocks.last_mut().unwrap();
+                last[0] &= !(1 << 2);
+                last[4..255].fill(0);
+                last[255] = crc32(&last[..255]);
+            }
+            let mut bytes: Vec<u8> = blocks.iter().flat_map(block_to_bytes).collect();
+            if rng.chance(40) {
+                bytes = edit(rng, &bytes, 0).0;
+            }
+            // folded, the lines are those of a sample time
+            let lines: Vec<u32> = match times {
+                1 => lines_of(rng, width),
+                _ => (0..4 / times).rev().collect(),
+            };
+            let wanted = if rng.chance(50) { 1 << 40 } else { rng.range(1, length * u64::from(times)) };
+            let skip = if rng.chance(50) { 0 } else { rng.range(1, 3_000) };
+            let new_feeder = || {
+                let infos = lines.iter().map(|&line| info(line)).collect();
+                Feeder::new(lines.clone(), infos, 1e6, wanted).folded(times).skipping(skip)
+            };
+            let piece = rng.range(1, 9_000) as usize;
+
+            let mut one = Recorder::default();
+            let mut intake = Intake::new(width, StartRule::FromZero, new_feeder());
+            let failed = bytes.chunks(piece).find_map(|piece| intake.push(piece, &mut one).err());
+            let mut many = Recorder::default();
+            let ((), outcome) = stages::run(width, StartRule::FromZero, new_feeder(), &mut many, |feed| {
+                let _ = bytes.chunks(piece).all(|piece| feed.push(piece));
+            });
+
+            let what = format!("{width:?}, {times} times, lines {lines:?}, wanted {wanted}, skip {skip}");
+            assert_eq!(outcome.error, failed, "{what}");
+            for (way, late, sink, feeder, fired) in [
+                ("the intake", false, &one, &intake.feeder, intake.fired()),
+                ("the stages", true, &many, &outcome.feeder, outcome.fired),
+            ] {
+                let mut slow = Recorder::default();
+                let (reference, slow_fired) =
+                    a_run_at_a_time(&bytes, width, times.into(), wanted, late, new_feeder(), &mut slow);
+                assert_eq!((fired, sink.trigger), (slow_fired, slow.trigger), "{way}, {what}: the trigger");
+                assert!(sink.initial == slow.initial, "{way}, {what}: the first levels");
+                assert!(sink.edges == slow.edges, "{way}, {what}: the edges");
+                assert_eq!(sink.end, slow.end, "{way}, {what}: the end");
+                assert_eq!(feeder.samples(), reference.samples(), "{way}, {what}");
+                assert_eq!(feeder.lost, reference.lost, "{way}, {what}");
+                assert_eq!(
+                    (feeder.dropped, feeder.drops, feeder.first_drop),
+                    (reference.dropped, reference.drops, reference.first_drop),
+                    "{way}, {what}"
+                );
+            }
+        }
+    });
 }
 
 /// A capture with a trigger as the design sends it: `before` samples, the trigger's, then more,

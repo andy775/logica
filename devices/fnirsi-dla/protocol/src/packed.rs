@@ -15,7 +15,9 @@ mod changes;
 use changes::Changes;
 pub use changes::{ChangesEncoder, FLAG_CHANGES, FULL, MOST_WORDS, SAVES_LITTLE};
 mod reader;
-pub use reader::{Frame, Framer, Item, MOST_STRETCHES, MOST_UNREAD_IN_A_ROW, ReadError, Reader, Sequencer};
+pub use reader::{
+    Checksum, Frame, Framer, Item, MOST_STRETCHES, MOST_UNREAD_IN_A_ROW, ReadError, Reader, Sequencer,
+};
 mod words;
 pub use words::{MOST_TOKENS_A_WORD, WordEncoder};
 
@@ -174,9 +176,13 @@ const CRC_TABLES: [[u32; 256]; 4] = {
 /// The CRC-32 (the one of Ethernet and zip) of `words` as little-endian bytes, a word at a
 /// time: the decoder checks every block, and a byte at a time was a third of its work.
 pub fn crc32(words: &[u32]) -> u32 {
+    crc32_of(words.iter().copied())
+}
+
+fn crc32_of(words: impl Iterator<Item = u32>) -> u32 {
     let [t0, t1, t2, t3] = &CRC_TABLES;
     let mut crc = u32::MAX;
-    for &word in words {
+    for word in words {
         let [a, b, c, d] = (crc ^ word).to_le_bytes();
         crc = t3[usize::from(a)] ^ t2[usize::from(b)] ^ t1[usize::from(c)] ^ t0[usize::from(d)];
     }
@@ -240,6 +246,49 @@ pub const fn holds_runs(block: &Block) -> bool {
 /// Whether a block holds its samples as changes (`changes.rs`).
 pub const fn holds_changes(block: &Block) -> bool {
     block[0] & FLAG_CHANGES != 0
+}
+
+/// The words of a block that holds its samples as they are, `None` for one of runs or changes: what
+/// to do with a block that a decoder took and left as it is ([`Sequencer::leaving_plain`]).
+pub fn plain_words(block: &Block) -> Option<&[u32]> {
+    if block[0] & 0xFF & (FLAG_RUNS | !FLAGS_KNOWN) != 0 {
+        return None;
+    }
+    block.get(PAYLOAD..PAYLOAD + (block[USED] & 0xFFFF) as usize)
+}
+
+/// `samples` samples of `width` in `words`, handed to `sink` as runs, the first at `index`: equal
+/// samples in a row are one run. More samples than the words hold are not there.
+pub fn runs_of_words<F: FnMut(Run) + ?Sized>(
+    width: Width,
+    words: &[u32],
+    samples: usize,
+    mut index: u64,
+    sink: &mut F,
+) {
+    let Some(&first) = words.first().filter(|_| samples != 0) else { return };
+    // read a word at a time
+    let bits = width.bits();
+    let per_word = (32 / bits) as usize;
+    let mask = width.mask();
+    let mut value = first & mask;
+    let mut count = 0u64;
+    for (place, &word) in words.iter().enumerate() {
+        let in_word = per_word.min(samples.saturating_sub(place * per_word));
+        let mut rest = word;
+        for _ in 0..in_word {
+            let sample = rest & mask;
+            rest = rest.checked_shr(bits).unwrap_or(0);
+            if sample != value {
+                sink(Run { index, value, count });
+                index += count;
+                value = sample;
+                count = 0;
+            }
+            count += 1;
+        }
+    }
+    sink(Run { index, value, count });
 }
 
 /// Checks the blocks of the stream design one after the other: that each is a good block,
@@ -811,6 +860,8 @@ pub struct Decoder {
     reads_changes: bool,
     /// Where one is read to.
     changes: Changes,
+    /// Plain blocks are taken without handing on their samples ([`Sequencer::leaving_plain`]).
+    leaves_plain: bool,
 }
 
 impl Decoder {
@@ -831,6 +882,7 @@ impl Decoder {
             held_from: None,
             reads_changes: false,
             changes: Changes::new(),
+            leaves_plain: false,
         }
     }
 
@@ -1028,30 +1080,11 @@ impl Decoder {
         } else if changes {
             self.changes.hand_out(width, first, sink);
             index += held;
-        } else if plain_samples != 0 {
-            // equal samples in a row as one run; the samples read a word at a time
-            let bits = width.bits();
-            let per_word = (32 / bits) as usize;
-            let mask = width.mask();
-            let mut value = payload[0] & mask;
-            let mut count = 0u64;
-            for (place, &word) in payload.iter().enumerate() {
-                let in_word = per_word.min(plain_samples - place * per_word);
-                let mut rest = word;
-                for _ in 0..in_word {
-                    let sample = rest & mask;
-                    rest = rest.checked_shr(bits).unwrap_or(0);
-                    if sample != value {
-                        sink(Run { index, value, count });
-                        index += count;
-                        value = sample;
-                        count = 0;
-                    }
-                    count += 1;
-                }
+        } else {
+            if !self.leaves_plain {
+                runs_of_words(width, payload, plain_samples, index, sink);
             }
-            sink(Run { index, value, count });
-            index += count;
+            index += held;
         }
 
         let last = flags & FLAG_LAST != 0;
