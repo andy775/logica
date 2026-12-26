@@ -119,8 +119,9 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 - **A ring capture can start each decoder at a whole packet** instead of where the oldest samples
   were cut off, which can be in the middle of one. Off by default; over MCP it is `wholePackets` in
   `keep`. The samples before the start are kept and still measured, and each decoder says where it
-  begins and why. On a line without pauses it begins at a whole byte and says so. Captures saved
-  with it open in older versions, which decode from the cut as before. (#384)
+  begins and why. On a line without pauses it begins at a whole byte and says so. The command
+  `capture.wholePackets` switches it afterwards too. Captures saved with it open in older versions,
+  which decode from the cut as before. (#384, #385)
 
 - **Logica's DLA firmware keeps the first failure of its USB 3 link** and gives it to the bench
   program over the control endpoint, which can work when the analyser answers no command.

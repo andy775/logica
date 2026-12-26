@@ -6,6 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
+use logica_core::capture::CaptureState;
 use logica_protocols::analyse::{Batching, Decoding, LiveDecode, decode_store_from, decoding_protocol};
 use logica_protocols::format::as_text;
 use logica_protocols::protocol::Symptom;
@@ -130,10 +131,16 @@ fn follow_stack(e: &mut Engine, capture: &str, decoder_id: &str) {
 /// where a decode that starts at the cut is not yet, and counted problems of the dropped part
 /// (issue #230). Returns the decoders and channels, for their events.
 pub(crate) fn decode_kept(e: &mut Engine, capture: &str) -> (Vec<String>, Vec<String>) {
+    let followed = keep_starts(e, capture);
+    decode_again(e, capture, &followed)
+}
+
+/// Everything decoded of a finished capture is computed anew; what cannot be keeps what it had,
+/// also where `followed` names a decoder that is no longer live. Returns what [`decode_kept`] does.
+fn decode_again(e: &mut Engine, capture: &str, followed: &[String]) -> (Vec<String>, Vec<String>) {
     let Ok(c) = e.capture(capture) else { return Default::default() };
     let decoders = crate::stack::order(&c.decoders);
     let analog: Vec<String> = c.analog.keys().cloned().collect();
-    let followed = keep_starts(e, capture);
     for id in &decoders {
         let Ok(c) = e.capture(capture) else { break };
         let cfg = c.decoders[id].config.clone();
@@ -163,6 +170,48 @@ pub(crate) fn decode_kept(e: &mut Engine, capture: &str) -> (Vec<String>, Vec<St
         crate::math::refresh(c);
     }
     (decoders, analog)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WholePacketsIn {
+    pub capture: String,
+    /// Whether each decoder starts at its first whole packet instead of at the cut.
+    pub on: bool,
+}
+
+/// Switches where a ring capture's decoders start. While it runs only the choice is kept: they
+/// follow it from what came before and start anew when it ends.
+pub(crate) fn whole_packets(e: &mut Engine, _: &Ctx, i: WholePacketsIn) -> Result<Done, CommandError> {
+    let c = e.capture_mut(&i.capture)?;
+    let ended = c.meta.state != CaptureState::Capturing;
+    let title = c.meta.title.clone();
+    let Some(w) = &mut c.whole_packets else {
+        return Err(err(
+            ErrorCode::InvalidInput,
+            format!(
+                "The decoders of {title} already start where it begins: only a capture that kept its newest \
+                 part has a cut, and only one made since this option exists knows where packets begin after it."
+            ),
+        ));
+    };
+    let was = std::mem::replace(&mut w.on, i.on);
+    let back = WholePacketsIn { capture: i.capture.clone(), on: was };
+    if was != i.on && ended {
+        let (decoders, analog) = decode_again(e, &i.capture, &[]);
+        for decoder in decoders {
+            e.emit(Event::DecoderUpdated { capture: i.capture.clone(), decoder });
+        }
+        for analog in analog {
+            e.emit(Event::AnalogUpdated { capture: i.capture.clone(), analog });
+        }
+    }
+    let at = if i.on { "whole packets" } else { "the cut" };
+    Ok(Done::edit(
+        out(&Nothing {}),
+        inv("capture.wholePackets", &back),
+        format!("made the decoders of {title} start at {at}"),
+    ))
 }
 
 /// The decoders on channels emit what is pending, and where each can start in the kept part is

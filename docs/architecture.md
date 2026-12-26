@@ -366,7 +366,8 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   first sample kept, and a packet that lost its beginning is not shown as if it were whole. With
   `keep.wholePackets` (off by default, #378) each decoder begins at its first whole packet in the
   kept part instead (`starts.rs`), and the analog channels on the same bus with it; the summary's
-  `decoders[].start` says where and why, and the samples before it stay as they are. Sample
+  `decoders[].start` says where and why, and the samples before it stay as they are.
+  `capture.wholePackets` switches it, also after the capture; one without a cut refuses it. Sample
   numbers count from the capture's start; the summary's `firstSample` says where
   the kept part begins. Every command that takes an optional range (detection and `summarize`,
   measurements, search, decoded frames, virtual analog values and their export, the picture)

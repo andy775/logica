@@ -6541,6 +6541,23 @@
       ],
       "type": "object"
     },
+    "WholePacketsIn": {
+      "additionalProperties": false,
+      "properties": {
+        "capture": {
+          "type": "string"
+        },
+        "on": {
+          "description": "Whether each decoder starts at its first whole packet instead of at the cut.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "capture",
+        "on"
+      ],
+      "type": "object"
+    },
     "WidthCluster": {
       "description": "A group of similar pulse widths.",
       "properties": {
@@ -6829,6 +6846,21 @@
       "undo": {
         "kind": "never",
         "reason": "Hardware actions cannot be undone."
+      }
+    },
+    "capture.wholePackets": {
+      "input": {
+        "$ref": "#/$defs/WholePacketsIn"
+      },
+      "lease": false,
+      "longRunning": false,
+      "output": {
+        "$ref": "#/$defs/Nothing"
+      },
+      "safety": "read",
+      "summary": "Start each decoder of a ring capture at its first whole packet, or at the cut.",
+      "undo": {
+        "kind": "inverse"
       }
     },
     "channel.colour": {

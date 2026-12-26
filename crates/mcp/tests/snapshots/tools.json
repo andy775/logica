@@ -723,6 +723,7 @@
             "file.save",
             "capture.close",
             "capture.rename",
+            "capture.wholePackets",
             "device.list",
             "device.connect",
             "device.disconnect",

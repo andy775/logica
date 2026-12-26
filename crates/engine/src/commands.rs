@@ -88,6 +88,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Closing drops the capture; open it again from its file.",
     ),
     edit("capture.rename", "Rename a capture."),
+    edit(
+        "capture.wholePackets",
+        "Start each decoder of a ring capture at its first whole packet, or at the cut.",
+    ),
     // devices and capturing
     query("device.list", "Connected and available devices with capabilities, lease holders and setup hints."),
     hardware(

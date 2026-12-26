@@ -629,6 +629,47 @@ fn a_decoder_says_why_it_starts_where_it_does() {
     assert_eq!(start(&mut r.e, id), (at, true, json!(first)));
 }
 
+#[test]
+fn switched_after_the_capture_it_is_as_if_it_was_captured_so() {
+    let t = buses();
+    let g = repeated(&t.burst, &[100, C - 3000, C + C / 2, 2 * C + 900], 40_000_000);
+    let made = |whole| ring(&t, g.clone(), 20_000_000, 7_000_000, whole, "switched");
+    let (mut off, mut on) = (made(false), made(true));
+    let (at_cut, at_packets) = (derived(&mut off.e, &off.id), derived(&mut on.e, &on.id));
+    assert_ne!(at_cut, at_packets);
+    let switch = |r: &mut Ring, to: bool| {
+        run(&mut r.e, "capture.wholePackets", json!({ "capture": r.id, "on": to }));
+    };
+    switch(&mut off, true);
+    same(&derived(&mut off.e, &off.id), &at_packets, "switched");
+    switch(&mut off, true);
+    same(&derived(&mut off.e, &off.id), &at_packets, "on already");
+    run(&mut off.e, "history.undo", json!({}));
+    run(&mut off.e, "history.undo", json!({}));
+    same(&derived(&mut off.e, &off.id), &at_cut, "undone");
+    switch(&mut on, false);
+    same(&derived(&mut on.e, &on.id), &at_cut, "switched");
+
+    // saved while off, it can still be switched on
+    let path = on.dir.join("off.lacap");
+    run(&mut on.e, "file.save", json!({ "capture": on.id, "path": path }));
+    let id =
+        run(&mut on.e, "file.open", json!({ "path": path }))["capture"]["id"].as_str().unwrap().to_string();
+    same(&derived(&mut on.e, &id), &at_cut, "switched");
+    run(&mut on.e, "capture.wholePackets", json!({ "capture": id, "on": true }));
+    same(&derived(&mut on.e, &id), &at_packets, "switched");
+}
+
+#[test]
+fn a_capture_without_a_cut_cannot_be_switched() {
+    let (t, g) = lines();
+    let mut r = ring(&t, g, 50_000_000, 10_000_000, true, "no cut");
+    let input = json!({ "capture": r.id, "on": true });
+    let ask = Invocation { command: "capture.wholePackets".into(), input };
+    let said = r.e.execute(&Actor::User, &ask).unwrap_err();
+    assert!(said.message.contains("already start where it begins"), "{}", said.message);
+}
+
 /// What v0.2.0 reads of the saved session: it ignores what it does not know, as its structs did.
 #[derive(serde::Deserialize)]
 struct SessionOfV020 {

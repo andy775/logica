@@ -158,7 +158,7 @@ start is not shown whole, and the first bytes after the cut can be misread until
 With `"wholePackets": true` in `keep`, each decoder starts at its first whole packet in the kept
 part instead. The samples before it are kept and still measured, and the decoder's `start` in the
 session says where it begins, why, and whether that is certain: on a line without pauses it can only
-be a whole byte.
+be a whole byte. The command `capture.wholePackets` switches it later, also after the capture.
 
 Subscriptions: `capture.done`, `capture.limit` (the capture guard's warning before memory or disk
 run out, and its end of the capture) and `decoder.updated` notify subscribed clients. A capture the
