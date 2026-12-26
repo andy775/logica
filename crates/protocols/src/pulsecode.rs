@@ -461,6 +461,9 @@ impl PulseMachine {
             self.i += 1;
             return Ok(true);
         };
+        if i > 0 {
+            out.start_point(m.start, true);
+        }
         self.emit(&m, out);
         self.i = m.next;
         ed.release_index(0, u64::try_from(m.next - 1).unwrap_or(0));

@@ -404,22 +404,43 @@ refuses a trigger before anything is sent: a design without either does not read
 trigger words, so the capture would begin at once and only say that the trigger did not fire. A
 design that did not report itself keeps its one level.
 
-**The driver's side of the table** (#241, slice D1, added 2026-12-23; against the fake firmware, not
-on a device). Before the start the driver sends the table under a new nonce (counted on from
-a random one, never 0) and asks for the status: only when a status gives that nonce back does a
-start follow, of 12 words, word 11 bit 0 set and the nonce. A design that answers without the
-nonce gets a stop and the table once more, as it refuses a table while a capture runs; if it
-is still not confirmed nothing is captured and the driver says so. The bench saw a stop that did
-not end the capture (#241, 2026-12-23): the driver only copes with that, and why a stop is
-sometimes lost (in the firmware, on the link or in the design) is open. The status after a
-capture without the trigger counts only with that nonce as both the table's and the start's, so
-that one from before the start does not say how far it got. The conditions name inputs, so inputs that are not captured and folded captures can
-trigger where tag 9 says so. It reads the stream with `StartRule::BeforeTrigger` and the report's
-250 words, and **keeps the last 32 samples** before the trigger's (sample times, also folded; fewer
-in a capture of 32 samples or less), so the trigger is at sample 32. A continuous level, a count
-outside 1 to the report's most and two different conditions on one input are refused. When a
-capture ends without the trigger, the driver asks once more and says which level was waited for.
-The trigger position is not used in a Stream.
+**The driver's side of the table** (#241, slice D1, added 2026-12-23; tested against the fake
+firmware, and run on a DLA-32 Plus the same day: build 228, the fast release pattern, firmware of
+#227 (it says 0.2.0), nothing wired, outputs off, the driver of `main` at `16b1c2c` changed locally,
+not committed, to ask the design for its report twice. About 38,000 captures: the trigger on the
+right sample in every one that ran; the pattern ignores the lane map, so that a trigger on an input
+and the capture of that input agree is not shown. Four faults came out around it (#241), whose fixes
+(#274, #275, #276, #277, #282, #285) ran on 2026-12-24 with firmware 0.1.0, builds 245 and 246 and
+the driver of `main` at `2f89fa1`: none of the faults was seen again, though the stop is not proven
+gone ([what ran](../../../firmware/application/README.md#installed-on-2026-12-24-what-ran)). Real
+signals on the inputs and the lanes in use have not been checked). Before the start the driver sends
+the table under a new nonce (counted on from a random one, never 0) and asks for the status: only
+when a status gives that nonce back does a start follow, of 12 words, word 11 bit 0 set and the
+nonce. A design that answers without the nonce gets a stop and the table once more, as it refuses a
+table while a capture runs; if it is still not confirmed nothing is captured and the driver says so.
+The bench saw a stop that did not end the capture (#241, 2026-12-23): the driver copes with that.
+The likely cause found since is in the firmware (#282; a second fault of the same kind in the
+design, #285); both ran on 2026-12-24, where no capture was affected in about 9,000 stops but the
+design counted 2 refused frames of unknown type. The status after a capture without the trigger
+counts only with that nonce as both the table's and the start's, so that one from before the start
+does not say how far it got. The conditions name inputs, so inputs that are not captured and folded
+captures can trigger where tag 9 says so. It reads the stream with `StartRule::BeforeTrigger` and
+the report's 250 words, and **keeps the last 32 samples** before the trigger's (sample times, also
+folded; fewer in a capture of 32 samples or less), so the trigger is at sample 32. A continuous
+level, a count outside 1 to the report's most and two different conditions on one input are refused.
+When a capture ends without the trigger, the driver asks once more and says which level was waited
+for. The trigger position is not used in a Stream.
+
+**What the driver puts right is counted** (`driver/src/tally.rs`, #300): the tables sent again
+after a stop, and by how much the design's count of refused frames went up while the analyser was
+open. Nobody in the app is told; `dla_trigger` prints both at its end. A table sent again means a
+refused table or a stop that did not go; a refused frame without one is another frame, such as a
+first copy the firmware repeated by itself (#282).
+
+**A capture that ends because the program was held up says so.** When the driver took nothing of
+the stream for 2 s or more, by the wall clock, and the stream then fails or stays silent, the error
+gives that time and what the link said, instead of "the capture design stopped sending" (#300).
+Tested against the fake firmware; not run on a device.
 
 **Folded captures (1 and 2 channels).** A report with the folds flag makes the driver offer 1 GS/s
 for up to 2 channels. When 1 or 2 channels are asked for at the base rate and no width takes
@@ -454,29 +475,33 @@ configured: whether the design would wait is not known, and one that ignores the
 words would capture at once. Designs from before the report therefore take no trigger on a
 firmware that can ask; on one that cannot, they do as before.
 
-**Answers from before.** The firmware installed today often passes on an older answer, or a
+**Answers from before.** Firmware from before the fix of #276 often passes on an older answer, or a
 block of a capture, instead of the answer to the frame it has just sent (#241), and the describe
 frame carries nothing that an answer gives back. So the driver asks up to 4 times: for a report
-until two answers in a row are the same (or takes the last that read), for a status until one
-holds the nonce just sent. That firmware is tested against the
-driver and installed since 2026-12-20; one report has been read on a device (2026-12-23, the
-fast pattern design, version 0.3.0). A design ignores the describe frame's payload; the layout
-is what the design's simulation and the driver are written against.
+until two answers in a row are the same (or takes the last that read), for a status until one holds
+the nonce just sent. That firmware is tested against the driver and installed since 2026-12-20;
+reports have been read on a device on 2026-12-23 (the fast pattern design, version 0.3.0, and the
+release pattern builds 176 and 228, versions 0.4.0 and 0.6.0), and on 2026-12-24 (builds 246 and
+245, version 0.9.0, firmware 0.1.0). A design ignores the describe frame's payload; the layout is
+what the design's simulation and the driver are written against.
 
 ### Features and status words
 
-Added 2026-12-23 (#241, [ADR 0020](../../../docs/adr/0020-one-capture-design-settings-and-report.md)).
-The fast design's builds with the modes send tag 12 and the status words since version 0.5.0 of
-their reports, and take the lanes in use since 0.6.0, in simulation
-([gateware/fast](../../../gateware/fast/README.md), "The settings and the status"), and its release
-build tags 9 and 11; no design sends tag 10 yet. The driver uses tags 9 and 12, for the trigger and
-the lanes in use, and does not use tag 11 yet. A field that is absent means the design does not
-have the feature.
+Added 2026-12-23 (#241, [ADR
+0020](../../../docs/adr/0020-one-capture-design-settings-and-report.md)). The fast design's builds
+with the modes send tag 12 and the status words since version 0.5.0 of their reports, and take the
+lanes in use since 0.6.0, in simulation ([gateware/fast](../../../gateware/fast/README.md), "The
+settings and the status"), and its release build tags 9 and 11; no design sends tag 10 yet. On a
+device the status words and tag 9 have been used with build 228 ("The driver's side of the table");
+tag 11 and the lanes in use have not. The driver uses tags 9, 11 and 12, for the trigger, the
+outputs ("The driver's side of the outputs") and the lanes in use, and tag 10 for the threshold in
+volts once a design sends it ("The driver's side of the threshold"). A
+field that is absent means the design does not have the feature.
 
 | Tag | Content |
 |---|---|
 | 9 trigger | word 0: levels (1 to 16) in bits 7:0, the most count of a level in 15:8, flags in 23:16 (bit 0: sees inputs not captured; bit 1: works when folded). Word 1: words sent from before the trigger |
-| 10 threshold | 8 words: the duty's steps, the settling time in µs, the lowest and highest voltage, then for sign 0 and sign 1 the voltage at duty 0 and per step. Voltages are signed µV |
+| 10 threshold | 8 words: the duty's steps (at most 2,048), the settling time in µs, the lowest and highest voltage, then for sign 0 and sign 1 the voltage at duty 0 and per step. Voltages are signed µV |
 | 11 outputs | how many (1 to 4), the unit of period and high time in ps, the longest period in units |
 | 12 settings | the settings version (1), how many status words follow the report (6 or more), flags (bit 0: the start's word 10 names the lanes in use) |
 
@@ -518,15 +543,37 @@ host goes away, to a design that reports tag 12 and to no other
 ([the firmware](../../../firmware/application/README.md#what-it-does-today); capability bit `0x10` of the
 describe reply's second byte). A host that keeps an output on has to send the firmware a
 command, or take a running stream, at least every 5 s (`ours::HOST_SILENT_MS`); otherwise the
-firmware switches the outputs off. While a capture waits for its trigger that command is one
-the relay refuses (`0xD3`). The firmware's frames carry the nonce 0.
+firmware switches the outputs off, and ends a relay that runs. A frame that switches all off, as
+at every opening, does not start that watch, so a program that is held up while its capture waits
+keeps it when no output is on (#300; not run on a device). While a capture waits for its trigger that command is one
+the relay refuses (`0xD3`), sent while the driver asks for nothing of the stream. The firmware's frames carry the nonce 0.
+
+### No transfer while the stream is asked for
+
+While a read of the stream (`0x81`) waits, nothing else may go to the analyser: no command, no read of
+a reply, no control request. A transfer that meets a burst can be lost, or stop the stream for good
+([measured](../../../firmware/usb3-research.md#another-transfer-beside-a-stream), #300). It is a
+property of the link, not of a command, so it holds for every command that may be added.
+
+- **The only exception is the command that starts the stream.** Its reads already wait then, but no
+  burst runs before the firmware has the command.
+- **A command into a quiet stream** goes through `UsbLink::speak`: the waiting reads are taken back,
+  300 µs pass, then the command and its reply go, and the stream is asked for again.
+- **When a capture ends,** at its length, by the person or by an error, the reads are cancelled before
+  anything is sent.
+- **One owner.** The stream borrows the `Firmware` for as long as it runs, and the outputs' thread
+  sends only when it can have it at once.
+
+`driver/src/capture/tests/aside.rs` runs whole captures against a transport that panics when anything
+breaks this. Another program that speaks to the analyser is not held off by it.
 
 ### The driver's side of the outputs
 
-The driver (`driver/src/outputs.rs`, #241, slice D2, added 2026-12-24; against the fake firmware
-and design, not on a device) sets them **between captures only**: during one the firmware refuses
-the frame, so the driver offers no queue, and the engine says that the outputs can be changed once
-the capture has ended.
+The driver (`driver/src/outputs.rs`, #241, slice D2, added 2026-12-24; tested against the fake
+firmware and design; on a device, 2026-12-24, only the frame that switches all off at an opening has
+run, and no output has been switched on) sets them **between captures only**: during one the
+firmware refuses the frame, so the driver offers no queue, and the engine says that the outputs can
+be changed once the capture has ended.
 
 - **Offered** only with a design that reports tag 11 and settings version 1, and firmware with
   capability bit `0x10`, which switches them off when the computer goes away.
@@ -541,8 +588,15 @@ the capture has ended.
 - **Off** when the analyser is opened (which fails if that is not confirmed), closed or dropped,
   after a capture or a setting that fails, and by the firmware.
 - **Held on** by a thread of the analyser's that asks for the MCU's ports (`0xD3`) once a second
-  while an output is on and the analyser is idle. During a capture the stream does that, and each
-  quiet wait of 250 ms sends the same command, which the relay refuses.
+  while an output is on and the analyser is idle. During a capture the stream does that and nothing is
+  sent; a relay that has brought nothing for 2.5 s, as before a trigger, is sent the same command,
+  which it refuses. A command beside a stream that is asked for breaks both
+  ([measured](../../../firmware/application/README.md#the-input-decides-and-a-pause-makes-commands-safe-measured-later-on-2026-12-25),
+  #300), and a quiet stream may begin at any moment, so the driver first takes its waiting reads back
+  (`UsbLink::speak`). Leaving them to finish, as `dla_aside ... quiet` does, is no way there: a quiet
+  stream finishes none. What they had brought is handed on, and then no command is needed. On a DLA-32
+  Plus nothing was lost by it in 3,322 times in the middle of a stream, up to 8 channels at 250 MS/s;
+  500 MS/s and 1 GS/s, and the command before a trigger itself, were not run.
 - **Through a capture they stay on**: a start and a stop of the design leave them alone
   ([gateware/fast](../../../gateware/fast/README.md#the-outputs)), and the firmware switches them off
   only for the reasons above.
@@ -560,13 +614,38 @@ does not answer is sent an off. The engine asks for this at every `device.list` 
 (`Device::refresh_outputs`), and the window says that an output went off and why. Against the fake
 firmware and design; a sleeping computer has not been tried.
 
+### The driver's side of the threshold
+
+The driver (`driver/src/threshold.rs`, #241, slice D3, added 2026-12-24) sets the threshold in volts
+**only with a design that reports tag 10. No design does**: no voltage has been measured, so with
+every design there is, the driver says that the threshold is fixed, as before, and sends duty 384 and
+sign 0. What follows is tested with made-up voltages against the fake firmware, and nothing of it has
+run on a device.
+
+- **Offered**: the whole hundredths of a volt in the design's range, at most the stock analyser's
+  -5 V to +5 V. Nothing is offered when a voltage in the range is one neither sign gives, when 1.6 V is
+  not in it, when the duty has more than 2,048 steps, or when settling takes more than 1 s.
+- **Volts to a setting** (`ThresholdCaps::setting`): the nearest duty. Where both signs reach a
+  voltage, the one with the finer steps is taken, sign 0 when they are alike. So the sign changes at
+  one voltage only, where the finer line ends.
+- **When none is chosen**: 1.6 V, as the stock driver.
+- **What a capture says** of its threshold is the voltage the setting gives, to the hundredth: with
+  steps coarser than 0.01 V not always the one asked for.
+- **Settling**: a start sets the threshold at once, and sampling begins with the first credit
+  ([gateware/stream](../../../gateware/stream/README.md)). When duty or sign differ from the last
+  start's, or are not known (after opening, after a start that failed), the driver waits the
+  report's settling time between the two. The stock analyser takes the first 1,024 samples at
+  the old threshold ([PROTOCOL.md](PROTOCOL.md)).
+
 ## The trigger
 
 The rule of our capture design's trigger (#241, added 2026-12-23). The protocol crate's
 `trigger::Trigger` is its reference. The fast design's part for it
 ([`fast_trigger.v`](../../../gateware/fast/README.md#the-trigger)) agrees with it in simulation, and
-its release build has the part in it, not yet run on a device. The table is the settings frame's
-(above).
+its release build has the part in it, which ran on a DLA-32 Plus on 2026-12-23 (build 228, on the
+test pattern, nothing wired: "The driver's side of the table") and on 2026-12-24 (builds 246 and
+245), not yet on signals on the inputs.
+The table is the settings frame's (above).
 
 - It looks at the **samples the capture keeps** (after the divider), of **all 32 inputs**,
   whether they are captured or not.
@@ -686,7 +765,5 @@ be; they are covered by the tests in `protocol/` and the driver only.
 
 ## Not decided
 
-- How the stream is asked for and how a capture's settings travel (rate, channels, trigger):
-  that belongs to the commands of our firmware.
-- Whether the memory of the analyser holds blocks as they are sent, or samples packed in
-  another way.
+- What the analyser's memory holds in a Buffer mode, which is not started: blocks as they are
+  sent, as in Stream, or samples packed in another way.

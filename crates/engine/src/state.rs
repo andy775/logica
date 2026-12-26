@@ -15,6 +15,7 @@ use logica_protocols::types::{DataFormat, DecodeResult, FrameKind, ProblemCode, 
 
 use crate::contract::Actor;
 use crate::stack::LiveStack;
+use crate::starts::{DecoderStart, WholePackets};
 
 /// A decoder's configuration: what `decoder.add` takes and an undo restores.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -59,6 +60,8 @@ pub struct Decoder {
     pub channels: Vec<u32>,
     /// The decode following the capture while it is captured.
     pub live: Option<Live>,
+    /// Where it begins, in a ring capture that starts its decoders at whole packets.
+    pub start: Option<DecoderStart>,
 }
 
 /// Frames that carry data (bytes, words, samples): what the waveform's text row writes out.
@@ -85,7 +88,7 @@ impl Decoder {
                 channels.push(c);
             }
         }
-        Decoder { config, result, lanes: lanes.into_iter().collect(), channels, live: None }
+        Decoder { config, result, lanes: lanes.into_iter().collect(), channels, live: None, start: None }
     }
 
     /// Adds the lanes of frames from index `from` on.
@@ -102,7 +105,7 @@ impl Decoder {
     /// failing live decode ends with a note and keeps what it decoded. `below` is the decode of
     /// the decoder a stacked decoder reads, already advanced.
     pub fn advance_live(&mut self, store: &CaptureStore, below: Option<&DecodeResult>) -> bool {
-        let from = self.result.frames.len();
+        let (from, packets) = (self.result.frames.len(), self.result.packets.len());
         let changed = match (self.live.as_mut(), below) {
             (None, _) => return false,
             (Some(Live::Wires(live)), _) => live.advance(store, &mut self.result),
@@ -111,6 +114,7 @@ impl Decoder {
         };
         match changed {
             Ok(changed) => {
+                self.forget_early(from, packets, store.first_sample());
                 self.absorb(from);
                 changed
             }
@@ -122,15 +126,27 @@ impl Decoder {
         }
     }
 
-    /// Forgets the frames and packets that end at or before `first` (a ring capture dropped the
-    /// samples they were decoded from). Returns how many of each it forgot.
+    /// Forgets the frames and packets that began before `first` (a ring capture dropped samples
+    /// they were decoded from, so the kept ones no longer support them). Returns how many of each
+    /// it forgot.
     pub fn drop_before(&mut self, first: Sample) -> (usize, usize) {
         let r = &mut self.result;
-        let frames = r.frames.iter().take_while(|f| f.end <= first).count();
-        let packets = r.packets.iter().take_while(|p| p.end <= first).count();
-        r.frames.drain(..frames);
-        r.packets.drain(..packets);
-        (frames, packets)
+        let had = (r.frames.len(), r.packets.len());
+        r.frames.retain(|f| f.start >= first);
+        r.packets.retain(|p| p.start >= first);
+        r.starts.retain(|p| p.sample >= first);
+        (had.0 - r.frames.len(), had.1 - r.packets.len())
+    }
+
+    /// [`Decoder::drop_before`] among the frames and packets from these indices on: what was just
+    /// decoded may have begun in a part dropped since.
+    fn forget_early(&mut self, frames: usize, packets: usize, first: Sample) {
+        if first > 0 {
+            let r = &mut self.result;
+            let (f, p) = (r.frames.split_off(frames), r.packets.split_off(packets));
+            r.frames.extend(f.into_iter().filter(|f| f.start >= first));
+            r.packets.extend(p.into_iter().filter(|p| p.start >= first));
+        }
     }
 
     /// The decoder this one reads forgot `frames` and `packets` from its front.
@@ -202,6 +218,8 @@ pub struct Capture {
     /// Bus groups: name to physical channels.
     pub groups: BTreeMap<String, Vec<u32>>,
     pub hidden: BTreeSet<u32>,
+    /// Of a ring capture: whether its decoders start at whole packets, and where they can.
+    pub whole_packets: Option<WholePackets>,
     /// Changes not in any file yet: a capture from a device, or edits since the last open or save.
     pub unsaved: bool,
 }
@@ -238,6 +256,10 @@ pub struct DecoderSummary {
     pub packets: usize,
     pub problem_counts: BTreeMap<ProblemCode, u64>,
     pub notes: Vec<String>,
+    /// Where it begins and why, in a ring capture that starts its decoders at whole packets
+    /// (`wholePackets`); absent when it begins where the kept part does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<DecoderStart>,
 }
 
 impl DecoderSummary {
@@ -251,6 +273,7 @@ impl DecoderSummary {
             packets: d.result.packets.len(),
             problem_counts: d.result.problem_counts.clone(),
             notes: d.result.notes.clone(),
+            start: d.start.clone(),
         }
     }
 }
@@ -266,7 +289,8 @@ pub struct CaptureSummary {
     pub sample_count: Sample,
     pub seconds: f64,
     pub state: CaptureState,
-    /// Why the capture ended in failure; absent for a stop by the person and a complete capture.
+    /// Why the capture ended in failure; absent for a stop by the person, an end at a limit and a
+    /// complete capture. A file saved before it existed has none either: there, not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
     /// Which limit the engine ended the capture at, before memory or disk ran out (ADR 0018);
@@ -277,6 +301,11 @@ pub struct CaptureSummary {
     /// while capturing; sample numbers stay those since the capture's start. Absent (0) otherwise.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub first_sample: Sample,
+    /// Whether a ring capture starts each decoder at its first whole packet instead of at the cut
+    /// (`decoders[].start` says where, once it has ended); absent when it is no ring capture or
+    /// dropped nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole_packets: Option<bool>,
     pub trigger: Option<Sample>,
     /// Samples left out of analysis (a start-up artefact).
     pub artefact: Option<(Sample, Sample)>,
@@ -309,6 +338,7 @@ impl CaptureSummary {
             failure: c.meta.failure.clone(),
             limit: c.meta.limit.clone(),
             first_sample: c.store.first_sample(),
+            whole_packets: c.whole_packets.as_ref().map(|w| w.on),
             trigger: c.meta.trigger,
             artefact: c.meta.artefact.as_ref().map(|a| (a.start, a.end)),
             notes: c.meta.notes.clone(),
@@ -345,6 +375,9 @@ pub struct SavedSession {
     pub markers: Vec<Marker>,
     pub groups: BTreeMap<String, Vec<u32>>,
     pub hidden: Vec<u32>,
+    /// Of a ring capture: where its decoders can start, which its samples alone do not tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole_packets: Option<WholePackets>,
 }
 
 fn is_zero(s: &Sample) -> bool {

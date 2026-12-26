@@ -332,6 +332,9 @@ pub struct DecodeResult {
     /// Points of a virtual analog source (`docs/architecture.md`); empty for protocol decoders.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<logica_core::analog::Point>,
+    /// Where a new decoder could start ([`crate::stream::StartPoint`]); not part of what is shown.
+    #[serde(skip)]
+    pub starts: Vec<crate::stream::StartPoint>,
 }
 
 // ------------------------------------------------------------------ detection

@@ -333,6 +333,32 @@ fn the_synthetic_device_is_only_offered_when_asked_for() {
 }
 
 #[test]
+fn a_channel_named_twice_is_refused_and_any_order_gives_each_channel_its_signal() {
+    let mut e = Engine::new(EngineConfig { synthetic: true, ..EngineConfig::default() });
+    let dev = json!({ "device": "synthetic/mix" });
+    run(&mut e, &Actor::User, "device.connect", dev.clone());
+    let config = |channels: Value| json!({ "device": "synthetic/mix", "config": { "channels": channels, "sampleRateHz": 1e8, "samples": 300_000, "mode": "stream" } });
+    let edges = |e: &mut Engine| {
+        let c = run(e, &Actor::User, "capture.start", dev.clone())["id"].as_str().unwrap().to_string();
+        [0, 6].map(|channel| {
+            let input = json!({ "capture": c, "channels": [channel], "limit": 64 });
+            run(e, &Actor::User, "measure.edges", input)["edges"].clone()
+        })
+    };
+    run(&mut e, &Actor::User, "device.configure", config(json!([0, 6])));
+    let ascending = edges(&mut e);
+    assert!(ascending.iter().all(|c| !c.as_array().unwrap().is_empty()), "{ascending:?}");
+
+    let (code, msg) = fail(&mut e, &Actor::User, "device.configure", config(json!([6, 6])));
+    assert_eq!(code, ErrorCode::InvalidInput);
+    assert_eq!(msg, "Channel 6 is listed twice; name each channel once.");
+    assert_eq!(edges(&mut e), ascending, "the configuration from before still holds");
+
+    run(&mut e, &Actor::User, "device.configure", config(json!([6, 0])));
+    assert_eq!(edges(&mut e), ascending);
+}
+
+#[test]
 fn leases_busy_errors_take_over_and_release() {
     let mut e = Engine::new(EngineConfig { synthetic: true, ..EngineConfig::default() });
     let dev = json!({ "device": "synthetic/mix" });
@@ -406,12 +432,13 @@ fn a_synthetic_capture_appears_and_decodes() {
             && found.contains(&"pwm".to_string()),
         "{found:?}"
     );
-    // a capture without waiting, then stopped
+    // a capture without waiting, then stopped: so long that it cannot be done before (50 billion samples of
+    // one channel are, in 50 ms)
     run(
         &mut e,
         &agent(),
         "device.configure",
-        json!({ "device": dev, "config": { "channels": [0], "sampleRateHz": 1e8, "samples": 50_000_000_000u64, "mode": "stream" } }),
+        json!({ "device": dev, "config": { "channels": [0], "sampleRateHz": 1e8, "samples": 1u64 << 52, "mode": "stream" } }),
     );
     let o = run(&mut e, &agent(), "capture.start", json!({ "device": dev, "wait": false }));
     assert_eq!(o["running"], true);
@@ -1123,6 +1150,7 @@ fn detection_looks_at_the_named_channels_only() {
 mod firmware {
     use std::time::Duration;
 
+    use logica_device::VirtualDriver as _;
     use logica_engine::waiting_device::{FAILS, FIRMWARE_MARK, WAITING_ID, WaitingDriver};
 
     use super::*;
@@ -1263,6 +1291,24 @@ mod firmware {
     }
 
     #[test]
+    fn a_file_larger_than_the_drivers_firmware_is_not_read() {
+        let dir = folder("7");
+        let path = file(&dir, "large.bin", b" 1");
+        let most = WaitingDriver::new(Duration::ZERO).most_firmware_bytes();
+        // the mark is right, so only the size can refuse it; the rest is a hole in the file
+        let large = std::fs::File::options().write(true).open(&path).unwrap();
+        large.set_len(most + 1).unwrap();
+        let mut e = engine();
+        let input = json!({ "device": WAITING_ID, "path": path });
+        let (code, message) = fail(&mut e, &Actor::User, "firmware.inspect", input.clone());
+        assert_eq!(code, ErrorCode::InvalidInput);
+        assert!(message.contains("more than any firmware file"), "{message}");
+        large.set_len(most).unwrap();
+        run(&mut e, &Actor::User, "firmware.inspect", input);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_device_an_agent_holds_is_not_updated() {
         let dir = folder("6");
         let path = file(&dir, "fw.bin", b" 1");
@@ -1305,6 +1351,7 @@ mod unopened {
                     "It is connected, but Logica cannot open it: give it the WinUSB driver.".into(),
                 ),
                 waiting: None,
+                needs_firmware: false,
             }]
         }
         fn open(&self, _: &str) -> Result<Box<dyn Device>, DeviceError> {

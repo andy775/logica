@@ -138,8 +138,8 @@ samples: number
 capture: string
 event: "capture.done"
 /**
- * Why the capture failed, as a sentence; absent for a stop by the person and for a
- * complete capture.
+ * Why the capture failed, as a sentence; absent for a stop by the person, an end at a
+ * limit (`limit`) and a complete capture.
  */
 failure?: (string | null)
 /**
@@ -224,6 +224,7 @@ inputs: {
 "capture.rename": CaptureRenameIn
 "capture.start": CaptureStartIn
 "capture.stop": DeviceRef
+"capture.wholePackets": WholePacketsIn
 "channel.colour": ChannelColourIn
 "channel.group": ChannelGroupIn
 "channel.hide": ChannelHideIn
@@ -279,6 +280,7 @@ outputs: {
 "capture.rename": Nothing
 "capture.start": CaptureStartOut
 "capture.stop": Nothing
+"capture.wholePackets": Nothing
 "channel.colour": Nothing
 "channel.group": Nothing
 "channel.hide": Nothing
@@ -529,12 +531,25 @@ with?: (string[] | null)
 export interface CaptureKeep {
 megabytes?: (number | null)
 seconds?: (number | null)
+/**
+ * Start each decoder at its first whole packet in the kept part instead of at the cut, which
+ * can fall in the middle of one (default off). The samples before it are kept, and each
+ * decoder's `start` says where it begins and why.
+ */
+wholePackets?: (boolean | null)
 }
 export interface DeviceRef {
 /**
  * A device id from device.list, such as "vla/127.0.0.1:7171".
  */
 device: string
+}
+export interface WholePacketsIn {
+capture: string
+/**
+ * Whether each decoder starts at its first whole packet instead of at the cut.
+ */
+on: boolean
 }
 export interface ChannelColourIn {
 capture: string
@@ -1593,7 +1608,8 @@ artefact?: ([number, number] | null)
 channels: ChannelEntry[]
 decoders: DecoderSummary[]
 /**
- * Why the capture ended in failure; absent for a stop by the person and a complete capture.
+ * Why the capture ended in failure; absent for a stop by the person, an end at a limit and a
+ * complete capture. A file saved before it existed has none either: there, not known.
  */
 failure?: (string | null)
 /**
@@ -1627,6 +1643,12 @@ trigger?: (number | null)
  */
 unsaved: boolean
 view: View
+/**
+ * Whether a ring capture starts each decoder at its first whole packet instead of at the cut
+ * (`decoders[].start` says where, once it has ended); absent when it is no ring capture or
+ * dropped nothing.
+ */
+wholePackets?: (boolean | null)
 }
 export interface ChannelEntry {
 colour?: (string | null)
@@ -1662,6 +1684,11 @@ protocol?: number
 stuffing?: number
 timing?: number
 }
+/**
+ * Where it begins and why, in a ring capture that starts its decoders at whole packets
+ * (`wholePackets`); absent when it begins where the kept part does.
+ */
+start?: (DecoderStart | null)
 }
 /**
  * A decoder's configuration: what `decoder.add` takes and an undo restores.
@@ -1689,6 +1716,21 @@ roles: {
 settings: {
 [k: string]: SettingValue
 }
+}
+/**
+ * Where a decoder begins in a ring capture that starts its decoders at whole packets.
+ */
+export interface DecoderStart {
+/**
+ * The first sample it reads. Its channels keep their samples before it, which it leaves out.
+ */
+at: number
+because: string
+/**
+ * Whether a packet surely begins there; otherwise its first bytes or its first packet can be
+ * wrong, and `because` says why.
+ */
+certain: boolean
 }
 /**
  * A capture the engine ended before memory or disk ran out: which limit, and why as a sentence.
@@ -1903,6 +1945,11 @@ capabilities: Capabilities
 capturing: boolean
 connected: boolean
 /**
+ * Why the engine disconnected it by itself (its driver stopped unexpectedly), until it is
+ * connected again. Its outputs are then not known to be off.
+ */
+disconnectedWhy?: (string | null)
+/**
  * Who holds the lease, if anyone.
  */
 holder?: (Actor | null)
@@ -1986,6 +2033,12 @@ id: string
 linkSpeed?: (string | null)
 model: string
 /**
+ * Whether writing firmware is what the device needs before it can capture: it waits in its
+ * bootloader, or what its firmware needs in the device is missing or does not fit. False
+ * when `waiting` has another reason, such as a slow USB port.
+ */
+needsFirmware?: boolean
+/**
  * The physical port path (bus and hub ports), so two devices with the same serial differ.
  */
 port?: (string | null)
@@ -2003,7 +2056,8 @@ serial?: (string | null)
 updatable?: boolean
 /**
  * Why the device cannot capture as it is, when it cannot: it waits in its bootloader for
- * firmware. A sentence for the person; absent for a device that is ready.
+ * firmware, or is on a USB port too slow for it. A sentence for the person; absent for a
+ * device that is ready.
  */
 waiting?: (string | null)
 }

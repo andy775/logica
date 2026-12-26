@@ -1,7 +1,9 @@
-//! The host side of our own MCU firmware (`firmware/application`). The firmware cannot capture;
-//! what it can do is here: say what it is, switch the FPGA's supply, read the MCU's ports, set
-//! single lines to the FPGA, load an FPGA image without writing the flash, and go back to the
-//! bootloader.
+//! The host side of our own MCU firmware (`firmware/application`): say what it is, switch the
+//! FPGA's supply, read the MCU's ports, set single lines to the FPGA, talk to the flash on the
+//! FPGA's bus and listen there, load an FPGA image without writing the flash, try the USB 3 link,
+//! send frames to a design and ask it for its report, have the design's blocks relayed, and go
+//! back to the bootloader. The firmware samples nothing itself: a capture design in the FPGA
+//! does, and the capture (`capture.rs`) goes through here.
 //!
 //! The wire format is in [`crate::ours_wire`] (the protocol crate's `ours` module). This talks
 //! through the same [`Link`] as the bootloader's client, so the tests run it against the
@@ -9,15 +11,24 @@
 //! adapter uses it to list such an analyser. None of it is an engine command or reachable
 //! through MCP.
 //!
-//! It has run against the firmware on a DLA-32 Plus (2026-12-14): every command here was sent
-//! and answered as the tests expect.
+//! It has run against the firmware on a DLA-32 Plus since 2026-12-14; what ran there of what was
+//! added since is in `firmware/application/README.md`. The trigger table and a start with settings
+//! ran there on 2026-12-23: captures with a trigger through the driver of `main` at `16b1c2c`,
+//! changed locally (not committed) to ask the design for its report twice, with the fast design's
+//! release pattern build 228 and the firmware of #227 (`gateware/fast/README.md`, "The release
+//! build on a device"). The driver of `main` at `2f89fa1` ran there on 2026-12-24 with firmware
+//! 0.1.0 and builds 245 and 246, which have the fixes of the faults of 2026-12-23
+//! (#274, #275, #276, #277, #282, #285): the faults were not seen again, but the stop is not proven
+//! gone (`firmware/application/README.md`, "Installed on 2026-12-24: what ran"). No output has
+//! been switched on there, and the lanes in use have not been checked on their own.
 
+use std::cell::Cell;
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
 use logica_device::DeviceError;
 
-use crate::boot::{Link, Stream};
+use crate::boot::{KeepAlive, Link, Stream};
 use crate::boot_wire;
 use crate::design::{Report, ReportError};
 use crate::ours_wire::{
@@ -58,6 +69,7 @@ fn name(command: u8) -> &'static str {
         wire::READ_USB3_TRIAL => "the request for what the USB 3 link trial saw (0xDA)",
         wire::STREAM_TEST => "the stream test (0xDB)",
         wire::HSPI => "the command for the link to the FPGA (0xDC)",
+        crate::failure_wire::FAILURE => "the command for the record of a failure (0xDD)",
         _ => "a command",
     }
 }
@@ -110,6 +122,17 @@ const LOADED_WITHIN: Duration = Duration::from_secs(14);
 /// taken well within the link's time for a transfer even while the firmware holds the host back.
 const IMAGE_CHUNK: usize = 16 * 512;
 
+/// How often a relay that brings nothing is sent a command ([`Firmware::set_quiet_command`]): at
+/// half the time after which the firmware takes the computer for gone. No oftener, as the stream
+/// is not asked for meanwhile, and a design without a memory for what comes then drops it.
+pub(crate) const SPEAK_EVERY: Duration = Duration::from_millis(wire::HOST_SILENT_MS as u64 / 2);
+
+/// When a relay that is quiet at `now` was last spoken to for sure: [`SPEAK_EVERY`] before, or at
+/// `heard` when that was later.
+fn spoken_by(now: SystemTime, heard: SystemTime) -> SystemTime {
+    now.checked_sub(SPEAK_EVERY).map_or(heard, |spoken| spoken.max(heard))
+}
+
 /// A firmware of ours that has been identified.
 pub struct Firmware<L: Link> {
     link: L,
@@ -126,13 +149,25 @@ pub struct Firmware<L: Link> {
     heard: SystemTime,
     /// Whether two commands that went through were further apart than the firmware waits.
     lapsed: bool,
+    /// How long this program took nothing of the last stream just before it ended
+    /// ([`Self::held_up`]).
+    held_up: Option<Duration>,
+    /// What was sent again, and what the design refused ([`crate::tally`]).
+    pub(crate) counted: crate::tally::Counted,
 }
+
+/// A program that takes nothing of a stream for this long is held up: the firmware gives a burst
+/// that is not taken up after this time.
+pub(crate) const HELD_UP: Duration = Duration::from_secs(2);
+/// A stream that ends within this time of it ended because of it: what the computer had read
+/// before comes first, and a design that has gone silent is given 3 s.
+const AFTER_IT: Duration = Duration::from_secs(5);
 
 /// Words read past a report's own for the status that follows it (6 today).
 const STATUS_ROOM: usize = 16;
 
-/// How often a design is asked for an answer that belongs to what was just sent: the firmware
-/// installed today passes on an older one about every other time.
+/// How often a design is asked for an answer that belongs to what was just sent: firmware from
+/// before the fix of #276 passes on an older one about every other time.
 pub(crate) const DESIGN_ASKS: usize = 4;
 /// How long a design is given to answer a describe frame, in milliseconds: a design that reports
 /// itself answers at once, one from before the report never does.
@@ -154,7 +189,7 @@ impl<L: Link> Firmware<L> {
     }
 
     /// A command that must go through: [`Self::ask`], noting when it did.
-    fn exchange<T>(
+    pub(crate) fn exchange<T>(
         &mut self,
         command: &[u8],
         parse: impl FnOnce(&[u8]) -> Result<T, wire::Error>,
@@ -219,6 +254,8 @@ impl<L: Link> Firmware<L> {
             clock: Box::new(SystemTime::now),
             heard: SystemTime::now(),
             lapsed: false,
+            held_up: None,
+            counted: crate::tally::Counted::default(),
         })
     }
 
@@ -252,9 +289,9 @@ impl<L: Link> Firmware<L> {
         self.description.more_capabilities & wire::CAN_GUARD_OUTPUTS != 0
     }
 
-    /// For the relays that follow: whether one that brings nothing for its `quiet` time is sent
-    /// a command the firmware refuses while it relays (`0xD3`), so that it knows the computer is
-    /// there. Without it, 5 s of quiet after an outputs frame end the relay
+    /// For the relays that follow: whether one that brings nothing for [`SPEAK_EVERY`] is sent a
+    /// command the firmware refuses while it relays (`0xD3`), so that it knows the computer is
+    /// there. The stream's reads are taken back while it is on its way (#300). Without it, 5 s of quiet after an outputs frame end the relay
     /// ([`wire::HOST_SILENT_MS`]); `0xD0` would end it too.
     pub fn set_quiet_command(&mut self, speak: bool) {
         self.speaks_when_quiet = speak;
@@ -293,7 +330,8 @@ impl<L: Link> Firmware<L> {
 
     /// `0xDC` with 10: has the firmware send the design a describe frame and gives the words of
     /// the frame that answered within `within_ms` milliseconds, as far as a report's own count
-    /// says they go (at most [`crate::design::MOST_WORDS`]). `None` when the firmware cannot ask
+    /// says they go (at most
+    /// [`logica_fnirsi_dla_protocol::design::MOST_WORDS`]). `None` when the firmware cannot ask
     /// ([`Self::asks_design`]), when the design sent nothing (every design from before the
     /// report) or when it takes no settings. The HSPI block must be on with
     /// [`wire::HSPI_CFG_TOGGLE`].
@@ -329,9 +367,9 @@ impl<L: Link> Firmware<L> {
     /// does not answer, an error in words when it answers with something that is not a report
     /// this version of Logica reads.
     ///
-    /// Firmware installed today often passes on an answer from before (an earlier report, or a
-    /// block of a capture) instead of the one to the frame just sent (#241), and the describe
-    /// frame carries nothing that an answer gives back. So the design is asked up to
+    /// Firmware from before the fix of #276 often passes on an answer from before (an earlier
+    /// report, or a block of a capture) instead of the one to the frame just sent (#241), and the
+    /// describe frame carries nothing that an answer gives back. So the design is asked up to
     /// [`DESIGN_ASKS`] times, and a report is taken when two answers in a row are the same
     /// (or, failing that, the last one that read). Each ask is bounded: at most 10 ms for the
     /// describe frame to go and [`DESIGN_ANSWERS_WITHIN_MS`] for the answer.
@@ -498,6 +536,12 @@ impl<L: Link> Firmware<L> {
         }))
     }
 
+    /// How long this program took nothing of the last stream, when that was for 2 s or more and
+    /// just before the stream ended: it was stopped, or the computer slept. By the wall clock.
+    pub fn held_up(&self) -> Option<Duration> {
+        self.held_up
+    }
+
     fn stream_in(
         &mut self,
         command: &[u8],
@@ -521,7 +565,8 @@ impl<L: Link> Firmware<L> {
             total,
             chunk,
             timeout: quiet,
-            when_quiet: (relay && self.speaks_when_quiet).then(wire::read_ports),
+            when_quiet: (relay && self.speaks_when_quiet)
+                .then(|| KeepAlive { command: wire::read_ports(), every: SPEAK_EVERY }),
         };
         // the reply is read with the stream's reads already waiting (`command_then_stream`)
         let (mut answered, mut refused) = (false, None);
@@ -529,11 +574,21 @@ impl<L: Link> Firmware<L> {
         // when something last came from the stream, or was sent into it while it was quiet
         let (clock, mut heard, mut lapsed) = (&self.clock, self.heard, false);
         let limit = Duration::from_millis(wire::HOST_SILENT_MS.into());
+        // when `take` was last called, from the firmware's reply on, and the last long wait for it
+        let last = Cell::new(None);
+        let held: Cell<Option<(Duration, SystemTime)>> = Cell::new(None);
+        let looked = |now: SystemTime| {
+            let gap = last.replace(Some(now)).and_then(|last| now.duration_since(last).ok());
+            if let Some(gap) = gap.filter(|&gap| gap >= HELD_UP) {
+                held.set(Some((gap, now)));
+            }
+        };
         let take = &mut |piece: &[u8]| {
+            let now = clock();
+            looked(now);
             if speaks || !piece.is_empty() {
-                let now = clock();
                 lapsed |= now.duration_since(heard).map_or(true, |quiet| quiet > limit);
-                heard = now;
+                heard = if piece.is_empty() { spoken_by(now, heard) } else { now };
             }
             take(piece)
         };
@@ -541,6 +596,7 @@ impl<L: Link> Firmware<L> {
             command,
             &mut |reply| {
                 answered = true;
+                last.set(Some(clock()));
                 match wire::parse_stream_test(reply) {
                     Ok(_) => Ok(()),
                     Err(error) => {
@@ -557,6 +613,14 @@ impl<L: Link> Firmware<L> {
             stream,
             take,
         );
+        let ended = clock();
+        if last.get().is_some() {
+            looked(ended);
+        }
+        self.held_up = held
+            .get()
+            .filter(|(_, at)| ended.duration_since(*at).is_ok_and(|since| since <= AFTER_IT))
+            .map(|(gap, _)| gap);
         (self.heard, self.lapsed) = (heard, self.lapsed || lapsed);
         if let Some(refused) = refused {
             return Err(refused);
@@ -819,6 +883,7 @@ pub(crate) mod tests {
 
     #[derive(Default)]
     pub(crate) struct Chip {
+        pub(crate) failures: logica_dla_firmware::failure::Recorder,
         reset_keep: u8,
         resets: u32,
         supply: Vec<bool>,
@@ -852,6 +917,9 @@ pub(crate) mod tests {
     }
 
     impl Hardware for Chip {
+        fn failures(&mut self) -> &mut logica_dla_firmware::failure::Recorder {
+            &mut self.failures
+        }
         fn set_reset_keep(&mut self, value: u8) {
             self.reset_keep = value;
         }
@@ -1091,7 +1159,7 @@ pub(crate) mod tests {
                 reply[12] &= !wire::CAN_GUARD_OUTPUTS;
             }
             if before && command.get(1) == Some(&wire::DESCRIBE) {
-                reply[12] &= !(wire::CAN_ASK_DESIGN | wire::CAN_RELAY_SHORT_PATH);
+                reply[12] &= !(wire::CAN_ASK_DESIGN | wire::CAN_RELAY_SHORT_PATH | wire::CAN_RECORD_FAILURE);
             }
             if self.older && command.get(1) == Some(&wire::DESCRIBE) {
                 reply[12] &= !wire::CAN_RELAY_UNTIL_STOPPED;
@@ -1371,6 +1439,20 @@ pub(crate) mod tests {
         assert_eq!(firmware.flash(Flash::Id), Ok([0x85; 3]));
         assert_eq!(firmware.flash(Flash::Sleep), Ok([0xFF; 3]));
         assert_eq!(firmware.flash(Flash::Wake), Ok([0x85; 3]));
+    }
+
+    #[test]
+    fn a_quiet_relay_was_heard_when_it_was_last_spoken_to_at_the_latest() {
+        let at = |ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms);
+        let limit = Duration::from_millis(wire::HOST_SILENT_MS.into());
+        // just begun: what started it counts; then each command, sent every 2.5 s
+        assert_eq!(spoken_by(at(10_250), at(10_000)), at(10_000));
+        let heard = spoken_by(at(20_000), at(10_000));
+        assert_eq!(heard, at(17_500));
+        // the next look of a relay that goes on is within the firmware's limit, and one after a
+        // sleep of 3 s, which the firmware may have had enough of, is not
+        assert!(at(20_250).duration_since(heard).unwrap() < limit);
+        assert!(at(23_250).duration_since(heard).unwrap() > limit);
     }
 
     #[test]

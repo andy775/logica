@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
-import { repo, start } from './helpers';
+import { Agent, repo, start } from './helpers';
 
 async function shot(page: Page, name: string): Promise<void> {
   if (process.env.LOGICA_SHOTS) await page.screenshot({ path: `${process.env.LOGICA_SHOTS}/${name}.png` });
@@ -80,7 +80,7 @@ test('the analyser panel checks the settings, captures live, follows the newest 
     await expect(can.locator('.facts__group', { hasText: 'Sample rate' }).locator('dd')).toHaveText('100 MS/s to 1 GS/s');
     await panel.locator('.lg-select').filter({ hasText: 'Sample rate' }).getByRole('button').click();
     const offered = await page.getByRole('option').allTextContents();
-    expect(offered.map((o) => o.replace(/ \(fewer channels\)$/, ''))).toEqual(['100 MS/s', '250 MS/s', '500 MS/s', '1 GS/s']);
+    expect(offered).toEqual(['100 MS/s', '250 MS/s', '500 MS/s', '1 GS/s']);
     await shot(page, 'analyser-rates');
     await page.keyboard.press('Escape');
 
@@ -282,6 +282,101 @@ test('a capture until stopped can keep only its newest part, and the guard warns
     await expect.poll(first, { timeout: 60_000 }).toBeGreaterThan(0);
     await bar.getByRole('button', { name: 'Stop capture' }).click();
     await expect(bar).toHaveCount(0);
+    await app.close();
+  } finally {
+    vla.proc.kill();
+  }
+});
+
+test('a ring capture starts its decoders at whole packets, dims what is before, and can be switched back', async () => {
+  test.setTimeout(300_000);
+  const vla = await analyser();
+  try {
+    const { app, page, dataDir } = await start([], { env: { LOGICA_VLA: vla.at } });
+    type Decoder = { id: string; config: { name: string }; start?: { at: number; certain: boolean; because: string } };
+    type Info = { id: string; firstSample?: number; wholePackets?: boolean; sampleRateHz: number; decoders: Decoder[] };
+    const call = (command: string, input: unknown): Promise<unknown> =>
+      page.evaluate(([c, i]) => (window as unknown as { logica: { call: (c: string, i: unknown) => Promise<unknown> } }).logica.call(c as string, i), [command, input]);
+    const info = async (): Promise<Info | undefined> => ((await call('session.get', {})) as { captures: Info[] }).captures[0];
+
+    await expect(page.getByText('Virtual analyser: Bench').first()).toBeVisible({ timeout: 15_000 });
+    await page.getByRole('button', { name: /^Capture/ }).click();
+    const panel = page.getByRole('complementary', { name: 'Analyser' });
+    await panel.getByText('Until I stop it').click();
+    await expect(panel.getByRole('switch', { name: 'Start at whole packets' })).toHaveCount(0);
+    await panel.getByText('Keep only the newest part').click();
+    const keep = panel.getByLabel('Seconds to keep', { exact: true });
+    await keep.fill('1');
+    await keep.press('Enter');
+    // off unless chosen, and reached with the keyboard
+    const whole = panel.getByRole('switch', { name: 'Start at whole packets' });
+    await expect(whole).not.toBeChecked();
+    await whole.focus();
+    await page.keyboard.press('Space');
+    await expect(whole).toBeChecked();
+    await axe(page, 'the analyser panel with whole packets');
+    await shot(page, 'whole-packets-panel');
+    await panel.getByRole('button', { name: 'Capture', exact: true }).click();
+
+    // the decoder has to follow the capture: it says where packets begin
+    const bar = page.getByRole('group', { name: 'Live capture' });
+    await expect(bar).toBeVisible();
+    await expect.poll(async () => (await info())?.id ?? '', { timeout: 30_000 }).not.toBe('');
+    const id = (await info())!.id;
+    await call('decoder.add', { capture: id, protocol: 'uart', roles: { data: 0 }, settings: { baud: 115200 } });
+    await call('decoder.add', { capture: id, protocol: 'i2c', roles: { scl: 1, sda: 2 } });
+    await call('decoder.add', { capture: id, protocol: 'spi', roles: { clk: 3, cs: 4, mosi: 5, miso: 6 } });
+    await expect.poll(async () => (await info())?.firstSample ?? 0, { timeout: 60_000 }).toBeGreaterThan(0);
+    await bar.getByRole('button', { name: 'Stop capture' }).click();
+    await expect(bar).toHaveCount(0);
+
+    const c = (await info())!;
+    expect(c.wholePackets).toBe(true);
+    const d = c.decoders[0]!;
+    expect(d.start?.because).toMatch(/^Starts at /);
+    const first = c.firstSample!;
+    for (const x of c.decoders) expect(x.start!.at).toBeGreaterThanOrEqual(first);
+    const at = Math.max(...c.decoders.map((x) => x.start!.at));
+
+    await page.getByRole('button', { name: 'Decoders' }).first().click();
+    const inspector = page.getByRole('complementary', { name: 'Inspector' });
+    const later = inspector.getByRole('switch', { name: 'Start at whole packets' });
+    await expect(later).toBeChecked();
+    const themes = ['dark', 'light'] as const;
+    const theme = (t: string) => page.evaluate((x) => (document.documentElement.dataset.theme = x), t);
+    for (const t of themes) {
+      await theme(t);
+      await axe(page, `the decoders of a ring capture (${t})`);
+    }
+
+    // around the cut and the starts: said in the description, dimmed in the picture
+    const span = Math.max(at - first, c.sampleRateHz / 500);
+    const agent = await Agent.connect(dataDir, 'viewer');
+    await agent.command('view.set', { capture: id, from: Math.round(first - span / 4), to: Math.round(at + span / 2) });
+    const description = page.locator('#wave-description');
+    await expect(description).toContainText("samples before a decoder's start are dimmed", { timeout: 10_000 });
+    await expect(description).toContainText('starting at');
+    for (const t of themes) {
+      await theme(t);
+      await page.waitForTimeout(300);
+      await shot(page, `whole-packets-${t}`);
+    }
+
+    // switched off afterwards it decodes from the cut, and undo brings the start back
+    await later.focus();
+    await page.keyboard.press('Space');
+    await expect(later).not.toBeChecked();
+    await expect.poll(async () => (await info())?.decoders[0]?.start ?? null).toBeNull();
+    await expect(description).not.toContainText('are dimmed', { timeout: 10_000 });
+    await shot(page, 'whole-packets-off');
+    await call('history.undo', {});
+    await expect(later).toBeChecked();
+    expect((await info())!.decoders[0]!.start).toEqual(d.start);
+
+    // the decoder's own view says why it starts there
+    await inspector.getByRole('button', { name: new RegExp(`^${d.config.name}`) }).first().click();
+    await expect(page.getByRole('complementary').filter({ hasText: d.start!.because })).toBeVisible();
+    await shot(page, 'whole-packets-decoder');
     await app.close();
   } finally {
     vla.proc.kill();

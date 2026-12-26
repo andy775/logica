@@ -47,6 +47,10 @@ pub const CAN_TRY_USB3: u8 = 0x20;
 pub const MODEL_DLA32: u8 = 0xFA;
 pub const MODEL_DLA16: u8 = 0xFC;
 
+/// What bytes 4 to 7 of an image of our firmware hold (`firmware/application/src/start.rs`);
+/// its version is in the three bytes after them.
+pub const FIRMWARE_MARK: [u8; 4] = *b"LGFW";
+
 /// Whether the reply to `0x81` comes from a firmware of ours.
 pub fn is_ours(raw: &[u8]) -> bool {
     matches!(raw.first_chunk::<REPLY_BYTES>(), Some(reply) if reply[0] == MARK && reply[1] == VERSION && reply[9] == FIRMWARE_KIND)
@@ -133,6 +137,7 @@ pub fn listen() -> [u8; 2] {
 
 /// The system timer's ticks in a millisecond: an eighth of the 120 MHz clock.
 pub const TICKS_PER_MS: u32 = 15_000;
+pub const TICKS_PER_US: u32 = 15;
 
 /// What the firmware heard on the flash's bus while the FPGA started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,7 +384,7 @@ pub enum Error {
 
 /// The reply to `expected`, checked for its mark and its command byte. The status is the
 /// caller's to read.
-fn body(expected: u8, raw: &[u8]) -> Result<&[u8; REPLY_BYTES], Error> {
+pub(crate) fn body(expected: u8, raw: &[u8]) -> Result<&[u8; REPLY_BYTES], Error> {
     let reply = raw.first_chunk::<REPLY_BYTES>().ok_or(Error::Reply(ReplyError::NotAReply))?;
     if reply[0] != MARK {
         return Err(Error::Reply(ReplyError::NotAReply));
@@ -786,6 +791,8 @@ pub const HOST_SILENT_MS: u32 = 5_000;
 /// Describe, byte 12: the reply says the design's state in byte 13 ([`DesignState`]) and why
 /// the firmware is on USB 2 in byte 14 ([`Usb2Why`]). Older firmware has 0 in all three.
 pub const CAN_SAY_STATE: u8 = 0x20;
+/// The same byte: the firmware keeps a record of a failure of the USB 3 link ([`crate::failure`]).
+pub const CAN_RECORD_FAILURE: u8 = 0x40;
 
 pub const HSPI_CFG_PLAIN: u8 = 0x0B;
 /// The same, filling the two buffers in turn.

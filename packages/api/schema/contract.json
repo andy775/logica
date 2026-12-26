@@ -1436,6 +1436,13 @@
             "number",
             "null"
           ]
+        },
+        "wholePackets": {
+          "description": "Start each decoder at its first whole packet in the kept part instead of at the cut, which\ncan fall in the middle of one (default off). The samples before it are kept, and each\ndecoder's `start` says where it begins and why.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -1637,7 +1644,7 @@
           "type": "array"
         },
         "failure": {
-          "description": "Why the capture ended in failure; absent for a stop by the person and a complete capture.",
+          "description": "Why the capture ended in failure; absent for a stop by the person, an end at a limit and a\ncomplete capture. A file saved before it existed has none either: there, not known.",
           "type": [
             "string",
             "null"
@@ -1724,6 +1731,13 @@
         },
         "view": {
           "$ref": "#/$defs/View"
+        },
+        "wholePackets": {
+          "description": "Whether a ring capture starts each decoder at its first whole packet instead of at the cut\n(`decoders[].start` says where, once it has ended); absent when it is no ring capture or\ndropped nothing.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -2408,6 +2422,30 @@
       ],
       "type": "object"
     },
+    "DecoderStart": {
+      "description": "Where a decoder begins in a ring capture that starts its decoders at whole packets.",
+      "properties": {
+        "at": {
+          "description": "The first sample it reads. Its channels keep their samples before it, which it leaves out.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "because": {
+          "type": "string"
+        },
+        "certain": {
+          "description": "Whether a packet surely begins there; otherwise its first bytes or its first packet can be\nwrong, and `because` says why.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "at",
+        "certain",
+        "because"
+      ],
+      "type": "object"
+    },
     "DecoderSummary": {
       "properties": {
         "channels": {
@@ -2495,6 +2533,17 @@
             }
           },
           "type": "object"
+        },
+        "start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecoderStart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where it begins and why, in a ring capture that starts its decoders at whole packets\n(`wholePackets`); absent when it begins where the kept part does."
         }
       },
       "required": [
@@ -2736,6 +2785,13 @@
         "connected": {
           "type": "boolean"
         },
+        "disconnectedWhy": {
+          "description": "Why the engine disconnected it by itself (its driver stopped unexpectedly), until it is\nconnected again. Its outputs are then not known to be off.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "holder": {
           "anyOf": [
             {
@@ -2798,6 +2854,11 @@
         "model": {
           "type": "string"
         },
+        "needsFirmware": {
+          "default": false,
+          "description": "Whether writing firmware is what the device needs before it can capture: it waits in its\nbootloader, or what its firmware needs in the device is missing or does not fit. False\nwhen `waiting` has another reason, such as a slow USB port.",
+          "type": "boolean"
+        },
         "port": {
           "description": "The physical port path (bus and hub ports), so two devices with the same serial differ.",
           "type": [
@@ -2826,7 +2887,7 @@
         },
         "waiting": {
           "default": null,
-          "description": "Why the device cannot capture as it is, when it cannot: it waits in its bootloader for\nfirmware. A sentence for the person; absent for a device that is ready.",
+          "description": "Why the device cannot capture as it is, when it cannot: it waits in its bootloader for\nfirmware, or is on a USB port too slow for it. A sentence for the person; absent for a\ndevice that is ready.",
           "type": [
             "string",
             "null"
@@ -3068,7 +3129,7 @@
               "type": "string"
             },
             "failure": {
-              "description": "Why the capture failed, as a sentence; absent for a stop by the person and for a\ncomplete capture.",
+              "description": "Why the capture failed, as a sentence; absent for a stop by the person, an end at a\nlimit (`limit`) and a complete capture.",
               "type": [
                 "string",
                 "null"
@@ -6480,6 +6541,23 @@
       ],
       "type": "object"
     },
+    "WholePacketsIn": {
+      "additionalProperties": false,
+      "properties": {
+        "capture": {
+          "type": "string"
+        },
+        "on": {
+          "description": "Whether each decoder starts at its first whole packet instead of at the cut.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "capture",
+        "on"
+      ],
+      "type": "object"
+    },
     "WidthCluster": {
       "description": "A group of similar pulse widths.",
       "properties": {
@@ -6768,6 +6846,21 @@
       "undo": {
         "kind": "never",
         "reason": "Hardware actions cannot be undone."
+      }
+    },
+    "capture.wholePackets": {
+      "input": {
+        "$ref": "#/$defs/WholePacketsIn"
+      },
+      "lease": false,
+      "longRunning": false,
+      "output": {
+        "$ref": "#/$defs/Nothing"
+      },
+      "safety": "read",
+      "summary": "Start each decoder of a ring capture at its first whole packet, or at the cut.",
+      "undo": {
+        "kind": "inverse"
       }
     },
     "channel.colour": {

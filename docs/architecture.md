@@ -69,6 +69,10 @@ There is one engine per desktop (ADR 0007). When the app is not running, `logica
 - Hardware commands (`device.configure`, `capture.start`, `output.*`) need the device's lease. The
   first actor to use a device holds it; others get a clear "in use by …" error. The person can take
   the lease at any time. Analysis state has no locks: last writer wins, visible and undoable.
+- A driver that panics during a capture leaves no handle to use. The engine disconnects the device
+  and keeps why until it is connected again (`disconnectedWhy` in the device list): its outputs
+  are then not known to be off, and nothing reports them so. The lease stays, as after any failed
+  capture.
 
 ## Repository layout
 
@@ -158,8 +162,8 @@ with what the store counts it holds (`CaptureStore::resident_bytes`, the cache's
   hash of it (`usb/sn-1a2b3c4d`), not the number.
 - **Events** go to every attached client: `capture.progress`, `capture.done` (`stopped` is true
   whenever the capture ended early, a failure too; `failure` is set, with the reason, only when
-  it failed, so `stopped` without `failure` is a stop by the person; `limit` is set when the
-  engine ended it before memory or disk ran out), `capture.limit` (the capture guard's warning
+  it failed; `limit` is set when the engine ended it before memory or disk ran out. `stopped`
+  with neither is a stop by the person), `capture.limit` (the capture guard's warning
   and end, ADR 0018), `decoder.updated`
   and `analog.updated` (also on undo, redo, open and close), `view.changed`, `lease.changed`,
   `device.disconnected`, `command.executed`, and `state.changed`, which tells a window to read the
@@ -191,7 +195,7 @@ an optional trigger sample (time 0 for the person) and segments (a capture can h
 | segments | covered sample ranges |
 | notes | format surprises, dropped data, artefacts; shown to the person and in MCP summaries |
 | state | capturing, complete, aborted (ended early, kept up to there: the person stopped it, or it failed) |
-| failure | optional: why a capture ended in failure, as a sentence. Present only on an aborted capture that failed (a device error, a write error, a driver that stopped); absent for a stop by the person, for a complete capture and in files saved before it existed. Saved in the `.lacap` index; an older build ignores the key. The notes still carry the Info "was stopped" or the Warning "failed: why" |
+| failure | optional: why a capture ended in failure, as a sentence. Present only on an aborted capture that failed (a device error, a write error, a driver that stopped); absent for a stop by the person, for a complete capture and in files saved before it existed. In such an older file an aborted capture without it is not known to be a stop; only its notes say. Saved in the `.lacap` index; an older build ignores the key. The notes still carry the Info "was stopped" or the Warning "failed: why" |
 | artefact | a start-up artefact excluded from analysis (FNIRSI `.demo` captures) |
 | saved decoders | decoder settings found in an imported file; shown for comparison, never used by detection |
 | virtual analog channels | definitions of channels computed from the digital data (ADR 0010) |
@@ -356,8 +360,15 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   below 10 GB free and end below 5 GB. `LOGICA_GUARD` overrides them.
 - **A ring capture** (`capture.start` with `keep: { seconds?, megabytes? }`, ADR 0018) keeps only
   its newest part: after the live decoders took in what arrived, the engine drops the oldest
-  chunks beyond it, the frames and packets decoded from them and the value-series pages no longer
-  needed. Sample numbers count from the capture's start; the summary's `firstSample` says where
+  chunks beyond it, the frames and packets that began in them and the value-series pages no longer
+  needed. When it ends, its decoders and analog channels are computed again from the kept part
+  alone, so they say what the saved file says when it is opened (#230): a decode begins at the
+  first sample kept, and a packet that lost its beginning is not shown as if it were whole. With
+  `keep.wholePackets` (off by default, #378) each decoder begins at its first whole packet in the
+  kept part instead (`starts.rs`), and the analog channels on the same bus with it; the summary's
+  `decoders[].start` says where and why, and the samples before it stay as they are.
+  `capture.wholePackets` switches it, also after the capture; one without a cut refuses it. Sample
+  numbers count from the capture's start; the summary's `firstSample` says where
   the kept part begins. Every command that takes an optional range (detection and `summarize`,
   measurements, search, decoded frames, virtual analog values and their export, the picture)
   defaults to the kept part; a range that ends in the dropped part is refused with the reason, and
@@ -401,8 +412,19 @@ A decoder buffers its channels' edges and runs a resumable loop. When it needs d
 arrived, it stops before emitting anything and runs again after the next push; edges it no longer
 needs are released, so memory follows the decoder's look-ahead, not the capture length.
 
+A decoder also says where a new one could start and read the same from there on: its **start
+points**, for a ring capture that starts its decoders at whole packets (issue #378). A point is
+where a packet begins (a word for I2S, a cycle for PWM, which have no packets) or, for UART and
+SPI, only a byte in the middle of one. It is not always the packet's first edge: CAN wants 7
+recessive bits before a frame, I2S the clock edge before word select changes, and JTAG is known only
+where its port is in reset. A decoder keeps the first point of each kind in each chunk (2^24
+samples), as a cut is always at a chunk's start, so an hour at 250 MS/s is about 54,000 chunks and
+2 MB at most. Stacked decoders have none of their own; they start where the decoder below does.
+
 Rules, each pinned by tests:
 
+- A decoder that starts at a start point gives the frames and packets of the whole decode from
+  there on, for valid, corrupted and random signals.
 - Identical output for one batch, batches of 1 and 3 edges, and snapshot and restore between
   batches, for every generated example and the fixtures; identical output when a signal straddles
   sample 2^32.
@@ -455,6 +477,13 @@ on an SPI decoder, the memory of an I2C EEPROM on an I2C decoder (both built in)
 
 - Pipeline: measure channels → group them into buses → run every detector → choose the best
   non-overlapping explanation. Detectors trial-decode with the streaming decoders.
+- Channels go into one bus when they are busy at the same moments, when their edges line up with a
+  clock, or when a line frames a clock's bursts like a chip select: the clock stands still while the
+  line rests and runs in every frame, clearly more often than chance would have it. The last needs no
+  long pauses. A line that repeats evenly must hold the bursts closely, because a PWM on the same
+  timer also meets them at the same place every time. A looser one is only taken as the chip select
+  when the clock's bus would otherwise be called JTAG, SPI without a chip select, or a PWM. SPI whose
+  chip select is not in the capture cannot be told from JTAG for certain; both are listed.
 - Runs on a window, so it stays fast on huge captures: from the end of a start-up artefact, at
   most 2^26 samples, ending earlier after 2^20 edges on any one channel; the analysis says so in a
   note when the window is shorter than the capture.

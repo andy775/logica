@@ -197,6 +197,10 @@ new application start with an old FPGA image or the reverse, and the way on is a
 update again. Until December 2026 the host wrote the application first and committed it before it
 touched U38, which left a moment in which a mismatched pair could start (#240).
 
+When U38 reads as all ones or all zeros although the record in force vouches for an image in it,
+the host refuses before step 1: a load over USB can leave the flash asleep, and it then takes no
+write (`devices/fnirsi-dla/docs/package.md`).
+
 An application alone (the flasher's `install`): step 3 and step 4, where the new record keeps what
 the old one says about the FPGA image.
 
@@ -240,6 +244,7 @@ Measured so far (2026-12-09), each step built and tested on the computer:
 | Size work: one routine for erase and program of the code flash, the command arguments read once, our own `memset` | 3,744 | 352 |
 | 4 and 5: Microsoft OS 2.0 descriptors, `0xC5`, the command code kept out of line | 4,044 | 52 |
 | A fixed serial number string, "1337" | 4,072 | 24 |
+| Time between two commands to U38 (0.1.1) | 4,092 | 4 |
 
 **It fits, without the serial number.** The estimates were 450 bytes for U38 (it cost 416), 150
 for the descriptors (about 200) and 250 for `0xC5` (about 350 as built, from the flash; about

@@ -31,6 +31,9 @@ pub struct DeviceEntry {
     pub capturing: bool,
     /// Its outputs as last set while connected (all off on connect); empty when not connected.
     pub outputs: Vec<Output>,
+    /// Why the engine disconnected it by itself (its driver stopped unexpectedly), until it is
+    /// connected again. Its outputs are then not known to be off.
+    pub disconnected_why: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -86,6 +89,7 @@ fn entries_of(e: &Engine) -> Vec<DeviceEntry> {
             holder: e.leases.get(&info.id).cloned(),
             capturing: e.running.iter().any(|r| r.devices.contains(&info.id)),
             outputs: e.devices.get(&info.id).map(|d| d.outputs.clone()).unwrap_or_default(),
+            disconnected_why: e.lost.get(&info.id).cloned(),
         })
         .collect()
 }
@@ -167,6 +171,7 @@ pub(crate) fn connect(e: &mut Engine, ctx: &Ctx, i: DeviceRef) -> Result<Done, C
             .map(|index| Output { index, enabled: false, frequency_hz: 1_000.0, duty_percent: 50.0 })
             .collect();
         let output_queue = dev.output_queue();
+        e.lost.remove(&i.device);
         e.devices.insert(
             i.device.clone(),
             OpenDevice {
@@ -239,9 +244,11 @@ pub(crate) fn read_outputs(d: &mut OpenDevice) {
 }
 
 fn connected_device<'a>(e: &'a mut Engine, device: &str) -> Result<&'a mut OpenDevice, CommandError> {
-    e.devices
-        .get_mut(device)
-        .ok_or_else(|| err(ErrorCode::InvalidInput, format!("Connect {device} first with device.connect.")))
+    let lost = e.lost.get(device);
+    e.devices.get_mut(device).ok_or_else(|| {
+        let why = lost.map_or_else(|| format!("Connect {device} first with device.connect."), Clone::clone);
+        err(ErrorCode::InvalidInput, why)
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -341,6 +348,10 @@ pub struct CaptureStartIn {
 pub struct CaptureKeep {
     pub seconds: Option<f64>,
     pub megabytes: Option<u64>,
+    /// Start each decoder at its first whole packet in the kept part instead of at the cut, which
+    /// can fall in the middle of one (default off). The samples before it are kept, and each
+    /// decoder's `start` says where it begins and why.
+    pub whole_packets: Option<bool>,
 }
 
 impl CaptureKeep {
@@ -596,7 +607,12 @@ pub(crate) fn start(e: &mut Engine, ctx: &Ctx, i: CaptureStartIn) -> Result<Done
     let wait = i.wait.unwrap_or(true);
     let mut capture = None;
     if wait {
-        e.finish_running(running);
+        if let Some(why) = e.finish_running(running) {
+            return Err(err(
+                ErrorCode::Failed,
+                format!("The capture did not start on {}: {}", ids.join(" and "), why.trim()),
+            ));
+        }
         capture = e.captures.get(&id).map(|c| CaptureSummary::of(&id, c));
     } else {
         e.running.push(running);

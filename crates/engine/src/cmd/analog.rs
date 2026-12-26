@@ -140,7 +140,7 @@ fn compute(e: &Engine, capture: &str, cfg: AnalogConfig) -> Result<Analog, Comma
         // computed from its inputs once it is in the capture (`refresh_math`)
         return Analog::empty(cfg).map_err(bad);
     }
-    Analog::compute(cfg, &c.store, &c.meta).map_err(bad)
+    Analog::compute(cfg, c).map_err(bad)
 }
 
 /// Refuses a formula that reads an unknown channel, or the channel `id` itself, naming the chain.
@@ -207,6 +207,11 @@ pub fn source_for(protocol: &str) -> Option<&'static str> {
     }
 }
 
+/// The protocol whose decoders `source` reads: [`source_for`] the other way round.
+pub fn protocol_for(source: &str) -> Option<&'static str> {
+    ["spi", "i2c", "pwm"].into_iter().find(|p| source_for(p) == Some(source))
+}
+
 /// Takes a decoder's channels and all its settings (the bus's own, defaults filled in, so a
 /// setting the decoder went back to its default for is taken too) into a channel's definition.
 fn take_decoder(e: &Engine, cfg: &mut AnalogConfig, d: &crate::state::DecoderConfig) {
@@ -220,8 +225,23 @@ fn take_decoder(e: &Engine, cfg: &mut AnalogConfig, d: &crate::state::DecoderCon
     }
 }
 
+/// A channel over the whole of a finished capture whose decoders are there: from a file opened, or
+/// a ring capture that ended. A math channel is empty until the channels it reads are there too
+/// (`math::refresh`).
+pub(crate) fn computed(c: &crate::state::Capture, cfg: AnalogConfig) -> Result<Analog, String> {
+    if cfg.source == MATH {
+        return Analog::empty(cfg);
+    }
+    let mut a = Analog::compute(cfg, c)?;
+    // its decoder was removed: it says so, as it did
+    if let Some(did) = a.config.decoder.as_deref().filter(|d| !c.decoders.contains_key(*d)) {
+        a.result.notes.push(removed_note(did));
+    }
+    Ok(a)
+}
+
 /// The note of a channel whose decoder was removed.
-pub(crate) fn removed_note(decoder: &str) -> String {
+fn removed_note(decoder: &str) -> String {
     format!(
         "Decoder {decoder} was removed; this channel keeps the channels and settings it had and follows it again if it comes back."
     )
@@ -257,7 +277,7 @@ pub(crate) fn follow_decoder(e: &mut Engine, capture: &str, decoder: &str) {
                     }
                     continue;
                 }
-                Analog::compute(cfg, &c.store, &c.meta)
+                Analog::compute(cfg, c)
                     .map_err(|m| format!("The change of decoder {decoder} could not be followed: {m}"))
             }
             None => Err(removed_note(decoder)),

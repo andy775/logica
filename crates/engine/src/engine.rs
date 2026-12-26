@@ -203,6 +203,8 @@ pub struct Engine {
     pub(crate) devices: BTreeMap<String, OpenDevice>,
     pub(crate) leases: BTreeMap<String, Actor>,
     pub(crate) running: Vec<Running>,
+    /// Devices disconnected because their driver panicked, with why; until connected again.
+    pub(crate) lost: BTreeMap<String, String>,
     /// The person's "stop agent actions" switch (`docs/development/ui.md`): agents' capture and output commands
     /// are refused while it is on.
     pub(crate) agents_paused: bool,
@@ -213,6 +215,20 @@ pub struct Engine {
     watch: Watch,
     revision: u64,
     next_id: u64,
+}
+
+/// Why a capture failed, and why its device is disconnected, after its driver panicked. With
+/// `outputs`, nothing is known of them: no one is left to ask.
+pub(crate) fn driver_lost(outputs: usize) -> String {
+    let mut why = String::from(
+        "The device driver stopped unexpectedly, so the device was disconnected. Connect it again to use it.",
+    );
+    if outputs > 0 {
+        why.push_str(
+            " Logica could not confirm that its outputs are off: check what is wired to them, or unplug the analyser.",
+        );
+    }
+    why
 }
 
 pub(crate) fn err(code: ErrorCode, message: impl Into<String>) -> CommandError {
@@ -243,6 +259,7 @@ impl Engine {
             devices: BTreeMap::new(),
             leases: BTreeMap::new(),
             running: Vec::new(),
+            lost: BTreeMap::new(),
             agents_paused: false,
             catalogue: Vec::new(),
             subscribers: Vec::new(),
@@ -362,6 +379,7 @@ impl Engine {
                 view: crate::state::View { from: store_first, to, ..Default::default() },
                 groups: BTreeMap::new(),
                 hidden: Default::default(),
+                whole_packets: None,
                 // a capture from a device exists nowhere else; an opened file is on disk
                 unsaved,
             },
@@ -771,12 +789,17 @@ impl Engine {
             meta.notes.push(Note { level: NoteLevel::Info, message: k.describe() });
         }
         self.add_capture(r.capture.clone(), meta, store, None, false);
+        if let (Some(k), Ok(c)) = (&r.keep, self.capture_mut(&r.capture)) {
+            let on = k.whole_packets.unwrap_or(false);
+            c.whole_packets = Some(crate::starts::WholePackets { on, starts: Vec::new() });
+        }
         r.begun = true;
         self.changed();
     }
 
-    /// A ring capture: drops the oldest chunks beyond what `r` keeps, with the decoded frames
-    /// and analog points that came from them only. Called after the decoders took in everything.
+    /// A ring capture: drops the oldest chunks beyond what `r` keeps, with the decoded frames that
+    /// began in them and analog points that came from them only. Called after the decoders took in
+    /// everything.
     fn ring(&mut self, r: &Running) {
         let (Some(keep), Some(c)) = (&r.keep, self.captures.get_mut(&r.capture)) else { return };
         let count = c.store.sample_count();
@@ -843,7 +866,9 @@ impl Engine {
 
     /// Waits for a capture's device to finish, taking in everything it still delivers, and ends
     /// the capture: complete, or aborted with the reason, keeping what arrived.
-    pub(crate) fn finish_running(&mut self, mut r: Running) {
+    ///
+    /// Returns the reason when the device never began, so no capture exists.
+    pub(crate) fn finish_running(&mut self, mut r: Running) -> Option<String> {
         loop {
             self.pump(&mut r, None);
             match r.feed.recv_timeout(Duration::from_millis(5)) {
@@ -854,15 +879,19 @@ impl Engine {
             }
         }
         self.pump(&mut r, None);
-        let Ok((devices, result)) = r.handle.join() else {
-            if r.begun {
-                let why = Some("The device driver stopped unexpectedly.".into());
-                self.end_live(&r.capture, None, true, why, r.limit.clone());
-            } else {
-                self.capture_failed(&r.capture, "the device driver stopped unexpectedly");
+        // a panic took the devices with it: their handles never come back
+        let (devices, result) = r.handle.join().unwrap_or_else(|_| {
+            let outputs = r.devices.iter().filter_map(|id| self.devices.get(id));
+            let outputs = outputs.map(|d| d.outputs.len()).sum();
+            (Vec::new(), Err(driver_lost(outputs)))
+        });
+        for id in &r.devices {
+            if !devices.iter().any(|(d, _)| d == id)
+                && let Some(d) = self.devices.remove(id)
+            {
+                self.lost.insert(id.clone(), driver_lost(d.outputs.len()));
             }
-            return;
-        };
+        }
         for (id, device) in devices {
             if let Some(d) = self.devices.get_mut(&id) {
                 d.device = Some(device);
@@ -874,7 +903,8 @@ impl Engine {
             let why =
                 r.failed.clone().or(result.err()).unwrap_or_else(|| "The device delivered no data.".into());
             self.capture_failed(&r.capture, &why);
-            return;
+            self.changed();
+            return Some(why);
         }
         match result {
             Ok(outcome) => {
@@ -885,6 +915,7 @@ impl Engine {
                 self.end_live(&r.capture, None, true, Some(r.failed.clone().unwrap_or(e)), r.limit.clone())
             }
         }
+        None
     }
 
     /// Ends a capture that began: the store is finished at its end, live decoders emit what is
@@ -957,25 +988,32 @@ impl Engine {
         c.meta.failure = failed.clone();
         c.meta.limit = limit.clone();
         c.meta.segments = whole(end);
-        let mut updated = Vec::new();
-        for id in crate::stack::order(&c.decoders) {
-            let Some(mut d) = c.decoders.remove(&id) else { continue };
-            let below = d.config.input.as_ref().and_then(|i| c.decoders.get(i)).map(|b| &b.result);
-            if d.finish_live(&c.store, end, below) {
-                updated.push(id.clone());
+        let (updated, analog) = if first > 0 {
+            crate::cmd::decoders::decode_kept(self, capture)
+        } else {
+            // nothing was cut
+            c.whole_packets = None;
+            let mut updated = Vec::new();
+            for id in crate::stack::order(&c.decoders) {
+                let Some(mut d) = c.decoders.remove(&id) else { continue };
+                let below = d.config.input.as_ref().and_then(|i| c.decoders.get(i)).map(|b| &b.result);
+                if d.finish_live(&c.store, end, below) {
+                    updated.push(id.clone());
+                }
+                c.decoders.insert(id, d);
             }
-            c.decoders.insert(id, d);
-        }
-        let mut analog: Vec<String> = c
-            .analog
-            .iter_mut()
-            .filter_map(|(id, a)| a.finish_live(&c.store, end).then(|| id.clone()))
-            .collect();
-        for id in crate::math::refresh(c) {
-            if !analog.contains(&id) {
-                analog.push(id);
+            let mut analog: Vec<String> = c
+                .analog
+                .iter_mut()
+                .filter_map(|(id, a)| a.finish_live(&c.store, end).then(|| id.clone()))
+                .collect();
+            for id in crate::math::refresh(c) {
+                if !analog.contains(&id) {
+                    analog.push(id);
+                }
             }
-        }
+            (updated, analog)
+        };
         for decoder in updated {
             self.emit(Event::DecoderUpdated { capture: capture.into(), decoder });
         }

@@ -18,13 +18,11 @@ use logica_device::{
     UsbFilter,
 };
 
+use super::find;
 use super::mcu;
 use super::setup::{self, Method, Mode, RATES_HZ, Setup};
 use super::trigger;
 use super::wire::{Frame, cmd};
-
-/// The DLA's USB identity.
-static FILTERS: [UsbFilter; 1] = [UsbFilter { vendor_id: 0x1a86, product_id: Some(0x5537) }];
 
 /// Commands go out here; the MCU answers on `MCU_IN` and the samples arrive on `DATA_IN`.
 const COMMAND_OUT: u8 = 0x02;
@@ -63,7 +61,7 @@ const SETTLE: Duration = Duration::from_millis(500);
 /// The trigger position when the configuration does not choose one (the vendor app's default).
 const DEFAULT_TRIGGER_PERCENT: f64 = 1.0;
 /// The DLA's threshold default when the configuration does not choose one.
-const DEFAULT_THRESHOLD_VOLTS: f64 = 1.6;
+pub(crate) const DEFAULT_THRESHOLD_VOLTS: f64 = 1.6;
 /// The threshold preset code for a custom level; the device follows the hundredths field.
 const THRESHOLD_CUSTOM: u8 = 0;
 /// PWM0's channel byte in the `0x17` frames; PWM1-PWM3 follow (measured).
@@ -92,7 +90,7 @@ impl UsbDriver for FnirsiDla {
     }
 
     fn filters(&self) -> &[UsbFilter] {
-        &FILTERS
+        &find::USB_IDS
     }
 
     fn probe(&self, transport: &mut dyn Transport) -> Result<Option<DeviceInfo>, DeviceError> {
@@ -163,12 +161,14 @@ fn identify(transport: &mut dyn Transport) -> Result<Option<DeviceInfo>, DeviceE
         updatable: true,
         problem: None,
         waiting: None,
+        needs_firmware: false,
     }))
 }
 
 /// Whether a serial number tells one analyser from another. FNIRSI's firmware reports
 /// `0123456789` on every unit, our bootloader (and our firmware before it read the chip's ID)
-/// `1337`.
+/// `1337`. Our firmware's own numbers have ten digits too: the one chip in 10^10 that gets
+/// `0123456789` is known by its port.
 pub(crate) fn is_real_serial(serial: &str) -> bool {
     !serial.is_empty() && serial != PLACEHOLDER_SERIAL && serial != BOOTLOADER_SERIAL
 }

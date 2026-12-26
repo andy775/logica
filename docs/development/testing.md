@@ -91,6 +91,9 @@ What has been verified for the DLA-32 Plus, and on what basis, is in
   through the driver's feeder. `LOGICA_FUZZ_ITERS` (default 40), `LOGICA_FUZZ_SECONDS`,
   `LOGICA_FUZZ_SEED`; a soak: `CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS=true LOGICA_FUZZ_SECONDS=600 cargo
   test --release -p logica-fnirsi-dla-protocol --test stream_fuzz -- --test-threads=4`.
+- `devices/fnirsi-dla/protocol/tests/package_fuzz.rs` does the same for the firmware package: any
+  package is read back, a damaged one is always refused, and hostile fields with right checksums
+  never panic. Same variables (default 200 cases); a soak as above with `--test package_fuzz`.
 - `crates/protocols/tests/robustness.rs`: the streaming decoders and custom protocols (row
   "Robustness" above). `LOGICA_FUZZ_ITERS` (default 12), `LOGICA_FUZZ_SEED`, `LOGICA_FUZZ_SECONDS`,
   `LOGICA_FUZZ_CASE_SECONDS` (the longest one case may take, default 180); a failure prints its seed and
@@ -110,10 +113,10 @@ What has been verified for the DLA-32 Plus, and on what basis, is in
   `LOGICA_MCP_SOAK_ITERATIONS=2000000 cargo test --release -p logica-mcp --test hardening -- long_mixed
   --nocapture`.
 - `devices/fnirsi-dla/fixtures/`: the DLA's USB transcripts.
-- **No `.lacap` file written by an older build is kept as a fixture yet.** The `.lacap` tests
-  write their files with the build under test, so they cannot show that a newer build still
-  reads what an older one saved. A small file from an older build (with its version and how
-  it was made) is to be added under `fixtures/formats/`; it is tracked in issue #212.
+- `fixtures/formats/lacap/`: a `.lacap` file written by the released v0.2.0, which writes format
+  1.0 (described in [fixtures/README.md](../../fixtures/README.md)). The `lacap` tests open it and
+  compare its channels, samples and saved session; the other `.lacap` tests write their files with
+  the build under test, so they cannot show that a newer build still reads an older file.
 
 ## CI (GitHub Actions)
 
