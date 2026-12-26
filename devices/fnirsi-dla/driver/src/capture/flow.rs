@@ -2,12 +2,19 @@
 //! waited for work or was held back by the next one, and how far apart the reads of the link
 //! came. The stage that neither waited nor was held back is the one that sets the pace.
 //!
+//! Besides, which kinds of blocks came (issue #250): plain ones, runs and changes, and how often a
+//! plain block followed one of changes or the other way round. With a design that sends changes only
+//! when needed that is how often it switched, as far as the blocks show it.
+//!
 //! It costs one look at the clock a piece and two a wait, so it is always on. A bench program
 //! gets it through [`Bench`]; the engine asks for nothing.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+use logica_fnirsi_dla_protocol::fpga::LinkLevels;
+use logica_fnirsi_dla_protocol::packed::{Block, holds_changes, holds_runs};
 
 use crate::boot::{Reaped, Reaps};
 
@@ -83,6 +90,33 @@ impl LinkFlow {
     }
 }
 
+/// The blocks that came, by their kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kinds {
+    pub plain: u64,
+    pub runs: u64,
+    pub changes: u64,
+    /// From plain to changes, and from changes to plain.
+    pub to_changes: u64,
+    pub to_plain: u64,
+    /// The block before was one of changes; `None` before the first of either.
+    last: Option<bool>,
+}
+
+impl Kinds {
+    pub(super) fn count(&mut self, block: &Block) {
+        if holds_runs(block) {
+            self.runs += 1;
+            return;
+        }
+        let changes = holds_changes(block);
+        *if changes { &mut self.changes } else { &mut self.plain } += 1;
+        if self.last.replace(changes).is_some_and(|before| before != changes) {
+            *if changes { &mut self.to_changes } else { &mut self.to_plain } += 1;
+        }
+    }
+}
+
 /// One capture's stages.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Flow {
@@ -93,12 +127,16 @@ pub struct Flow {
     pub took: Duration,
     /// How the reads were got, when the link counts it.
     pub reaped: Reaped,
+    pub kinds: Kinds,
+    /// The most bytes the design's memory held, when a bench program asked for it
+    /// ([`Bench::watching`]) and the design says it.
+    pub held: Option<u64>,
 }
 
 impl Flow {
     pub(super) fn new(link: LinkFlow, queues: [QueueFlow; 3], ended: Instant) -> Self {
         let took = link.first.map_or(Duration::ZERO, |first| ended.saturating_duration_since(first));
-        Self { link, queues, took, reaped: Reaped::default() }
+        Self { link, queues, took, ..Self::default() }
     }
 }
 
@@ -145,6 +183,16 @@ impl fmt::Display for Flow {
                 write!(out, "; held back {held}")?;
             }
         }
+        let Kinds { plain, runs, changes, to_changes, to_plain, .. } = self.kinds;
+        if plain + runs + changes > 0 {
+            write!(
+                out,
+                "\nBlocks: {plain} plain, {runs} of runs, {changes} of changes; {to_changes} times from plain to changes, {to_plain} times back"
+            )?;
+        }
+        if let Some(held) = self.held {
+            write!(out, "\nThe analyser's memory held at most {:.1} MiB", held as f64 / f64::from(1 << 20))?;
+        }
         Ok(())
     }
 }
@@ -156,9 +204,17 @@ impl fmt::Display for Flow {
 pub struct Bench {
     flow: Arc<Mutex<Option<Flow>>>,
     pub(crate) reaps: Arc<Reaps>,
+    pub(super) watches: bool,
+    pub(super) levels: LinkLevels,
 }
 
 impl Bench {
+    /// One that also reads after each capture how full the design's memory was at most, and starts
+    /// the captures with these levels, which only a design that takes them does.
+    pub fn watching(levels: LinkLevels) -> Self {
+        Self { watches: true, levels, ..Self::default() }
+    }
+
     /// How the stages of the last capture did, also of one that failed. `None` before the first,
     /// and for FNIRSI's firmware, whose captures have no such stages.
     pub fn flow(&self) -> Option<Flow> {
@@ -169,6 +225,21 @@ impl Bench {
         let flow = Flow { reaped: self.reaps.take(), ..flow };
         *self.flow.lock().unwrap_or_else(PoisonError::into_inner) = Some(flow);
     }
+}
+
+/// Takes an option of a bench program that sets one of the [`LinkLevels`]: `--plain-from <groups>`,
+/// `--pressed-mib <n>` or `--eased-mib <n>`. `None` for another option, or a value that is no level.
+pub fn level_option(levels: &mut LinkLevels, option: &str, value: &str) -> Option<()> {
+    let value = Some(value.parse().ok()?);
+    let mut asked = *levels;
+    match option {
+        "--plain-from" => asked.plain_from = value,
+        "--pressed-mib" => asked.pressed_mib = value,
+        "--eased-mib" => asked.eased_mib = value,
+        _ => return None,
+    }
+    *levels = asked;
+    Some(())
 }
 
 #[cfg(test)]
@@ -215,6 +286,38 @@ mod tests {
         assert!(text.contains("0 reads, 0.0 MB/s") && text.contains("working 0 %"));
     }
 
+    #[test]
+    fn the_kinds_of_blocks_and_their_turns_are_counted() {
+        let mut kinds = Kinds::default();
+        let block = |flags| {
+            let mut block: Block = [0; 256];
+            block[0] = 0x4C50_0100 | flags;
+            block
+        };
+        // a block of runs is no turn
+        let (runs, changes) = (1u32 << 2, 1u32 << 6);
+        for flags in [0, 0, changes, changes, runs, 0, changes | 2, 1] {
+            kinds.count(&block(flags));
+        }
+        assert_eq!((kinds.plain, kinds.runs, kinds.changes), (4, 1, 3));
+        assert_eq!((kinds.to_changes, kinds.to_plain), (2, 2));
+        let text = Flow { kinds, held: Some(48 << 20), ..Flow::default() }.to_string();
+        assert!(
+            text.contains("4 plain, 1 of runs, 3 of changes; 2 times from plain to changes, 2 times back")
+        );
+        assert!(text.contains("held at most 48.0 MiB"));
+        assert!(!Flow::default().to_string().contains("Blocks:"));
+    }
+    #[test]
+    fn the_options_for_the_levels_are_read() {
+        let mut levels = LinkLevels::default();
+        for (option, value) in [("--plain-from", "128"), ("--pressed-mib", "8"), ("--eased-mib", "2")] {
+            assert_eq!(level_option(&mut levels, option, value), Some(()));
+        }
+        assert_eq!(levels, LinkLevels { plain_from: Some(128), pressed_mib: Some(8), eased_mib: Some(2) });
+        assert_eq!(level_option(&mut levels, "--eased-mib", "x"), None);
+        assert_eq!(level_option(&mut levels, "--rate", "1"), None);
+    }
     #[test]
     fn a_clone_of_the_bench_sees_the_last_capture() {
         let bench = Bench::default();

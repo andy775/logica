@@ -32,6 +32,7 @@ use super::fpga_wire::{self, InputsSetting};
 use super::ours::{DESIGN_ANSWERS_WITHIN_MS, DESIGN_ASKS, Firmware, FirmwareError, HELD_UP};
 use super::ours_wire::{CAN_RELAY, CAN_SEND_TO_FPGA, HOST_SILENT_MS, HSPI_AUX_PLAIN, HSPI_CFG_TOGGLE};
 use super::outputs::{KEEP_EVERY, Keeper, Outputs, lock, of_design};
+use super::sent;
 use super::threshold::{Threshold, volts_of};
 use logica_fnirsi_dla_protocol::design::status::{Status, TriggerState};
 use logica_fnirsi_dla_protocol::packed::{
@@ -1094,6 +1095,23 @@ pub struct OurAnalyser<L: Link + Send> {
     bench: Bench,
 }
 
+/// The most bytes the design's memory held since the start, as the designs with the memory show it on
+/// the data lines while nothing is sent (`gateware/fast/README.md`). `None` when the lines show
+/// something else: two readings must agree, with the word's mark and a memory that is calibrated.
+fn most_held<L: Link>(firmware: &mut Firmware<L>) -> Option<u64> {
+    let mut read = || {
+        let [a, b] = firmware.ports().ok()?.levels;
+        Some(sent::word(u64::from(a) | u64::from(b) << 32))
+    };
+    let word = read()?;
+    if read()? == word { held_at_most(word) } else { None }
+}
+
+/// What that word says: bit 31 a calibrated memory, bits 29:26 its mark, bits 25:0 words of 16 bytes.
+fn held_at_most(word: u32) -> Option<u64> {
+    (word >> 31 == 1 && word >> 26 & 0xF == 0b1010).then(|| u64::from(word & 0x03FF_FFFF) * 16)
+}
+
 impl<L: Link + Send> OurAnalyser<L> {
     /// An analyser whose design has not reported itself: the fixed capabilities of the designs
     /// from before the report ([`capabilities`]).
@@ -1118,6 +1136,17 @@ impl<L: Link + Send> OurAnalyser<L> {
             pause: std::thread::sleep,
             bench: Bench::default(),
         }
+    }
+
+    /// The levels a bench program asked for ([`Bench::watching`]), as bits of the start's word 1.
+    fn bench_levels(&self) -> Result<u32, DeviceError> {
+        let bits = self.bench.levels.bits().map_err(DeviceError::new)?;
+        if bits != 0 && !self.report.as_ref().is_some_and(|report| report.features.takes_levels) {
+            return Err(DeviceError::new(
+                "This capture design takes no levels: they are for one that sends blocks of changes only when needed.",
+            ));
+        }
+        Ok(bits)
     }
 
     /// The same, saying to `bench` how the stages of each capture did.
@@ -1338,7 +1367,8 @@ impl<L: Link + Send> OurAnalyser<L> {
         } else {
             fpga_wire::rate_word(divide, width)
         };
-        let top = setting.word();
+        // the levels are a bench program's; without one the design goes by its own
+        let top = setting.word() | self.bench_levels()?;
         // words 10 and 11: the table to wait for, and the lanes in use for a design that takes them
         let settings = (nonce.is_some() || plan.in_use.is_some()).then(|| StartSettings {
             lanes: plan.in_use.unwrap_or(0),
@@ -1430,7 +1460,7 @@ impl<L: Link + Send> OurAnalyser<L> {
                 feed.push(piece) && !feed.done() && !stop.is_stopped()
             })
         });
-        self.bench.ran(outcome.flow);
+        let mut flow = outcome.flow;
         let fired = outcome.fired;
         let feeder = outcome.feeder;
         if let Some(message) = self.unread_report.take() {
@@ -1447,6 +1477,8 @@ impl<L: Link + Send> OurAnalyser<L> {
                 .flatten()
         });
         let _ = firmware.hspi_stop();
+        flow.held = self.bench.watches.then(|| most_held(firmware)).flatten();
+        self.bench.ran(flow);
         let held_up = firmware.held_up();
         if let Some(error) = wrong {
             return Err(held_up.map_or(error, |held| lost_while_held_up(held, None)));

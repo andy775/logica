@@ -5,7 +5,8 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use logica_fnirsi_dla_protocol::design::{INTERFACE_CHANGES, Report, Status, fast_needed, fast_release};
-use logica_fnirsi_dla_protocol::packed::{ChangesEncoder, FLAG_CHANGES};
+use logica_fnirsi_dla_protocol::fpga::LinkLevels;
+use logica_fnirsi_dla_protocol::packed::{ChangesEncoder, FLAG_CHANGES, PLAIN_FROM};
 
 use super::*;
 
@@ -44,7 +45,8 @@ fn blocks(width: Width, lines: u32, words: u64, trigger: bool) -> Vec<Packed> {
         ChangesEncoder::new(width, 1 << 17)
     } else {
         ChangesEncoder::folded(4 / lines, 1 << 17)
-    };
+    }
+    .plain_when_easy(PLAIN_FROM);
     let mut blocks = Vec::new();
     let mut out = |block: &Packed| blocks.push(*block);
     let times = 32 / lines;
@@ -57,6 +59,8 @@ fn blocks(width: Width, lines: u32, words: u64, trigger: bool) -> Vec<Packed> {
                 signal(number * u64::from(times) + u64::from(time), lines) & (u32::MAX >> (32 - lines));
             word | sample << (lines * time)
         });
+        // the link's word turns at any word, so blocks of one signal come in both kinds
+        encoder.link_keeps_up(number / 170 % 3 == 0);
         encoder.push(word, number, &mut out);
     }
     encoder.finish(&mut out);
@@ -167,5 +171,56 @@ fn the_intake_on_one_thread_reads_them_when_told() {
         } else {
             assert!(intake.feeder.loss_note().unwrap().contains("Update Logica"));
         }
+    }
+}
+
+#[test]
+fn a_bench_programs_levels_go_into_the_start_and_only_to_a_design_that_takes_them() {
+    let levels = LinkLevels { plain_from: Some(1_920), pressed_mib: Some(8), eased_mib: None };
+    let bits = levels.bits().unwrap();
+    let blocks = blocks(Width::W8, 8, 6_000, false);
+    for (asked, needed, word) in
+        [(levels, true, Some(bits)), (levels, false, None), (LinkLevels::default(), true, Some(0))]
+    {
+        let mut bench = Bench::new(MODEL_DLA32, &blocks);
+        let watching = flow::Bench::watching(asked);
+        let mut device = analyser(&mut bench).with_report(report(needed)).for_bench(&watching);
+        device.configure(&stream_config((0..8).collect(), 250e6, 10_000)).unwrap();
+        let ran = device.run(&mut Recorder::default(), &StopSignal::new());
+        drop(device);
+        let starts: Vec<u32> = bench
+            .fake
+            .chip
+            .sent
+            .iter()
+            .filter(|sent| sent.0 == fpga_wire::START)
+            .map(|sent| sent.1[1])
+            .collect();
+        match word {
+            Some(bits) => {
+                ran.unwrap();
+                assert_eq!(starts.iter().map(|word| word >> 12 << 12).collect::<Vec<_>>(), [bits]);
+                let flow = watching.flow().unwrap();
+                assert!(
+                    flow.kinds.plain > 0 && flow.kinds.changes > 0 && flow.kinds.to_changes > 0,
+                    "{flow}"
+                );
+                assert_eq!(flow.held, None, "this firmware's lines show no such word");
+            }
+            None => {
+                assert!(ran.unwrap_err().0.contains("takes no levels"));
+                assert!(starts.is_empty(), "nothing is started");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_most_the_memory_held_is_read_from_its_own_word_only() {
+    // 32 MiB, without and with dropped samples (bit 30)
+    assert_eq!(held_at_most(0xA820_0000), Some(32 << 20));
+    assert_eq!(held_at_most(0xE820_0000), Some(32 << 20));
+    for (other, why) in [(0x2820_0000, "not calibrated"), (0x8820_0000, "no mark"), (0, "lines at rest")] {
+        assert_eq!(held_at_most(other), None, "{why}");
     }
 }

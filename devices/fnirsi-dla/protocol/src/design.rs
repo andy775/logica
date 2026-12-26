@@ -347,10 +347,11 @@ pub fn fast_changes(pattern: bool, calibrated: bool) -> Report {
 }
 
 /// The same of the builds that send blocks of changes only when needed (gateware/fast, "Changes when
-/// needed"): [`fast_changes`] under another name.
+/// needed"): [`fast_changes`] under another name, which says that a start can name the levels.
 pub fn fast_needed(pattern: bool, calibrated: bool) -> Report {
     let mut report = fast_changes(pattern, calibrated);
     report.name = if pattern { "fast needed pattern" } else { "fast needed" }.to_string();
+    report.features.takes_levels = true;
     report
 }
 

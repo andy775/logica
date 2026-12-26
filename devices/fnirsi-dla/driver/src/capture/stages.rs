@@ -25,7 +25,7 @@ use logica_fnirsi_dla_protocol::packed::{
     Frame, Framer, Item, PackedError, ReadError, Sequencer, StartRule, Taken, Width,
 };
 
-use super::flow::{Flow, LinkFlow, QueueFlow};
+use super::flow::{Flow, Kinds, LinkFlow, QueueFlow};
 use super::{Feeder, take};
 
 /// Bytes each queue holds, about 16 ms of the stream at the planned 512 MB/s for the first two
@@ -210,6 +210,8 @@ struct Shared {
     /// Pieces given to the stages, and pieces the feeder has finished.
     given: AtomicU64,
     finished: AtomicU64,
+    /// The kinds of blocks the decoding stage was given.
+    kinds: Mutex<Kinds>,
 }
 
 impl Shared {
@@ -226,6 +228,7 @@ impl Shared {
             started: AtomicBool::new(false),
             given: AtomicU64::new(0),
             finished: AtomicU64::new(0),
+            kinds: Mutex::new(Kinds::default()),
         }
     }
 
@@ -380,7 +383,8 @@ pub fn run_with<R>(
         (drive(&feed), feed.1.get())
     });
     let queues = [shared.pieces.lock().flow, shared.frames.lock().flow, shared.decoded.lock().flow];
-    let flow = Flow::new(link, queues, Instant::now());
+    let kinds = *shared.kinds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let flow = Flow { kinds, ..Flow::new(link, queues, Instant::now()) };
     let error = shared.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     (result, Outcome { feeder, fired, error, flow })
 }
@@ -406,6 +410,14 @@ fn framing(shared: &Shared) {
 fn decoding(shared: &Shared, mut sequencer: Sequencer) {
     let _ends = Ends(shared);
     while let Some(mut frames) = shared.frames.pop() {
+        {
+            let mut kinds = shared.kinds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for frame in &frames {
+                if let Frame::Block(block) = frame {
+                    kinds.count(block);
+                }
+            }
+        }
         let mut decoded = shared.spare_decoded.take().unwrap_or_default();
         decoded.runs.clear();
         decoded.events.clear();

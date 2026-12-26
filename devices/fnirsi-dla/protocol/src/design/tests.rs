@@ -370,10 +370,12 @@ fn the_builds_with_changes_report_the_release_under_other_names_and_that_they_se
             // with the six status words it still goes into a frame
             assert!(words.len() + 6 <= 64, "{} words", words.len());
             assert_ne!(report.name, release.name, "nobody takes one for the other");
+            assert_eq!(report.features.takes_levels, report.name.starts_with("fast needed"));
             assert!(report.features.sends_changes && !release.features.sends_changes);
             assert_eq!(report.features.interface, Some(INTERFACE_CHANGES));
             assert_eq!(report.features.settings, release.features.settings, "the firmware's frames");
-            let features = Features { sends_changes: false, interface: None, ..report.features };
+            let features =
+                Features { sends_changes: false, takes_levels: false, interface: None, ..report.features };
             assert_eq!(Report { name: release.name.clone(), features, ..report }, release);
         }
     }
@@ -445,6 +447,7 @@ fn features() -> Features {
         outputs: Some(OutputCaps { outputs: 4, unit_ps: 5_000, most_period: (1 << 28) - 1 }),
         settings: Some(SettingsCaps { version: SETTINGS_VERSION, status_words: 6, lanes_in_use: true }),
         sends_changes: false,
+        takes_levels: false,
         interface: None,
     }
 }
@@ -502,7 +505,9 @@ fn a_test_design_says_that_it_sends_blocks_of_changes_and_no_other_does() {
     let with = |extra: &[u32]| Report::decode(&seal(&[fields, extra].concat()));
     let tag = u32::from(TAG_BLOCKS) << 16;
     // a longer body and other flags are a later design's
-    assert!(with(&[tag | 2, 3, 9]).unwrap().features.sends_changes);
+    let both = with(&[tag | 2, 7, 9]).unwrap().features;
+    assert!(both.sends_changes && both.takes_levels);
+    assert!(!with(&[tag | 1, 1]).unwrap().features.takes_levels);
     assert!(!with(&[tag | 1, 2]).unwrap().features.sends_changes);
     for extra in [vec![tag], vec![tag | 1, 1, tag | 1, 1]] {
         assert!(matches!(with(&extra), Err(ReportError::Malformed(_))), "{extra:x?}");
