@@ -379,6 +379,7 @@ impl Engine {
                 view: crate::state::View { from: store_first, to, ..Default::default() },
                 groups: BTreeMap::new(),
                 hidden: Default::default(),
+                whole_packets: None,
                 // a capture from a device exists nowhere else; an opened file is on disk
                 unsaved,
             },
@@ -788,6 +789,10 @@ impl Engine {
             meta.notes.push(Note { level: NoteLevel::Info, message: k.describe() });
         }
         self.add_capture(r.capture.clone(), meta, store, None, false);
+        if let (Some(k), Ok(c)) = (&r.keep, self.capture_mut(&r.capture)) {
+            let on = k.whole_packets.unwrap_or(false);
+            c.whole_packets = Some(crate::starts::WholePackets { on, starts: Vec::new() });
+        }
         r.begun = true;
         self.changed();
     }
@@ -983,6 +988,8 @@ impl Engine {
         let (updated, analog) = if first > 0 {
             crate::cmd::decoders::decode_kept(self, capture)
         } else {
+            // nothing was cut
+            c.whole_packets = None;
             let mut updated = Vec::new();
             for id in crate::stack::order(&c.decoders) {
                 let Some(mut d) = c.decoders.remove(&id) else { continue };

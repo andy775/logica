@@ -363,7 +363,10 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   chunks beyond it, the frames and packets that began in them and the value-series pages no longer
   needed. When it ends, its decoders and analog channels are computed again from the kept part
   alone, so they say what the saved file says when it is opened (#230): a decode begins at the
-  first sample kept, and a packet that lost its beginning is not shown as if it were whole. Sample
+  first sample kept, and a packet that lost its beginning is not shown as if it were whole. With
+  `keep.wholePackets` (off by default, #378) each decoder begins at its first whole packet in the
+  kept part instead (`starts.rs`), and the analog channels on the same bus with it; the summary's
+  `decoders[].start` says where and why, and the samples before it stay as they are. Sample
   numbers count from the capture's start; the summary's `firstSample` says where
   the kept part begins. Every command that takes an optional range (detection and `summarize`,
   measurements, search, decoded frames, virtual analog values and their export, the picture)

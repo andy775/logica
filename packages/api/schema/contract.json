@@ -1436,6 +1436,13 @@
             "number",
             "null"
           ]
+        },
+        "wholePackets": {
+          "description": "Start each decoder at its first whole packet in the kept part instead of at the cut, which\ncan fall in the middle of one (default off). The samples before it are kept, and each\ndecoder's `start` says where it begins and why.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -1724,6 +1731,13 @@
         },
         "view": {
           "$ref": "#/$defs/View"
+        },
+        "wholePackets": {
+          "description": "Whether a ring capture starts each decoder at its first whole packet instead of at the cut\n(`decoders[].start` says where, once it has ended); absent when it is no ring capture or\ndropped nothing.",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [
@@ -2408,6 +2422,30 @@
       ],
       "type": "object"
     },
+    "DecoderStart": {
+      "description": "Where a decoder begins in a ring capture that starts its decoders at whole packets.",
+      "properties": {
+        "at": {
+          "description": "The first sample it reads. Its channels keep their samples before it, which it leaves out.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "because": {
+          "type": "string"
+        },
+        "certain": {
+          "description": "Whether a packet surely begins there; otherwise its first bytes or its first packet can be\nwrong, and `because` says why.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "at",
+        "certain",
+        "because"
+      ],
+      "type": "object"
+    },
     "DecoderSummary": {
       "properties": {
         "channels": {
@@ -2495,6 +2533,17 @@
             }
           },
           "type": "object"
+        },
+        "start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DecoderStart"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Where it begins and why, in a ring capture that starts its decoders at whole packets\n(`wholePackets`); absent when it begins where the kept part does."
         }
       },
       "required": [
