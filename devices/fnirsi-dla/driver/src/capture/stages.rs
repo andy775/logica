@@ -3,9 +3,10 @@
 //!
 //! 1. the thread that reads the link copies each piece it gets into the first queue;
 //! 2. `framing`: cuts the bytes into blocks and checks each block's checksum ([`Framer`]);
-//! 3. `decoding`: decodes the blocks into runs, in order ([`Sequencer`]);
-//! 4. `feeding`: turns the runs into each channel's edges and hands them to the engine's sink
-//!    ([`Feeder`]).
+//! 3. `decoding`: decodes the blocks into runs, in order ([`Sequencer`]); the samples of a plain
+//!    block stay as they are;
+//! 4. `feeding`: turns runs and samples into each channel's edges or bits and hands them to the
+//!    engine's sink ([`Feeder`]).
 //!
 //! The queues between them are bounded in bytes, so a stage that is slow holds the one before
 //! it back, and the reads of the link are held back last, when every queue is full. Nothing
@@ -18,11 +19,11 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use logica_device::{BlockSink, DeviceError};
 use logica_fnirsi_dla_protocol::packed::{
-    Frame, Framer, Item, PackedError, ReadError, Sequencer, StartRule, Taken, Width,
+    Frame, Framer, Item, PackedError, ReadError, Sequencer, StartRule, Taken, Width, plain_words,
 };
 
 use super::flow::{Flow, LinkFlow, QueueFlow};
@@ -34,6 +35,13 @@ use super::{Feeder, take};
 const PIECES_BYTES: usize = 8 << 20;
 const FRAMES_BYTES: usize = 8 << 20;
 const DECODED_BYTES: usize = 32 << 20;
+/// What the first stage takes at once: it wakes when this much came, or after [`GATHER`] with
+/// less. On macOS a read of the link is 4 KiB, 60,000 a second at 250 MB/s, and a wake for each in
+/// every stage was a third to a half of the intake's processor time.
+const ENOUGH_BYTES: usize = 256 << 10;
+/// The longest a piece waits for others: at the rates where the time counts and not
+/// [`ENOUGH_BYTES`], the first queue holds much more than comes in it.
+const GATHER: Duration = Duration::from_millis(4);
 
 /// A queue between two stages: bounded in bytes, in order, closed by the one that fills it and
 /// aborted by whoever fails.
@@ -52,6 +60,8 @@ struct QueueState<T> {
     aborted: bool,
     /// Something was put in: what is waited for before that is the capture's start.
     begun: bool,
+    /// How many bytes must be in the queue for an item put in to wake the one that empties it.
+    wakes_at: usize,
     /// How the queue did, with its capacity.
     flow: QueueFlow,
 }
@@ -65,6 +75,7 @@ impl<T> Queue<T> {
                 closed: false,
                 aborted: false,
                 begun: false,
+                wakes_at: 0,
                 flow: QueueFlow { capacity, ..QueueFlow::default() },
             }),
             space: Condvar::new(),
@@ -97,8 +108,49 @@ impl<T> Queue<T> {
         state.bytes += size;
         state.flow.most = state.flow.most.max(state.bytes);
         state.items.push_back((item, size));
-        self.items.notify_one();
+        if state.bytes >= state.wakes_at {
+            self.items.notify_one();
+        }
         true
+    }
+
+    /// Moves items into `taken` (which is empty) until they are `enough` bytes or the queue is
+    /// empty. It waits for that many, but no longer than `within` when something is there, so
+    /// that small items are not a wake each; on a quiet link the first item wakes it. False once
+    /// the queue is closed and empty, or aborted.
+    fn pop_many(&self, enough: usize, within: Duration, taken: &mut Vec<T>) -> bool {
+        let began = Instant::now();
+        let mut waited = false;
+        let mut state = self.lock();
+        while !state.aborted && !state.closed && state.bytes < enough {
+            let left = within.saturating_sub(began.elapsed());
+            if left.is_zero() && !state.items.is_empty() {
+                break;
+            }
+            // the wait for the first item is the capture's start
+            waited |= state.begun;
+            state.wakes_at = if left.is_zero() { 0 } else { enough };
+            state = if left.is_zero() {
+                self.items.wait(state).unwrap_or_else(std::sync::PoisonError::into_inner)
+            } else {
+                self.items.wait_timeout(state, left).unwrap_or_else(std::sync::PoisonError::into_inner).0
+            };
+            state.wakes_at = 0;
+        }
+        let mut bytes = 0;
+        while bytes < enough
+            && let Some((item, size)) = state.items.pop_front()
+        {
+            bytes += size;
+            taken.push(item);
+        }
+        state.bytes -= bytes;
+        // (a wait for the end finds none, and an aborted queue holds none)
+        if waited && !taken.is_empty() {
+            state.flow.empty.add(began.elapsed());
+        }
+        self.space.notify_one();
+        !taken.is_empty()
     }
 
     /// The next item, waiting for one. `None` once the queue is closed and empty, or aborted.
@@ -146,19 +198,23 @@ impl<T> Queue<T> {
     }
 }
 
-/// Buffers that go back for the next piece, so that a busy stream does not allocate.
-struct Pool<T>(Mutex<Vec<T>>);
+/// Buffers that go back for the next piece, so that a busy stream does not allocate: `most` at
+/// most.
+struct Pool<T> {
+    spare: Mutex<Vec<T>>,
+    most: usize,
+}
 
 impl<T> Pool<T> {
-    const fn new() -> Self {
-        Self(Mutex::new(Vec::new()))
+    const fn new(most: usize) -> Self {
+        Self { spare: Mutex::new(Vec::new()), most }
     }
     fn take(&self) -> Option<T> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop()
+        self.spare.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pop()
     }
     fn give(&self, item: T) {
-        let mut pool = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pool.len() < 16 {
+        let mut pool = self.spare.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if pool.len() < self.most {
             pool.push(item);
         }
     }
@@ -168,10 +224,10 @@ impl<T> Pool<T> {
 /// are kept as a value and a count less one and start at the block's first sample, so a decoded
 /// sample costs eight bytes.
 enum Event {
-    /// A block that was taken, with the next `runs` runs of the piece.
+    /// A block that was taken.
     Block {
         taken: Taken,
-        runs: usize,
+        held: Held,
     },
     Skipped {
         bytes: u64,
@@ -181,22 +237,37 @@ enum Event {
     Failed(ReadError),
 }
 
+/// Where the samples of a block that was taken are.
+enum Held {
+    /// The next so many runs of the piece.
+    Runs(usize),
+    /// The next so many words of the piece: a plain block.
+    Words(usize),
+}
+
 #[derive(Default)]
 struct Decoded {
     runs: Vec<(u32, u32)>,
+    /// The samples of plain blocks as they came.
+    words: Vec<u32>,
     events: Vec<Event>,
+    /// The pieces it came from.
+    pieces: u64,
 }
 
 impl Decoded {
     fn size(&self) -> usize {
-        self.runs.len() * size_of::<(u32, u32)>() + self.events.len() * size_of::<Event>()
+        self.runs.len() * size_of::<(u32, u32)>()
+            + self.words.len() * size_of::<u32>()
+            + self.events.len() * size_of::<Event>()
     }
 }
 
 /// What the stages share.
 struct Shared {
     pieces: Queue<Vec<u8>>,
-    frames: Queue<Vec<Frame>>,
+    /// With how many pieces they came from.
+    frames: Queue<(Vec<Frame>, u64)>,
     decoded: Queue<Decoded>,
     spare_pieces: Pool<Vec<u8>>,
     spare_frames: Pool<Vec<Frame>>,
@@ -218,9 +289,10 @@ impl Shared {
             pieces: Queue::new(PIECES_BYTES),
             frames: Queue::new(FRAMES_BYTES),
             decoded: Queue::new(DECODED_BYTES),
-            spare_pieces: Pool::new(),
-            spare_frames: Pool::new(),
-            spare_decoded: Pool::new(),
+            // several times what the first stage takes at once, in reads of 4 KiB
+            spare_pieces: Pool::new(256),
+            spare_frames: Pool::new(16),
+            spare_decoded: Pool::new(16),
             error: Mutex::new(None),
             done: AtomicBool::new(false),
             started: AtomicBool::new(false),
@@ -349,7 +421,7 @@ pub fn run<R>(
         let (feeder, fired) = (&mut feeder, &mut fired);
         let started = spawn(scope, "dla-framing", move || framing(shared))
             .and_then(|()| spawn(scope, "dla-decoding", move || decoding(shared, width, rule)))
-            .and_then(|()| spawn(scope, "dla-feeding", move || feeding(shared, feeder, fired, sink)));
+            .and_then(|()| spawn(scope, "dla-feeding", move || feeding(shared, width, feeder, fired, sink)));
         if let Err(error) = started {
             // the stages that did start end at once; the failure is the outcome's
             shared.fail(error);
@@ -377,41 +449,52 @@ pub fn run<R>(
 /// Stage 1: bytes to blocks.
 fn framing(shared: &Shared) {
     let _ends = Ends(shared);
-    let mut framer = Framer::new();
-    while let Some(piece) = shared.pieces.pop() {
+    let mut framer = Framer::with_checksum(crc32fast::hash);
+    let mut pieces = Vec::new();
+    while shared.pieces.pop_many(ENOUGH_BYTES, GATHER, &mut pieces) {
         let mut frames = shared.spare_frames.take().unwrap_or_default();
         frames.clear();
-        framer.push(&piece, &mut |frame| frames.push(frame));
-        shared.spare_pieces.give(piece);
+        let count = pieces.len() as u64;
+        for piece in pieces.drain(..) {
+            framer.push(&piece, &mut |frame| frames.push(frame));
+            shared.spare_pieces.give(piece);
+        }
         let size = frames.len() * size_of::<Frame>();
-        if !shared.frames.push(frames, size) {
+        if !shared.frames.push((frames, count), size) {
             return;
         }
     }
     shared.frames.close();
 }
 
-/// Stage 2: blocks to runs.
+/// Stage 2: blocks to runs, but for plain blocks, which stay as they are.
 fn decoding(shared: &Shared, width: Width, rule: StartRule) {
     let _ends = Ends(shared);
-    let mut sequencer = Sequencer::with_start(width, rule);
-    while let Some(mut frames) = shared.frames.pop() {
+    let mut sequencer = Sequencer::with_start(width, rule).leaving_plain();
+    while let Some((mut frames, pieces)) = shared.frames.pop() {
         let mut decoded = shared.spare_decoded.take().unwrap_or_default();
         decoded.runs.clear();
+        decoded.words.clear();
         decoded.events.clear();
+        decoded.pieces = pieces;
         let mut taken_runs = 0;
         let mut failed = None;
         for frame in frames.drain(..) {
+            let plain = if let Frame::Block(block) = &frame { plain_words(block) } else { None };
             let result = sequencer.frame(&frame, &mut |item| match item {
                 Item::Run(run) => {
                     // a run's count is one more than the token says, at most 2^32
                     #[allow(clippy::cast_possible_truncation)]
                     decoded.runs.push((run.value, (run.count - 1) as u32));
                 }
+                Item::Block(taken) if let Some(words) = plain => {
+                    decoded.words.extend_from_slice(words);
+                    decoded.events.push(Event::Block { taken, held: Held::Words(words.len()) });
+                }
                 Item::Block(taken) => {
                     let runs = decoded.runs.len() - taken_runs;
                     taken_runs = decoded.runs.len();
-                    decoded.events.push(Event::Block { taken, runs });
+                    decoded.events.push(Event::Block { taken, held: Held::Runs(runs) });
                 }
                 Item::Skipped { bytes } => decoded.events.push(Event::Skipped { bytes }),
                 Item::Refused(error) => decoded.events.push(Event::Refused(error)),
@@ -442,18 +525,28 @@ fn decoding(shared: &Shared, width: Width, rule: StartRule) {
 }
 
 /// Stage 3: runs to each channel's edges, handed to the sink.
-fn feeding(shared: &Shared, feeder: &mut Feeder, fired: &mut bool, sink: &mut dyn BlockSink) {
+fn feeding(shared: &Shared, width: Width, feeder: &mut Feeder, fired: &mut bool, sink: &mut dyn BlockSink) {
     let _ends = Ends(shared);
     'pieces: while let Some(mut decoded) = shared.decoded.pop() {
         let mut failed: Option<DeviceError> = None;
-        let mut next = 0;
+        let (mut runs, mut words) = (&decoded.runs[..], &decoded.words[..]);
         for event in decoded.events.drain(..) {
             match event {
-                Event::Block { taken, runs } => {
-                    if failed.is_none() && !feeder.done() {
-                        failed = feeder.block(taken.first, &decoded.runs[next..next + runs], sink).err();
-                    }
-                    next += runs;
+                Event::Block { taken, held } => {
+                    let goes = failed.is_none() && !feeder.done();
+                    let fed = match held {
+                        Held::Runs(count) => {
+                            let of_block;
+                            (of_block, runs) = runs.split_at(count);
+                            if goes { feeder.block(taken.first, of_block, sink) } else { Ok(()) }
+                        }
+                        Held::Words(count) => {
+                            let of_block;
+                            (of_block, words) = words.split_at(count);
+                            if goes { feeder.words(width, &taken, of_block, sink) } else { Ok(()) }
+                        }
+                    };
+                    failed = failed.or(fed.err());
                     // a block that completed the capture says no more, but for the trigger it holds
                     if failed.is_none() && (!feeder.done() || (taken.trigger && !*fired)) {
                         failed = take(feeder, fired, &taken, sink).err();
@@ -479,6 +572,7 @@ fn feeding(shared: &Shared, feeder: &mut Feeder, fired: &mut bool, sink: &mut dy
             }
         }
         decoded.runs.clear();
+        let pieces = decoded.pieces;
         shared.spare_decoded.give(decoded);
         let sent = match failed {
             Some(error) => {
@@ -489,7 +583,7 @@ fn feeding(shared: &Shared, feeder: &mut Feeder, fired: &mut bool, sink: &mut dy
         };
         shared.started.store(feeder.base().is_some(), Ordering::Release);
         shared.done.store(feeder.done(), Ordering::Release);
-        shared.finished.fetch_add(1, Ordering::AcqRel);
+        shared.finished.fetch_add(pieces, Ordering::AcqRel);
         if let Err(error) = sent {
             shared.fail(error);
             break 'pieces;
@@ -500,7 +594,6 @@ fn feeding(shared: &Shared, feeder: &mut Feeder, fired: &mut bool, sink: &mut dy
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     const LATE: Duration = Duration::from_millis(100);
 
@@ -545,5 +638,78 @@ mod tests {
             assert_eq!(reader.join().unwrap(), (Some(1), None));
         });
         assert_eq!(queue.lock().flow.empty.times, 0);
+    }
+
+    /// What one call takes, and whether it says there may be more.
+    fn many(queue: &Queue<u8>, enough: usize, within: Duration) -> (bool, Vec<u8>) {
+        let mut taken = Vec::new();
+        (queue.pop_many(enough, within, &mut taken), taken)
+    }
+
+    #[test]
+    fn many_items_are_taken_at_once_up_to_enough() {
+        let queue: Queue<u8> = Queue::new(100);
+        for item in 0..5 {
+            assert!(queue.push(item, 4));
+        }
+        // whole items, so the last may reach over
+        assert_eq!(many(&queue, 10, LATE * 100), (true, vec![0, 1, 2]));
+        queue.close();
+        assert_eq!(many(&queue, 10, LATE * 100), (true, vec![3, 4]));
+        assert_eq!(many(&queue, 10, LATE * 100), (false, vec![]));
+    }
+
+    #[test]
+    fn few_items_wait_for_more_but_not_for_long_and_enough_wakes_at_once() {
+        let queue: Queue<u8> = Queue::new(100);
+        assert!(queue.push(1, 4));
+        let since = Instant::now();
+        assert_eq!(many(&queue, 10, LATE), (true, vec![1]));
+        assert!(since.elapsed() >= LATE);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| many(&queue, 10, LATE * 600));
+            for item in 2..5 {
+                std::thread::sleep(LATE / 10);
+                assert!(queue.push(item, 4));
+            }
+            assert_eq!(reader.join().unwrap(), (true, vec![2, 3, 4]));
+        });
+    }
+
+    #[test]
+    fn on_a_quiet_queue_the_first_item_wakes_and_so_do_the_end_and_a_failure() {
+        let queue: Queue<u8> = Queue::new(100);
+        std::thread::scope(|scope| {
+            // the time to wait is long over when it comes
+            let reader = scope.spawn(|| many(&queue, 10, Duration::from_millis(1)));
+            std::thread::sleep(LATE);
+            assert!(queue.push(1, 4));
+            assert_eq!(reader.join().unwrap(), (true, vec![1]));
+            let reader = scope.spawn(|| many(&queue, 10, LATE * 600));
+            std::thread::sleep(LATE / 10);
+            assert!(queue.push(2, 4));
+            queue.close();
+            assert_eq!(reader.join().unwrap(), (true, vec![2]));
+        });
+        let queue: Queue<u8> = Queue::new(100);
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| many(&queue, 10, LATE * 600));
+            std::thread::sleep(LATE / 10);
+            assert!(queue.push(1, 4));
+            queue.abort();
+            assert_eq!(reader.join().unwrap(), (false, vec![]));
+            assert!(!queue.push(2, 4));
+        });
+    }
+
+    #[test]
+    fn the_fast_checksum_is_the_one_of_the_blocks() {
+        let mut words = Vec::new();
+        for len in 0..300_u32 {
+            let bytes: Vec<u8> = words.iter().flat_map(|word: &u32| word.to_le_bytes()).collect();
+            let own = logica_fnirsi_dla_protocol::packed::crc32(&words);
+            assert_eq!(crc32fast::hash(&bytes), own, "{len} words");
+            words.push(len.wrapping_mul(2_654_435_761));
+        }
     }
 }

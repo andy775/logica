@@ -175,3 +175,20 @@ fn the_sink_gets_the_samples_wherever_the_buffer_fills_for_every_width_and_fold(
         }
     }
 }
+
+#[test]
+fn words_become_a_byte_for_each_sample() {
+    let words = [0x0000_0000, 0xFFFF_FFFF, 0x1234_5678, 0x8000_0001, 0xDEAD_BEEF];
+    for lines in [1u32, 2, 4, 8, 16, 32] {
+        for enabled in [0xFFu8, 0x01, 0xA5] {
+            let per_word = 32 / lines as usize;
+            let mut bytes = vec![0x55; words.len() * per_word];
+            bytes_of(&words, lines, enabled, &mut bytes);
+            for (at, &byte) in bytes.iter().enumerate() {
+                let sample = u64::from(words[at / per_word]) >> (at % per_word * lines as usize);
+                let sample = sample & ((1 << lines) - 1);
+                assert_eq!(u64::from(byte), sample & u64::from(enabled), "{lines} lines, sample {at}");
+            }
+        }
+    }
+}
