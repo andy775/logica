@@ -13,10 +13,11 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   a busy signal, with the USB reads and without storing it, needs 34 to 47 % less processor time. Measured on a
   DLA-32 Plus with one MacBook (M5). (#381)
 
-- **On macOS a live capture with Logica's firmware on the DLA no longer loses samples because other
-  programs keep the computer busy.** The analyser's stream is read with the priority of audio programs. With every core busy, 10 of 60
-  captures of 8 s at 8 channels and 250 MS/s lost samples before and none of 60 does now, measured
-  with one MacBook (M5). Windows and Linux are as they were. (#381)
+- **On macOS the stream of a DLA with Logica's firmware is read with the priority of audio programs,**
+  so that other programs that keep the computer busy do not hold up the reading. With every core busy,
+  10 of 60 captures of 8 s at 8 channels and 250 MS/s lost samples before and none of 60 does now, measured
+  without the app's window, with one MacBook (M5). In the app a fast, busy signal can still lose samples while the
+  window shows the running capture (#396). Windows and Linux are as they were. (#381)
 
 - **An analyser with Logica's firmware has a name on USB,** "Logica DLA-32 Plus" from "Logica", so
   that it can be told from other makers' devices with the same USB ID. Logica accepts these names,

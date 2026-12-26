@@ -322,6 +322,9 @@ macOS takes at most 1,024 waiting reads on an endpoint. The policy is
 `THREAD_TIME_CONSTRAINT_POLICY`, for the thread that reads and `nusb`'s event thread, only while the
 stream is read (`crates/device/src/realtime.rs`). Not measured: Windows, Linux and other Macs.
 
+All of this is `dla_flow`: the driver without the engine and the window. In the app, a window that follows the
+capture costs samples at this rate with and without this change (#396).
+
 #### Where it went
 
 Before (8 channels, dense, 256 MB/s): the wakes of the threads for every read of 4 KiB
