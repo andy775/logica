@@ -129,7 +129,7 @@ bench none of 168 captures beside ten busy loops dropped samples, plain or as ch
   how often they took turns, from the blocks themselves.
 - **A slow computer can stay behind.** If it takes plain blocks as fast as they come but changes more slowly
   than the signal, a pause of more than 0.1 to 0.2 s sends it over to changes and it does not catch up: the
-  memory is full after some 10 to 40 s [model]. Seen on the bench with levels of 1 MiB and a program that
+  memory is full after some 10 to 35 s [model]. Seen on the bench with levels of 1 MiB and a program that
   judges every edge, not with the levels as built. Going back to plain sooner does not help, as the memory never empties to
   the lower level; a higher upper level bridges longer pauses. What helps is reading changes faster.
 - A firmware package takes a design of interface 1 or 2 (2026-12-27); an older Logica refuses one with 2 and

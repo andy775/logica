@@ -536,7 +536,8 @@ board and one MacBook (M5). Each was loaded, not installed.
 
 - **The levels stay as they are built for these rates.** Going over to changes sooner saved no drop, as
   there was none, and cost processor time: random levels at 40 million steps a second on 8 channels
-  took 4.7 s of it for 8 s of signal as built, and 8.5 s with `--plain-from 1920` or 1536.
+  took 4.7 s of it for 8 s of signal as built, and 8.5 s with `--plain-from 1920` or 1536, beside the
+  ten busy loops.
 - **At twice the release's rates** (4 channels at 1 GS/s to 32 at 125 MS/s, which Logica does not offer,
   #372) plain blocks come faster than the design hands them on: with the levels as built a busy signal
   dropped samples on 8 and 32 channels, on 8 while the memory was nearly empty. With `--plain-from 1920`
@@ -552,8 +553,8 @@ board and one MacBook (M5). Each was loaded, not installed.
 signal. The design samples on until it is stopped, so the memory filled after the last sample that was
 asked for, and nothing was missing. A model of the memory shows why it does not recover: a computer that takes
 plain blocks as fast as they come but changes more slowly than the signal goes on falling behind once
-the design has gone over to them. With the built levels that takes a pause of more than 0.1 to 0.2 s first,
-where 1 MiB takes one of 4 ms. The lower level does not matter for it, as the memory never empties that
+the design has gone over to them. With the built levels that takes a pause of more than 0.1 to 0.2 s first;
+with 1 MiB, 20 ms are enough. The lower level does not matter for it, as the memory never empties that
 far; a higher upper level bridges longer pauses.
 
 To run it again, with programs built from these sources (`usb3 leave` first if the firmware is on
