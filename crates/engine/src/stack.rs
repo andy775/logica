@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
 use logica_protocols::analyse::{Halt, Room, decoding_protocol};
+use logica_protocols::pieces::Held;
 use logica_protocols::stack::{Below, StackSetup, StackedDecoder, feed};
 use logica_protocols::stream::collect_into;
-use logica_protocols::types::{DecodeResult, SettingSpec, Settings};
+use logica_protocols::types::{DecodeResult, Frame, SettingSpec, Settings};
 use logica_protocols::{Protocol, Registry};
 
 use crate::cmd::decoders::article;
@@ -170,10 +171,21 @@ impl LiveStack {
         let before = (into.frames.len(), into.packets.len(), into.notes.len());
         let (decoder, mut full) = (&mut self.decoder, None);
         feed(below, &mut self.read, |frames, packets| {
-            decoder.limit(room.bytes.saturating_sub(into.bytes()));
-            decoder.push(frames, packets);
+            let mut left = room.bytes.saturating_sub(into.bytes());
+            decoder.limit(left);
+            // it reads a copy of the frames, and a packet can have any number of them
+            let mut cut = None;
+            let mut fit = frames.take_while(|f| {
+                let size = size_of::<Frame>() + f.held();
+                if size > left {
+                    cut = Some(f.start);
+                }
+                left = left.saturating_sub(size);
+                cut.is_none()
+            });
+            decoder.push(&mut fit, packets);
             let o = decoder.drain();
-            full = o.full;
+            full = o.full.or(cut);
             collect_into(into, o);
             full.is_none()
         });
@@ -228,4 +240,56 @@ pub fn order(decoders: &BTreeMap<String, Decoder>) -> Vec<String> {
 /// The decoders that read `id`, directly.
 pub fn readers(decoders: &BTreeMap<String, Decoder>, id: &str) -> Vec<String> {
     decoders.iter().filter(|(_, d)| d.config.input.as_deref() == Some(id)).map(|(k, _)| k.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use logica_protocols::types::{FrameKind, Packet, PacketStream};
+
+    #[test]
+    fn a_packet_that_is_too_large_to_copy_is_read_as_far_as_it_fits() {
+        let registry = logica_protocols::registry();
+        let config = |protocol: &str, roles: &[(&str, u32)], input: Option<&str>| DecoderConfig {
+            protocol: protocol.into(),
+            roles: roles.iter().map(|&(k, ch)| (k.to_string(), Some(ch))).collect(),
+            settings: Settings::new(),
+            name: protocol.into(),
+            data_format: Default::default(),
+            packet_line: false,
+            input: input.map(Into::into),
+        };
+        let spi = config("spi", &[("clk", 0), ("cs", 1), ("mosi", 2)], None);
+        let flash = config("spi-flash", &[], Some("spi-1"));
+        // one read of a flash, with chip select active all the time
+        let mut below = DecodeResult::default();
+        for n in 0..10_000u64 {
+            below.frames.push(Frame {
+                start: n * 10,
+                end: n * 10 + 10,
+                lane: 2,
+                kind: FrameKind::Data,
+                value: Some(if n == 0 { 3.0 } else { 0.0 }),
+                label: "00".into(),
+                detail: None,
+                problems: Vec::new(),
+                packet: 0,
+                row: 0,
+            });
+        }
+        let mosi = PacketStream { label: "MOSI".into(), lane: 2, bytes: vec![3] };
+        let title = String::new();
+        below.packets.push(Packet { index: 0, start: 0, end: 100_000, title, streams: vec![mosi] });
+        let advance = |bytes: usize| {
+            let mut live = LiveStack::new(&registry, &flash, "spi-1", &spi, 1e6).unwrap();
+            let mut into = DecodeResult::default();
+            (live.advance(&below, &mut into, Room { bytes, ..Room::default() }), into)
+        };
+        let (end, whole) = advance(usize::MAX);
+        assert_eq!((end, whole.packets.len()), (Ok(true), 0), "the last packet is given out at the end");
+        let (end, part) = advance(below.frames.bytes() / 2);
+        let Err(Halt::Full { at }) = end else { panic!("{end:?}") };
+        assert!((49_000..=50_000).contains(&at), "{at}");
+        assert_eq!(part.packets.len(), 1);
+    }
 }

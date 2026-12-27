@@ -169,6 +169,30 @@ fn a_capture_of_100_samples_holds_32_from_before_its_trigger() {
 }
 
 #[test]
+fn a_drop_that_reaches_into_what_is_kept_before_the_trigger_is_reported_from_there_on() {
+    // the trigger is the sample 2,000 of the stream, and the capture keeps 32 before it
+    for (from, to, kept) in [(1_900, 1_960, 0), (1_900, 1_968, 0), (1_950, 1_990, 22), (1_970, 1_990, 20)] {
+        let mut blocks = Vec::new();
+        let mut encoder = Encoder::new(Width::W4);
+        for index in (0..2_500).filter(|index| !(from..to).contains(index)) {
+            if index == to {
+                encoder.drop_samples(to - from, &mut |block| blocks.push(*block));
+            }
+            if index == 2_000 {
+                encoder.trigger(&mut |block| blocks.push(*block));
+            }
+            encoder.push(square(index), &mut |block| blocks.push(*block));
+        }
+        encoder.finish(&mut |block| blocks.push(*block));
+        let sink = capture(&blocks, vec![9], 100e6, 100);
+        assert_eq!(sink.trigger, Some(32), "{from} to {to}");
+        let note = sink.notes.iter().find(|note| note.contains("dropped"));
+        assert_eq!(note.is_some(), kept > 0, "{from} to {to}: {note:?}");
+        assert!(note.is_none_or(|note| note.contains(&format!("{kept} samples in one place"))), "{note:?}");
+    }
+}
+
+#[test]
 fn a_folded_capture_counts_its_trigger_in_sample_times() {
     // one channel at 1 GS/s: 4 sample times in each stream sample, the earliest lowest
     let time = |at: u64| u32::from(at / 37 % 2 == 1);

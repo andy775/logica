@@ -177,6 +177,17 @@ impl Edges {
         }
     }
 
+    /// [`Edges::edge`] for a machine that waits for this edge and needs nothing before it: while it
+    /// has not arrived, everything received is forgotten, so a busy line beside a silent clock
+    /// takes no memory.
+    pub fn await_edge(&mut self, slot: usize, i: u64) -> Res<Option<Sample>> {
+        let edge = self.edge(slot, i);
+        if edge.is_err() {
+            self.release_before(self.known_end);
+        }
+        edge
+    }
+
     /// Edges of `slot` received so far, counted from the decode start.
     pub fn count(&self, slot: usize) -> u64 {
         let c = &self.slots[slot];
@@ -518,7 +529,8 @@ pub trait StreamDecoder: Send {
     /// Lets what it emits until the next drain take `bytes` of memory; it leaves out the rest and
     /// says so in [`Output::full`].
     fn limit(&mut self, bytes: usize);
-    /// Edges it keeps because it waits for more: the most of one channel, and all together.
+    /// What it keeps between two pushes: the most edges of one channel, and the bytes of all of
+    /// them and of the packet that is still open.
     fn waiting(&self) -> (usize, usize);
     /// The whole state as data, to resume later.
     fn snapshot(&self) -> serde_json::Value;
@@ -576,8 +588,10 @@ impl<M: Machine> StreamDecoder for Driver<M> {
     }
 
     fn waiting(&self) -> (usize, usize) {
-        let edges = self.edges.slots.iter().map(|c| c.edges.len());
-        (edges.max().unwrap_or(0), self.edges.buffered())
+        let slots = &self.edges.slots;
+        let edges: usize = slots.iter().map(|c| c.edges.capacity() * size_of::<Sample>()).sum();
+        let open = self.out.current.as_ref().map_or(0, Held::held);
+        (slots.iter().map(|c| c.edges.len()).max().unwrap_or(0), edges + open)
     }
 
     fn snapshot(&self) -> serde_json::Value {

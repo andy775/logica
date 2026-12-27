@@ -201,6 +201,44 @@ fn blocks_the_design_dropped_whole_are_gaps_that_say_where_and_the_levels_are_he
 }
 
 #[test]
+fn a_drop_that_reaches_the_captures_end_is_reported_up_to_there() {
+    // the first block after the drop completes the capture, begins at its end or lies beyond it
+    for (width, rate, channels) in modes() {
+        for asked in [4_002, 4_001, 3_500, 3_002, 3_001] {
+            let mut blocks = Vec::new();
+            let mut encoder = Encoder::new(width);
+            for sample in signal(3_001, width.mask()) {
+                encoder.push(sample, &mut |block| blocks.push(*block));
+            }
+            encoder.drop_samples(1_000, &mut |block| blocks.push(*block));
+            for sample in signal(3_001, width.mask()) {
+                encoder.push(sample, &mut |block| blocks.push(*block));
+            }
+            encoder.finish(&mut |block| blocks.push(*block));
+            let mut bench = Bench::new(MODEL_DLA32, &blocks);
+            let mut sink = Recorder::default();
+            {
+                let mut device = analyser(&mut bench).with_report(report());
+                device.configure(&stream_config(channels.clone(), rate, asked)).unwrap();
+                let outcome = device.run(&mut sink, &StopSignal::new()).unwrap();
+                assert_eq!(outcome.samples, asked, "{width:?}");
+            }
+            let note = sink.notes.iter().find(|note| note.contains("dropped"));
+            match (asked - 3_001).min(1_000) {
+                0 => assert_eq!(note, None, "{width:?}: nothing the capture holds was dropped"),
+                held => {
+                    let note = note.unwrap_or_else(|| panic!("{width:?}, {asked}: a note on the drop"));
+                    assert!(
+                        note.contains(&format!("{held} samples in one place")),
+                        "{width:?}, {asked}: {note}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn what_a_mode_cannot_do_is_refused_before_anything_is_sent_and_says_what_to_choose() {
     let mut bench = Bench::new(MODEL_DLA32, &[]);
     {
@@ -287,7 +325,7 @@ fn the_rates_that_pack_capture_every_sample_and_say_why_when_the_design_dropped(
 #[test]
 fn a_design_of_a_later_interface_is_refused_before_a_capture() {
     let mut later = report();
-    later.features.interface = Some(logica_fnirsi_dla_protocol::design::INTERFACE + 1);
+    later.features.interface = Some(logica_fnirsi_dla_protocol::design::INTERFACE_CHANGES + 1);
     let mut bench = Bench::new(MODEL_DLA32, &[]);
     let mut device = analyser(&mut bench).with_report(later);
     let refused = device.configure(&stream_config(vec![0], 1e6, 1_000)).unwrap_err();

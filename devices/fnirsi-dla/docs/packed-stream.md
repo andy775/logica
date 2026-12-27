@@ -145,11 +145,14 @@ and tried out; nothing sends it.
 
 ## Blocks of changes
 
-**Not sent by any design, and refused by every reader** (2026-12-23, issue #250,
-[ADR 0021](../../../docs/adr/0021-blocks-of-changes.md), proposed). The section fixes the format
-for the reference encoder (`packed::ChangesEncoder`) and the trial encoder on the chip; it may
-still change until the ADR is accepted. A reader that meets such a block today says that it does
-not know flag bits 0x40.
+**No design that is released sends them yet** (2026-12-26, issue #250,
+[ADR 0021](../../../docs/adr/0021-blocks-of-changes.md)). The section fixes the format
+for the reference encoder (`packed::ChangesEncoder`), the encoder on the chip and the
+reader (`packed::Decoder::reading_changes`).
+
+**A reader takes such a block only when the design says that it sends them**, with tag 15 of its
+report ([The design reports itself](#the-design-reports-itself)). From any other design it is
+refused as before, as a block that sets flag bits 0x40, which Logica does not know.
 
 A block of changes has **flag bit 6** set and bit 2 clear, in version 1. Its other flags and words
 0 to 3 and 255 are those of every block. It holds whole 32-bit words of samples, as the word at a
@@ -225,11 +228,24 @@ The block is `4C500148 00000000 00000000 00000000 00000000 130111C2 00000118`, z
   than 4 %. On the signals of #250 that costs at most 0.4 % more blocks than going plain only when
   the changes do not fit. In return 22 to 66 % of the blocks of the three densest buses come plain
   instead of 2 to 39 %, and those are the slowest ones to read as changes.
+- **Plain sooner while the link keeps up**, in a design built for it (2026-12-26; `fast_needed_top`,
+  [gateware/fast](../../../gateware/fast/README.md#changes-when-needed)): a block whose first word came
+  while the link to the computer kept up goes out plain from 1,024 groups. A reader sees no
+  difference but how many blocks of each kind come.
 - **Full by what is there.** After 250 words a word with a change goes in while fewer than 1,984
   groups are used; the most a word takes is 16. A word without a change always goes in.
 - **By time** as the word at a time encoder, and at the latest at 131,072 words, for which the gap
   has a code. (2^17 clocks is the design's flush, so there the time comes first.)
 - **Cuts and drops** as there: a cut begins a block with flag bit 5, a drop one with bit 4.
+
+**The reader refuses a block that is not as this section says**, whole, before any of its samples
+goes on, and says why (`packed/changes/read.rs`): runs and changes at once; more than 250 words
+used, or more than 131,072 words of samples, or one of the two 0 and not the other; a distance that
+is neither the width's nor, on 4 lanes, 1 or 2; an end before the last word that is used, or
+anything but zeros after it; a change that runs past the words used or is of a word past the last;
+values 4 to 7, or 0 after a gap; value 1 or 2 with no change to repeat; a mask of fewer than two
+groups; a group that is named and has not changed. What lies past the words used is not looked at,
+as in the other blocks.
 
 ## Older and newer readers
 
@@ -339,6 +355,8 @@ with words that say what is wrong.
 | 8 | rates that pack, a word for each width that has them, laid out as in tag 4 with flag bit 3 set ("gap-free only while the signal packs") and the fewest base clocks of those faster rates in 31:16 | |
 | 13 | rates offered: one word, a bit for each entry of the stock's rate table (`PROTOCOL.md`, "Rate index"), bit 0 1 MS/s to bit 14 1 GS/s | |
 
+| 15 | (#250) the blocks it sends besides plain ones and runs, a word of flags: bit 0 blocks of changes, bit 1 only when needed, by levels a start can name | |
+
 - A width's top rate is the base rate over its least divide: for the fast design 4 lanes at
   divide 1 (1 GS/s), 8 at 2 (500 MS/s), 16 at 4 (250 MS/s), 32 at 8 (125 MS/s). Every rate
   that is the base rate over a whole divide between that and the most is offered: 200 MS/s is
@@ -363,10 +381,26 @@ with words that say what is wrong.
   driver offers those rates as the width's top and, after a capture there that dropped, says
   why in a note.
 - **Tag 14 (interface number)**, one word, added 2026-12-24 (#240): changes when an older
-  firmware or host could not use the design. A report without it is of interface 1, the only one
-  there is, so no design sends it yet. Our firmware says in its description when the number is not
-  its own; the driver then asks the design itself, and says to update Logica when the number is
-  later than the one it knows (#250).
+  firmware or host could not use the design. A report without it is of interface 1. Our firmware
+  says in its description when the number is not its own. Interface 2 (2026-12-26, #250) is a
+  design that sends blocks of changes; for the firmware it is the same as 1. The firmware as it is
+  says that it does not fit, so a version of Logica from before refuses it when the analyser is
+  opened. One that reads the blocks asks the design for its report itself then, and refuses only
+  what is above 2, with the advice to update.
+- **Tag 15 (blocks)**, added 2026-12-24 (#250): with bit 0 set the host reads blocks of changes
+  ("Blocks of changes"). Without the field, or with other bits only, it refuses them. It is a field
+  of its own and not a new settings version (tag 12), because the settings frames are the same: our
+  firmware sends the frames that switch the lights and the outputs off only to settings version 1,
+  and a design of another version would lose them. A version of Logica that does not know the tag
+  skips it and refuses the blocks, each with the sentence that says to update; tag 14 is what
+  makes it refuse the design before a capture. **Bit 1** (2026-12-26): the design sends them only
+  when needed, and bits 27:14 of the start's word 1, above the threshold's, can name the levels for
+  that capture: 17:14 from how many groups of 4 bits, in units of 128, a block goes out plain while the
+  link keeps up (15: always changes), 22:18 and 27:23 the memory's upper and lower level, n for 2^n
+  words of 16 bytes. A field of 0 leaves the level the design was built with. The bench sets them
+  (`fpga::LinkLevels`, `dla_flow`, `dla_accept`), and only for a design with the bit. Logica sends 0 up
+  to 250 MB/s of samples, which are the release's rates, and 15 (always changes) above that
+  (`LinkLevels::for_rate`, 2026-12-27): there plain blocks come faster than the design hands them on.
 - **Tag 13 (rates offered)**, added 2026-12-23 (#241) for the fast design's release builds
   (`gateware/fast`, "The release build"): of the rates the widths allow, only those whose bit is
   set are to be offered. Those builds set all 15, so the rates the stock analyser lacks, such as

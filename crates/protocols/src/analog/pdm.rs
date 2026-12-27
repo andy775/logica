@@ -73,7 +73,7 @@ struct Pdm {
 
 impl Pdm {
     fn step(&mut self, ed: &mut Edges, out: &mut Out) -> Res<bool> {
-        let Some(t) = ed.edge(self.clock, self.next)? else { return Ok(false) };
+        let Some(t) = ed.await_edge(self.clock, self.next)? else { return Ok(false) };
         if ed.level_after(self.clock, self.next) == self.edge {
             let bit = ed.level_at(self.data, t)? == Level::High;
             self.first.get_or_insert(t);

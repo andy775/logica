@@ -127,6 +127,8 @@ impl UartMachine {
     fn step(&mut self, ed: &mut Edges, out: &mut Out) -> Res<bool> {
         let c = &self.cfg;
         if c.t.is_nan() || c.t < 1.0 || self.stats.frames >= c.limit {
+            // nothing more is read
+            ed.release_before(ed.known_end());
             return Ok(false);
         }
         if let Some(from) = self.resync {

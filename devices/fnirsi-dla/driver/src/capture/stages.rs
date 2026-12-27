@@ -26,7 +26,7 @@ use logica_fnirsi_dla_protocol::packed::{
     Frame, Framer, Item, PackedError, ReadError, Sequencer, StartRule, Taken, Width, plain_words,
 };
 
-use super::flow::{Flow, LinkFlow, QueueFlow};
+use super::flow::{Flow, Kinds, LinkFlow, QueueFlow};
 use super::{Feeder, take};
 
 /// Bytes each queue holds, about 16 ms of the stream at the planned 512 MB/s for the first two
@@ -281,6 +281,8 @@ struct Shared {
     /// Pieces given to the stages, and pieces the feeder has finished.
     given: AtomicU64,
     finished: AtomicU64,
+    /// The kinds of blocks the decoding stage was given.
+    kinds: Mutex<Kinds>,
 }
 
 impl Shared {
@@ -298,6 +300,7 @@ impl Shared {
             started: AtomicBool::new(false),
             given: AtomicU64::new(0),
             finished: AtomicU64::new(0),
+            kinds: Mutex::new(Kinds::default()),
         }
     }
 
@@ -428,6 +431,18 @@ pub fn run<R>(
     sink: &mut dyn BlockSink,
     drive: impl FnOnce(&Feed<'_>) -> R,
 ) -> (R, Outcome) {
+    run_with(Sequencer::with_start(width, rule), feeder, sink, drive)
+}
+
+/// [`run`] with the sequencer that decodes the blocks: for a design whose blocks need one that is
+/// told of them ([`Sequencer::reading_changes`]).
+pub fn run_with<R>(
+    sequencer: Sequencer,
+    feeder: Feeder,
+    sink: &mut dyn BlockSink,
+    drive: impl FnOnce(&Feed<'_>) -> R,
+) -> (R, Outcome) {
+    let width = sequencer.width();
     let shared = Shared::new();
     let shared = &shared;
     let mut feeder = feeder.awaiting_start();
@@ -435,7 +450,7 @@ pub fn run<R>(
     let (result, link) = std::thread::scope(|scope| {
         let (feeder, fired) = (&mut feeder, &mut fired);
         let started = spawn(scope, "dla-framing", move || framing(shared))
-            .and_then(|()| spawn(scope, "dla-decoding", move || decoding(shared, width, rule)))
+            .and_then(|()| spawn(scope, "dla-decoding", move || decoding(shared, sequencer)))
             .and_then(|()| spawn(scope, "dla-feeding", move || feeding(shared, width, feeder, fired, sink)));
         if let Err(error) = started {
             // the stages that did start end at once; the failure is the outcome's
@@ -458,7 +473,8 @@ pub fn run<R>(
         (drive(&feed), feed.1.get())
     });
     let queues = [shared.pieces.lock().flow, shared.frames.lock().flow, shared.decoded.lock().flow];
-    let flow = Flow::new(link, queues, Instant::now());
+    let kinds = *shared.kinds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let flow = Flow { kinds, ..Flow::new(link, queues, Instant::now()) };
     let error = shared.error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     (result, Outcome { feeder, fired, error, flow })
 }
@@ -485,10 +501,18 @@ fn framing(shared: &Shared) {
 }
 
 /// Stage 2: blocks to runs, but for plain blocks, which stay as they are.
-fn decoding(shared: &Shared, width: Width, rule: StartRule) {
+fn decoding(shared: &Shared, sequencer: Sequencer) {
     let _ends = Ends(shared);
-    let mut sequencer = Sequencer::with_start(width, rule).leaving_plain();
+    let mut sequencer = sequencer.leaving_plain();
     while let Some((mut frames, pieces)) = shared.frames.pop() {
+        {
+            let mut kinds = shared.kinds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            for frame in &frames {
+                if let Frame::Block(block) = frame {
+                    kinds.count(block);
+                }
+            }
+        }
         let mut decoded = shared.spare_decoded.take().unwrap_or_default();
         decoded.runs.clear();
         decoded.words.clear();
@@ -564,8 +588,8 @@ fn feeding(shared: &Shared, width: Width, feeder: &mut Feeder, fired: &mut bool,
                         }
                     };
                     failed = failed.or(fed.err());
-                    // a block that completed the capture says no more, but for the trigger it holds
-                    if failed.is_none() && (!feeder.done() || (taken.trigger && !*fired)) {
+                    // also of a block that completed the capture: samples dropped before it may be in it
+                    if failed.is_none() && (goes || (taken.trigger && !*fired)) {
                         failed = take(feeder, fired, &taken, sink).err();
                     }
                 }
@@ -790,7 +814,7 @@ mod tests {
         let mut feeder = feeder.awaiting_start();
         framing(&shared);
         assert_eq!(shared.frames.lock().items.len(), 1, "one step for all of them");
-        decoding(&shared, Width::W8, StartRule::FromZero);
+        decoding(&shared, Sequencer::with_start(Width::W8, StartRule::FromZero));
         feeding(&shared, Width::W8, &mut feeder, &mut false, &mut Nowhere);
         assert_eq!(feeder.samples(), 5_000);
         assert_eq!(shared.finished.load(Ordering::Acquire), given);
