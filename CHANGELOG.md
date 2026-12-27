@@ -126,6 +126,11 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 - **Samples that a DLA with Logica's firmware dropped at the very end of a capture are reported.** Such a drop gave no warning,
   or was missing from the count. A capture that ends with an error now also says what was dropped before that. (#415)
 
+- **An analyser that was unplugged can capture again once it is plugged in.** Until now every capture
+  failed with "device disconnected" until Logica was restarted. A capture that ends this way now says
+  plainly that the analyser was unplugged and that what was captured until then is kept. On Windows,
+  Logica may not notice in every case and may still need a restart. (#426)
+
 - **A capture that fills the disk ends with its data kept and can be saved.** (#193)
 
 - **A capture that could not start says so,** also with `wait` in `capture.start` and in the MCP

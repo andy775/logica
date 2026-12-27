@@ -31,8 +31,8 @@ pub struct DeviceEntry {
     pub capturing: bool,
     /// Its outputs as last set while connected (all off on connect); empty when not connected.
     pub outputs: Vec<Output>,
-    /// Why the engine disconnected it by itself (its driver stopped unexpectedly), until it is
-    /// connected again. Its outputs are then not known to be off.
+    /// Why the engine disconnected it by itself (it was unplugged, or its driver stopped
+    /// unexpectedly), until it is connected again. Its outputs are then not known to be off.
     pub disconnected_why: Option<String>,
 }
 
@@ -57,6 +57,10 @@ fn catalogue(e: &mut Engine, rescan: bool) {
     let first = e.catalogue.is_empty();
     if !first && (!rescan || e.is_capturing()) {
         return;
+    }
+    let open: Vec<String> = e.devices.keys().cloned().collect();
+    for id in &open {
+        drop_gone(e, id);
     }
     for (k, d) in e.drivers.iter().enumerate() {
         if !first && !d.hotplug() {
@@ -167,32 +171,58 @@ pub(crate) fn connect(e: &mut Engine, ctx: &Ctx, i: DeviceRef) -> Result<Done, C
     if let Some(why) = found.info.problem.as_ref().or(found.info.waiting.as_ref()) {
         return Err(err(ErrorCode::InvalidInput, format!("{} cannot be connected. {why}", found.info.model)));
     }
+    drop_gone(e, &i.device);
     use_lease(e, &i.device, &ctx.actor)?;
     if !e.devices.contains_key(&i.device) {
-        let k = e.catalogue.iter().find(|c| c.1.id == i.device).map(|c| c.0).unwrap_or(0);
-        let dev = e.drivers[k].open(&i.device).map_err(|x| err(ErrorCode::Failed, x.0))?;
-        // drivers switch their outputs off when they open a device (ADR 0008)
-        let outputs = (0..dev.capabilities().outputs)
-            .map(|index| Output { index, enabled: false, frequency_hz: 1_000.0, duty_percent: 50.0 })
-            .collect();
-        let output_queue = dev.output_queue();
-        e.lost.remove(&i.device);
-        e.devices.insert(
-            i.device.clone(),
-            OpenDevice {
-                device: Some(dev),
-                configured: false,
-                samples: 0,
-                rate_hz: 0.0,
-                channels: Vec::new(),
-                outputs,
-                output_queue,
-            },
-        );
+        open(e, &i.device)?;
     }
     let d = entry(e, &i.device)?;
     let model = d.info.model.clone();
     Ok(Done::never(out(&d), format!("connected {model}")))
+}
+
+/// Why a device that was unplugged is disconnected, until it is connected again.
+pub(crate) const UNPLUGGED: &str = "The analyser was unplugged. Plug it in again and connect it.";
+
+/// Lets go of an open device that is not there any more, so that connecting opens it anew, and
+/// tells the clients. A device that a capture holds is left alone. Says whether it was gone.
+pub(crate) fn drop_gone(e: &mut Engine, id: &str) -> bool {
+    let Some(dev) = e.devices.get_mut(id).and_then(|d| d.device.as_mut()) else { return false };
+    if !dev.gone() {
+        return false;
+    }
+    dev.close();
+    e.devices.remove(id);
+    e.lost.insert(id.into(), UNPLUGGED.into());
+    e.emit(Event::DeviceDisconnected { device: id.into() });
+    if e.leases.remove(id).is_some() {
+        e.emit(Event::LeaseChanged { device: id.into(), holder: None });
+    }
+    true
+}
+
+fn open(e: &mut Engine, id: &str) -> Result<(), CommandError> {
+    let k = e.catalogue.iter().find(|c| c.1.id == id).map(|c| c.0).unwrap_or(0);
+    let dev = e.drivers[k].open(id).map_err(|x| err(ErrorCode::Failed, x.0))?;
+    // drivers switch their outputs off when they open a device (ADR 0008)
+    let outputs = (0..dev.capabilities().outputs)
+        .map(|index| Output { index, enabled: false, frequency_hz: 1_000.0, duty_percent: 50.0 })
+        .collect();
+    let output_queue = dev.output_queue();
+    e.lost.remove(id);
+    e.devices.insert(
+        id.into(),
+        OpenDevice {
+            device: Some(dev),
+            configured: false,
+            samples: 0,
+            rate_hz: 0.0,
+            channels: Vec::new(),
+            outputs,
+            output_queue,
+        },
+    );
+    Ok(())
 }
 
 pub(crate) fn need_free(e: &Engine, device: &str) -> Result<(), CommandError> {
@@ -210,7 +240,8 @@ pub(crate) fn disconnect(e: &mut Engine, ctx: &Ctx, i: DeviceRef) -> Result<Done
     use_lease(e, &i.device, &ctx.actor)?;
     need_free(e, &i.device)?;
     let mut still_on = Vec::new();
-    if let Some(mut d) = e.devices.remove(&i.device)
+    if !drop_gone(e, &i.device)
+        && let Some(mut d) = e.devices.remove(&i.device)
         && let Some(dev) = d.device.as_mut()
     {
         dev.close();
@@ -300,6 +331,9 @@ pub(crate) fn set_output(e: &mut Engine, ctx: &Ctx, i: OutputSetIn) -> Result<Do
     }
     // what the device says stands, also after an error: it may have switched outputs off
     read_outputs(d);
+    if applied.is_err() && drop_gone(e, &i.device) {
+        return Err(err(ErrorCode::Failed, UNPLUGGED));
+    }
     applied.map_err(|x| err(ErrorCode::InvalidInput, x.0))?;
     Ok(Done::never(out(&Nothing {}), format!("set output {} on {}", i.output.index, i.device)))
 }
@@ -308,6 +342,11 @@ pub(crate) fn configure(e: &mut Engine, ctx: &Ctx, i: DeviceConfigureIn) -> Resu
     entry(e, &i.device)?;
     use_lease(e, &i.device, &ctx.actor)?;
     need_free(e, &i.device)?;
+    // plugged in again since it was connected: the person need not connect it once more
+    if drop_gone(e, &i.device) {
+        open(e, &i.device)?;
+        use_lease(e, &i.device, &ctx.actor)?;
+    }
     let d = connected_device(e, &i.device)?;
     let dev = d.device.as_mut().ok_or_else(|| err(ErrorCode::Busy, "The device is busy."))?;
     dev.configure(&i.config).map_err(|x| err(ErrorCode::InvalidInput, x.0))?;

@@ -675,11 +675,24 @@ impl Device for FnirsiDlaDevice {
     fn run(&mut self, sink: &mut dyn BlockSink, stop: &StopSignal) -> Result<RunOutcome, DeviceError> {
         let config =
             self.config.clone().ok_or_else(|| DeviceError::new("Configure the DLA before capturing."))?;
-        self.capture(&config, sink, stop)
+        let result = self.capture(&config, sink, stop);
+        if result.is_err() {
+            // it can take a moment to tell, which passes here and not where the engine waits
+            self.transport.gone();
+        }
+        result
+    }
+
+    fn gone(&mut self) -> bool {
+        self.transport.gone()
     }
 
     fn close(&mut self) {
         self.config = None;
+        if self.transport.gone() {
+            // nothing can be sent to it, and without power its outputs are off
+            return;
+        }
         // Do not leave a capture's filler for whoever opens the device next: it arrives about
         // a second after a short capture, long after this run stopped reading, and the next
         // open would take it for the first samples of its capture (#44).

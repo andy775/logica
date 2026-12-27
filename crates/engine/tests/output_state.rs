@@ -23,6 +23,10 @@ struct Rounding {
 }
 
 impl Device for Rounding {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }

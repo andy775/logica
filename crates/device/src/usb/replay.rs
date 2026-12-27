@@ -91,6 +91,10 @@ impl ReplayTransport {
 }
 
 impl Transport for ReplayTransport {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn control_in(
         &mut self,
         request: ControlRequest,

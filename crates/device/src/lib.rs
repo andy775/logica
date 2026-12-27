@@ -458,6 +458,10 @@ pub trait Device: Send {
     /// the device switched them off while the computer slept; [`Self::output_state`] says the
     /// result. It never switches an output on.
     fn refresh_outputs(&mut self) {}
+    /// Whether the device is not there any more, as after it was unplugged, so that this handle will
+    /// never work again; also when it was plugged in again since. Any other failure is no reason. There is no
+    /// default: a driver that forgets it would keep a dead handle until Logica is restarted.
+    fn gone(&mut self) -> bool;
     /// Where output settings go while a capture runs (the capture applies them between reads);
     /// `None` when the device cannot change an output during a capture.
     fn output_queue(&self) -> Option<OutputQueue> {
@@ -603,6 +607,9 @@ pub trait Transport: Send {
     fn link_speed(&self) -> Option<String> {
         None
     }
+    /// Whether the device this was opened for has left the bus; one that came back since is
+    /// another one.
+    fn gone(&mut self) -> bool;
 }
 
 /// A driver for USB devices.
