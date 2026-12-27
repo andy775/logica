@@ -453,43 +453,135 @@ USB into the FPGA's memory.
 Not run: the outputs, the light seen by anyone, the lanes in use on their own, long runs, and
 real signals on the inputs.
 
-### The test build with blocks of changes
+### Blocks of changes
 
-**For the bench only, never to be released.** `fast_changes_top` (`build_changes.tcl`) and
-`fast_changes_pattern_top` (`build_changes_pattern.tcl`) are the two release builds with
-[`changes_packer`](../packer/README.md#blocks-of-changes-a-trial) in the place of `word_packer`
-(`CHANGES = 1` in `fast_design.v`, 2026-12-24, #250). They are here so that the denser format of
-[ADR 0021](../../docs/adr/0021-blocks-of-changes.md) can be tried on a device end to end. Whether
-any release may send it is a separate decision and open (#250, section 10).
+`fast_changes_top` (`build_changes.tcl`) and `fast_changes_pattern_top` (`build_changes_pattern.tcl`)
+are the two release builds with [`changes_packer`](../packer/README.md#blocks-of-changes) in the
+place of `word_packer` (`CHANGES = 1` in `fast_design.v`, 2026-12-24, #250;
+[ADR 0021](../../docs/adr/0021-blocks-of-changes.md)). They send changes wherever that saves something,
+and are the bench's reference for the builds of the next section, which are the ones meant for a release
+(maintainer, 2026-12-26).
 
 - **All else is the release's**: modes, trigger, gate, memory, settings, outputs, light. A block
   begins at the trigger's word, block 0 of a triggered capture has exactly 250 words, and what does
   not pack goes as plain blocks.
 - **The packer is told the fold.** With 1 or 2 channels in 4 lanes the samples to compare are 1 or 2
   bits apart; the packer of runs has no use for that.
-- **The report tells it apart**: name `fast changes test` or `fast changes pattern`, and tag 15,
-  which says that blocks of changes come. `rtl/fast_changes_report.v` is written by
+- **The report tells it apart**: name `fast changes test` or `fast changes pattern`, tag 15, which
+  says that blocks of changes come, and interface 2 (tag 14), with which a Logica from before refuses the
+  design when the analyser is opened. `rtl/fast_changes_report.v` is written by
   `design_report verilog changes` from `design::fast_changes`; `check_changes.sh` fails when the file
-  is not what that writes. A host without the reader refuses such a block and says so. So a capture
-  needs a Logica built from the reader's branch.
+  is not what that writes.
 - **The release build does not change by it.** `fast_release_top` and `fast_release_pattern_top` built
-  from these sources (247, 250) have the bitstreams of 243 and 244, byte for byte.
+  from the sources of 2026-12-24 (247, 250) have the bitstreams of 243 and 244, byte for byte.
 
-On the bench later, with a `dla_fw` of these sources (nothing of it has run on a device; `usb3 leave`
-first if the firmware is on USB 3):
+### Changes when needed
+
+`fast_needed_top` (`build_needed.tcl`) and `fast_needed_pattern_top` (`build_needed_pattern.tcl`,
+2026-12-26, #250) choose for each block: plain while the link to the computer keeps up, because the
+computer reads a plain block with least work, and changes once it does not
+([ADR 0021](../../docs/adr/0021-blocks-of-changes.md), "Changes when needed", has the reasons and
+the model's figures). This is the design to be released. Three parameters of the top say when:
+
+| Parameter | Value | Meaning |
+|---|---|---|
+| `PLAIN_FROM` | 1,024 | while the link keeps up, a block whose first 250 words need this many groups of 4 bits or more goes plain (of 2,000; a multiple of 128). 1,920 or more: always changes where they save something |
+| `PRESSED_LOG` | 21 (32 MiB) | the link counts as behind from 2^21 words of 16 bytes held in the DDR3 |
+| `EASED_LOG` | 18 (4 MiB) | it counts as keeping up again under 2^18 |
+
+- **The pattern build has 256** for the first, because the pattern needs 280 to 720 groups: with
+  1,024 it would never go out plain.
+- **The link counts as behind** until the memory is calibrated, and always in a build without one.
+- **What the memory holds is counted on its clock** and crosses to the packer's as one bit through two
+  registers. A block goes by what that bit says with its first word.
+- **The report's name** is `fast needed` or `fast needed pattern` (`rtl/fast_needed_report.v`, from
+  `design::fast_needed`); its interface is that of the section before, and tag 15 says besides that the
+  levels can be named. What they are is not in it.
+- **A start can name other levels for its capture** (2026-12-26), so that the bench needs no build for
+  each: bits 27:14 of its word 1, above the threshold's, each field 0 for what was built. 17:14 is
+  `PLAIN_FROM` / 128, where 15 sends changes always, as the builds of the section before do; 22:18 and
+  27:23 are the two logarithms. `dla_flow` and `dla_accept` set them (`--plain-from`, `--pressed-mib`,
+  `--eased-mib`). Logica names only the first, 1,920, and only above 250 MB/s of samples ("On the bench"
+  below); `dla_fw` names none.
+- **What a capture did can be seen afterwards**, without anything new in the stream: every block says its
+  kind, so the driver counts the plain ones and the changes and how often they took turns, and the
+  memory's high-water mark is on the data lines between frames as before ("With the memory" above).
+  `dla_flow` and `dla_accept` print both. A turn of the link's word that no block shows, because
+  the signal needs less than `PLAIN_FROM` anyway, is not counted.
+
+### On the bench: changes, and changes when needed
+
+On 2026-12-27 the bench ran `fast_needed_top`, `fast_needed_pattern_top` and `fast_changes_top` (builds
+320 to 322) and today's `fast_release_top` (`e960c839...`) beside them, on a DLA-32 Plus with the test
+board and one MacBook (M5). Each was loaded, not installed.
+
+- **Every sample was right with the pattern**: 19.4 million blocks at the release's rates, also over
+  pauses of the program, through the turns between plain and changes, and with captures that ended on
+  the way.
+- **At the release's top rates every edge was right and the analyser dropped nothing** in `dla_accept`
+  and `dla_flow`, on 1 to 32 channels, with the levels as built and others. Beside ten busy loops, 168
+  captures at 8 channels dropped nothing either, with any of the three designs.
+- **What the memory held at most** is within 7 MiB of what the length of a pause gives.
+- **Every kind of signal took the kind of block the rule says.** The test board's `loop` at 24 million
+  steps a second, in MB/s over USB:
+
+| Channels, rate | `fast_release_top` | `fast_changes_top` | `fast_needed_top` |
+|---|---|---|---|
+| 1, 1 GS/s | 85 | 18 | 18 |
+| 2, 1 GS/s | 255 | 32 | 32 |
+| 4, 500 MS/s | 247 | 55 | 55 |
+| 8, 250 MS/s | 256 | 97 | 97 |
+| 16, 125 MS/s | 218 | 146 | 256 |
+| 32, 50 MS/s | 205 | 204 | 205 |
+
+- **The levels stay as they are built for these rates.** Going over to changes sooner saved no drop, as
+  there was none, and cost processor time: random levels at 40 million steps a second on 8 channels
+  took 4.7 s of it for 8 s of signal as built, and 8.5 s with `--plain-from 1920` or 1536, beside the
+  ten busy loops.
+- **At twice the release's rates** (4 channels at 1 GS/s to 32 at 125 MS/s, which Logica does not offer,
+  #372) plain blocks come faster than the design hands them on: with the levels as built a busy signal
+  dropped samples on 8 and 32 channels, on 8 while the memory was nearly empty. With `--plain-from 1920`
+  nothing was dropped, 60 s on 4, 8 and 16 channels and 10 s on 32, also beside ten busy loops.
+  `fast_release_top` drops there on 4, 8 and 32 channels. So the driver now sends 1,920 itself above 250 MB/s of
+  samples; the image is the one that was tested. That the driver does it has been tested without the
+  analyser only.
+- **An older Logica** refuses the design when the analyser is opened, but says that it does not fit
+  the firmware. Later ones say to update Logica (#401).
+
+**When the computer is the slow part.** In 2 of 7 captures of 16 channels with the levels 128, 1 and
+1 MiB, the memory was full at the end: `dla_accept`, which judges every edge, took 12 s for 8 s of
+signal. The design samples on until it is stopped, so the memory filled after the last sample that was
+asked for, and nothing was missing. A model of the memory shows why it does not recover: a computer that takes
+plain blocks as fast as they come but changes more slowly than the signal goes on falling behind once
+the design has gone over to them. With the built levels that takes a pause of more than 0.1 to 0.2 s first;
+with 1 MiB, 20 ms are enough. The lower level does not matter for it, as the memory never empties that
+far; a higher upper level bridges longer pauses.
+
+To run it again, with programs built from these sources (`usb3 leave` first if the firmware is on
+USB 3):
 
 ```text
-dla_fw load fast_changes_pattern_top.bin
+dla_fw load fast_needed_pattern_top.bin
 dla_fw usb3 stay
-dla_fw usb3 relay 262144 4 250000000 channels 8 fast changes
+dla_fw usb3 relay 1048576 4 250000000 channels 8 fast changes
 dla_fw usb3 relay 262144 4 125000000 channels 16 fast period 16 changes
 
-dla_fw load fast_changes_top.bin
+dla_fw load fast_needed_top.bin             # then the same with fast_changes_top.bin, without levels
 dla_fw usb3 stay
-dla_fw usb3 fast 65536 250000000 channels 8 changes
+dla_fw usb3 fast 1048576 250000000 channels 8 changes
+dla_flow --channels 8 --rate 250000000 --seconds 60
+dla_accept loop 24000000 1 --rate 250000000 --channels 8 --seconds 60
+dla_accept loop 24000000 1 --rate 250000000 --channels 8 --seconds 60 --plain-from 128 --pressed-mib 1 --eased-mib 1
 ```
 
-`dla_trigger` and Logica itself read tag 15, so they need no word for it.
+`dla_accept` needs the test board and its wiring
+([bench/acceptance.md](../../devices/fnirsi-dla/bench/acceptance.md)). `dla_trigger`, `dla_flow`,
+`dla_accept` and Logica itself read tag 15, so they need no word for it. For the way to changes and
+back, hold the program for about 0.3 s while it reads (`kill -STOP`, then `kill -CONT`); the last line's
+levels make the design go over and back often. What is still to be tested:
+
+- **A long run**, an hour or more at the release's top rates.
+- **The app's window** with this design, idle and while it draws a busy capture.
 
 ### The trigger
 
@@ -651,7 +743,8 @@ has to be made on purpose.
 | [`rtl/fast_memory_top.v`](rtl/fast_memory_top.v), [`rtl/fast_pattern_memory_top.v`](rtl/fast_pattern_memory_top.v) | the same with the DDR3 in the path |
 | [`rtl/fast_release_top.v`](rtl/fast_release_top.v), [`rtl/fast_release_pattern_top.v`](rtl/fast_release_pattern_top.v) | the first release's build, and the same with the test pattern |
 | [`rtl/fast_release_report.v`](rtl/fast_release_report.v) | the release's report: the stock's stream rates |
-| [`rtl/fast_changes_top.v`](rtl/fast_changes_top.v), [`rtl/fast_changes_pattern_top.v`](rtl/fast_changes_pattern_top.v), [`rtl/fast_changes_report.v`](rtl/fast_changes_report.v) | the test build with blocks of changes, the same with the test pattern, and their report; never released |
+| [`rtl/fast_changes_top.v`](rtl/fast_changes_top.v), [`rtl/fast_changes_pattern_top.v`](rtl/fast_changes_pattern_top.v), [`rtl/fast_changes_report.v`](rtl/fast_changes_report.v) | the build with blocks of changes, the same with the test pattern, and their report |
+| [`rtl/fast_needed_top.v`](rtl/fast_needed_top.v), [`rtl/fast_needed_pattern_top.v`](rtl/fast_needed_pattern_top.v), [`rtl/fast_needed_report.v`](rtl/fast_needed_report.v) | the same with changes when needed |
 | [`rtl/fast_design.v`](rtl/fast_design.v) | the design: clocks, inputs, lanes, FIFO, blocks, the stream core, the threshold |
 | [`rtl/fast_clocks.v`](rtl/fast_clocks.v) | the 500 MHz I/O clocks and the 125 MHz word clock, and their start |
 | [`rtl/fast_inputs.v`](rtl/fast_inputs.v) | the 32 deserialisers |
@@ -677,11 +770,12 @@ has to be made on purpose.
 | [`fit/trigger_fit_top.v`](fit/trigger_fit_top.v), [`fit/trigger_fit.fdc`](fit/trigger_fit.fdc), [`fit/build_trigger.tcl`](fit/build_trigger.tcl) | the trigger between three pins, for its size and speed; makes no bitstream |
 | [`sim/settings_tb.v`](sim/settings_tb.v), [`sim/check_settings.sh`](sim/check_settings.sh) | the check of the settings frames on their own, and of copies with a fault |
 | [`sim/check_release.sh`](sim/check_release.sh) | the check of the release's build, and of copies with a fault |
-| [`sim/check_changes.sh`](sim/check_changes.sh), [`sim/changes_spy.v`](sim/changes_spy.v) | the check of the test build with blocks of changes, against the protocol crate's reference, and of copies with a fault |
+| [`sim/check_changes.sh`](sim/check_changes.sh), [`sim/changes_spy.v`](sim/changes_spy.v) | the check of the builds with blocks of changes, always and when needed, against the protocol crate's reference, and of copies with a fault |
 | [`sim/memory_stand_in.v`](sim/memory_stand_in.v) | the memory for the simulator: the controller on our model of the DDR3, without the PHY |
 | [`constraints/fast.fdc`](constraints/fast.fdc), [`constraints/fast_memory.fdc`](constraints/fast_memory.fdc) | the inputs design's pins without the second pins, and the clocks; the same with the memory's pins and clocks |
 | [`build.tcl`](build.tcl), [`build_pattern.tcl`](build_pattern.tcl), [`build_memory.tcl`](build_memory.tcl), [`build_pattern_memory.tcl`](build_pattern_memory.tcl), [`build_release.tcl`](build_release.tcl), [`build_release_pattern.tcl`](build_release_pattern.tcl) | the six builds in Pango Design Suite |
-| [`build_changes.tcl`](build_changes.tcl), [`build_changes_pattern.tcl`](build_changes_pattern.tcl) | the two test builds with blocks of changes |
+| [`build_changes.tcl`](build_changes.tcl), [`build_changes_pattern.tcl`](build_changes_pattern.tcl) | the two builds with blocks of changes |
+| [`build_needed.tcl`](build_needed.tcl), [`build_needed_pattern.tcl`](build_needed_pattern.tcl) | the two builds with changes when needed |
 | [`PROVENANCE.md`](PROVENANCE.md) | what was looked at |
 
 ## Checking it in a simulator
@@ -911,7 +1005,7 @@ All of it ran on the build server: the eight faults and 8 of the runs in sim 167
 decoder reads every block of the pattern's 16 release runs; the six bench runs of #249 pass too.
 `check.sh` also compares `fast_release_report.v` with what `design_report verilog release` writes.
 
-**The test build with blocks of changes** (2026-12-24, #250): `check_changes.sh` (Icarus Verilog and
+**Blocks of changes** (2026-12-24, #250): `check_changes.sh` (Icarus Verilog and
 cargo) runs `fast_tb.v` with `CHANGES = 1`, which has a reader of its own for the format and compares
 every sample with the inputs or the pattern, as for the release. 62 runs: every top the release offers
 with a signal that does not pack, a stalled link that recovers, the walking one, the test pattern and
@@ -921,6 +1015,35 @@ bit**: `changes_spy.v` writes down the packer's words clock by clock and `change
 again (5,423 blocks, 1,430 of them of changes). And the pattern's blocks, as they came over the link,
 go through the host's decoder. All 62 runs pass, and 7 copies with one fault each are found.
 `check_release.sh`, not changed, passes with the same testbench.
+
+**Changes when needed** (2026-12-26, #250): 25 runs more of `check_changes.sh`, with `PLAIN_FROM` from
+128 to 1,024 and a memory that counts as filled from 8 of the simulation's 32 blocks and as emptied
+under 2. The testbench keeps its own count of what the memory holds and compares in every clock when the
+link counts as behind; it checks that the packer is told within three of its clocks; and the
+reference, told the same with each word, must give every block bit for bit. In six runs, one for
+each width and fold, the link stops for the time of 48 blocks: the pattern's blocks come plain,
+then as changes, and plain again once the memory has emptied, no sample is dropped and the host's
+decoder reads every one. Two more runs have a design built with other levels and take them from the
+start.
+
+**The turns themselves** (`SWITCH = 1` in `fast_tb.v`): five runs of 48 captures each, on 1, 4, 8, 16
+and 32 channels, in which the link's word turns all the time, by the memory with levels of one block,
+and by force at any clock: every one to three clocks, every few dozen, or every block or two. Each
+capture is stopped at a random moment, two after the link took nothing until samples were dropped.
+Every sample is checked against the pattern, every block's number and first sample
+against the block before, the dropped samples against what the blocks say, and every block against the
+reference. A run counts only when the word turned both ways at a capture's second block, at its last,
+within a block and back, and between the stop and the end. Nothing is lost, repeated or moved in the
+240 captures and their 1,489 blocks (sim 331).
+
+Twelve copies with a fault in this rule are found, among them one level in place of two, a memory that
+is not calibrated counted as empty, a block that asks at its end instead of its beginning, levels of a
+start that are not taken, a word lost where the link's word turns, and a block that says a first sample
+one word late there. The runs were made on the build server, their blocks compared on the Mac with
+`changes_check` and `stream_check`. Of the runs of the builds that always send
+changes 47 were repeated and passed (sim 315), before the packer took its level from a start; five of
+them again after that. `trigger_noise` on one channel was not repeated: it takes longer than the 30
+minutes the server allows a run, and last passed on 2026-12-24.
 
 **The settings frames** (2026-12-23, #241): `check_settings.sh`, which needs no cargo, sends 3,000
 frames at random through the design's receiver into `fast_settings` (`settings_tb.v`), about half
@@ -1271,7 +1394,7 @@ the first seed. The report's version stays, since what the design offers is the 
 
 Hold slack at least +0.143 ns. Neither build has run on a device.
 
-2026-12-24, **the test build with blocks of changes** ("The test build with blocks of changes"), from
+2026-12-24, **blocks of changes** ("Blocks of changes"; before the report had interface 2), from
 one archive (`84e28d47...`); timing met on the first seed:
 
 | Build | Top | Setup slack (worst clock) | Word clock 125 MHz | Core 100 MHz | Link 120 MHz | LUTs | FFs | Block RAMs | Bitstream (`.bin`) SHA-256 |
@@ -1283,6 +1406,23 @@ Hold slack at least +0.197 ns. Against the release's builds (243, 244) that is 6
 registers and 1 block RAM more with the inputs, 469, 436 and 1 with the pattern. The word clock's
 worst path is in the packer with the inputs and in the divider with the pattern. Neither has run on a
 device.
+
+2026-12-26, **changes when needed**, with levels a start can name, and the builds that always send changes,
+with interface 2; from one archive (`7decd8e3...`), four seeds each, of which the suite keeps the best.
+**Every seed of every build met timing.** The usage is that after placement (LUTs of 17,536):
+
+| Build | Top | Setup slack of the four seeds (worst clock) | Best: word clock 125 MHz | Core 100 MHz | Link 120 MHz | LUTs | FFs | Bitstream (`.bin`) SHA-256 |
+|---|---|---|---|---|---|---|---|---|
+| 320 | `fast_needed_top` | +0.935, **+0.967**, +0.924, +0.952 ns | +1.428 ns | +0.979 ns | +0.967 ns | 8,233 (47 %) | 7,710 | `248dae7a...` |
+| 321 | `fast_needed_pattern_top` | +0.539, +0.836, **+0.837**, +0.806 ns | +0.837 ns | +1.196 ns | +1.175 ns | 8,563 (49 %) | 7,271 | `fe716465...` |
+| 322 | `fast_changes_top` | +0.801, +0.895, **+1.072**, +0.943 ns | +1.553 ns | +1.072 ns | +1.095 ns | 8,232 (47 %) | 7,605 | `ff8c7e48...` |
+| 323 | `fast_changes_pattern_top` | +0.734, +0.781, +0.756, **+0.862** ns | +0.862 ns | +0.900 ns | +1.105 ns | 8,392 (48 %) | 7,165 | `5c3ce39c...` |
+
+Hold slack at least +0.119 ns. Each takes 19.5 of the 48 block RAMs, as the release's build does. That one
+from the same day (312, four seeds, +0.914 to +0.989 ns) has 8,131 LUTs and 7,169 registers, so
+changes when needed cost 102 LUTs and 541 registers over it. Without the levels in the start (309 and
+310, earlier that day) it was 8,136 LUTs and 7,614 registers at +0.950 to +1.165 ns, so naming them costs about
+100 of each and no slack that matters. None of these builds has run on a device.
 
 ## On the bench
 
