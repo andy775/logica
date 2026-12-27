@@ -14,6 +14,8 @@ use crate::window::WinChannel;
 
 const SCL: usize = 0;
 const SDA: usize = 1;
+/// Transfers a packet's title names; one with more says how many more.
+const TITLES: usize = 100;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct I2cStats {
@@ -57,8 +59,10 @@ pub struct I2cMachine {
     last_byte_was_read: bool,
     last_addr_nack: bool,
     periods: Vec<u64>,
-    /// Titles of the current packet's transfers.
+    /// Titles of the current packet's first transfers ([`TITLES`]), and how many it has.
     titles: Vec<String>,
+    #[serde(default)]
+    transfers: u64,
     pending: Option<(u8, Sample)>,
     last_bit_rise: Option<Sample>,
     byte8_fall: Sample,
@@ -88,6 +92,7 @@ impl I2cMachine {
             last_addr_nack: false,
             periods: Vec::new(),
             titles: Vec::new(),
+            transfers: 0,
             pending: None,
             last_bit_rise: None,
             byte8_fall: 0,
@@ -129,10 +134,14 @@ impl I2cMachine {
             out.set_title(if self.titles.is_empty() {
                 "Transaction without an address".to_string()
             } else {
-                self.titles.join(", ")
+                let more = self.transfers - self.titles.len() as u64;
+                let more =
+                    if more > 0 { format!(" and {} more", format::int(more as f64)) } else { String::new() };
+                self.titles.join(", ") + &more
             });
         }
         self.titles.clear();
+        self.transfers = 0;
     }
 
     fn on_scl(&mut self, level: Level, at: Sample, out: &mut Out) {
@@ -184,11 +193,14 @@ impl I2cMachine {
                 if self.is_read { "Read from" } else { "Write to" },
                 hex(u64::from(addr), 2)
             );
-            self.titles.push(if ack {
-                self.segment.clone()
-            } else {
-                format!("{} (no answer)", self.segment)
-            });
+            self.transfers += 1;
+            if self.titles.len() < TITLES {
+                self.titles.push(if ack {
+                    self.segment.clone()
+                } else {
+                    format!("{} (no answer)", self.segment)
+                });
+            }
             let rw = if self.is_read { "R" } else { "W" };
             out.add(
                 NewFrame::new(

@@ -377,6 +377,18 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   rate), and ends the capture past the end limit as a stop does, with `limit` naming the resource
   and the reason. Defaults: warn at half the machine's memory and end at three quarters; warn
   below 10 GB free and end below 5 GB. `LOGICA_GUARD` overrides them.
+- **Decoded data has a limit of its own** (#403), so that no decoder ends the engine or costs the
+  capture: everything decoded, of all captures together, takes at most a quarter of the machine's
+  memory and at most 6 GB (`GuardConfig::decoded_end`; about 175 bytes a byte of an SPI bus). A
+  decoder or analog channel that reaches it stops there with a note that says why; what it decoded
+  stays, and the capture goes on. A packet that never ends (SPI
+  with a chip select held active, a JTAG shift that goes on) is given out in parts, so its bytes
+  appear while it runs and what a decoder keeps stays small (`crates/protocols/tests/endless.rs`
+  holds every decoder to that). As a last resort a decode stops before the edges it keeps of one
+  channel would pass 2^27. Frames,
+  packets and points are lists of pieces (`crates/protocols/src/pieces.rs`), and a decoder gets the
+  edges of a finished capture in batches too: the app's allocator refuses about 2 GB in one request
+  and ends the process, and a `Vec` asks for twice its size each time it is full.
 - **A ring capture** (`capture.start` with `keep: { seconds?, megabytes? }`, ADR 0018) keeps only
   its newest part: after the live decoders took in what arrived, the engine drops the oldest
   chunks beyond it, the frames and packets that began in them and the value-series pages no longer

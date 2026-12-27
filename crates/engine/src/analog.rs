@@ -11,8 +11,10 @@ use logica_core::analog::{Envelope, Scaling, ValueSeries};
 use logica_core::capture::CaptureState;
 use logica_core::store::CaptureStore;
 use logica_protocols::analog::{Source, SourceOutput, source};
-use logica_protocols::analyse::{Batching, LiveDecode, Sourcing, decode_store_from};
+use logica_protocols::analyse::{Halt, LiveDecode, Room, Sourcing};
 use logica_protocols::types::{DecodeResult, ProblemCode, Roles, SettingSpec, Settings};
+
+use crate::guard::{Allowance, VALUE};
 
 /// How a channel is drawn: the value held until the next point, or a line between points.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -112,7 +114,11 @@ impl Analog {
     /// Computes a channel over a capture as it is now: a finished capture whole, a running one up
     /// to its newest data and then live. One that reads a bus begins where its decoder does
     /// ([`crate::starts`]).
-    pub fn compute(config: AnalogConfig, c: &crate::state::Capture) -> Result<Self, String> {
+    pub fn compute(
+        config: AnalogConfig,
+        c: &crate::state::Capture,
+        allowance: &Allowance,
+    ) -> Result<Self, String> {
         let (store, meta) = (&c.store, &c.meta);
         let output = check(&config)?;
         let src = find_source(&config.source)?;
@@ -124,18 +130,24 @@ impl Analog {
             result: DecodeResult::default(),
             live: None,
         };
-        if meta.state == CaptureState::Capturing {
-            let mut live = LiveDecode::with(&d, store, meta, &a.config.roles, &a.config.settings)?;
-            live.advance(store, &mut a.result)?;
-            a.live = Some(live);
+        let (roles, settings, room) = (&a.config.roles, &a.config.settings, allowance.room(0));
+        let done = if meta.state == CaptureState::Capturing {
+            let mut live = LiveDecode::with(&d, store, meta, roles, settings)?;
+            let done = live.advance(store, &mut a.result, room);
+            done.map(|_| a.live = Some(live))
         } else {
-            let (roles, settings) = (&a.config.roles, &a.config.settings);
             let from = crate::cmd::protocol_for(&a.config.source)
                 .and_then(|p| crate::starts::for_source(c, p, roles, settings))
                 .unwrap_or(0);
-            a.result = decode_store_from(&d, store, meta, roles, settings, (from, Batching::Whole))?;
-        }
+            let live = LiveDecode::starting(&d, store, meta, roles, settings, from)?;
+            live.finish(store, store.sample_count(), &mut a.result, room)
+        };
         a.take_points();
+        match done {
+            Ok(()) => {}
+            Err(Halt::Failed(why)) => return Err(why),
+            Err(halt) => a.result.notes.push(allowance.stopped("Computing", &halt)),
+        }
         Ok(a)
     }
 
@@ -162,28 +174,40 @@ impl Analog {
         self.series.drop_before(first);
     }
 
+    /// Memory it takes.
+    pub fn bytes(&self) -> usize {
+        self.series.len() * VALUE + self.result.bytes() + self.live.as_ref().map_or(0, LiveDecode::bytes)
+    }
+
+    /// The room its result may fill beside the values it holds already.
+    fn room(&self, allowance: &Allowance) -> Room {
+        let live = self.live.as_ref().map_or(0, LiveDecode::bytes);
+        allowance.room(self.result.bytes() + live)
+    }
+
     /// Takes in what arrived since the last call. Returns whether anything changed.
-    pub fn advance_live(&mut self, store: &CaptureStore) -> bool {
+    pub fn advance_live(&mut self, store: &CaptureStore, allowance: &mut Allowance) -> bool {
+        let (held, room) = (self.bytes(), self.room(allowance));
         let Some(live) = self.live.as_mut() else { return false };
-        let changed = match live.advance(store, &mut self.result) {
-            Ok(changed) => changed,
-            Err(e) => {
-                self.live = None;
-                self.result.notes.push(format!("Live computing stopped: {e}"));
-                true
-            }
-        };
+        let changed = live.advance(store, &mut self.result, room).unwrap_or_else(|halt| {
+            self.live = None;
+            self.result.notes.push(allowance.stopped("Computing", &halt));
+            true
+        });
         self.take_points();
+        allowance.moved(held, self.bytes());
         changed
     }
 
     /// The capture ended at `end`: computes the rest. Returns whether anything changed.
-    pub fn finish_live(&mut self, store: &CaptureStore, end: Sample) -> bool {
+    pub fn finish_live(&mut self, store: &CaptureStore, end: Sample, allowance: &mut Allowance) -> bool {
+        let (held, room) = (self.bytes(), self.room(allowance));
         let Some(live) = self.live.take() else { return false };
-        if let Err(e) = live.finish(store, end, &mut self.result) {
-            self.result.notes.push(format!("Live computing stopped: {e}"));
+        if let Err(halt) = live.finish(store, end, &mut self.result, room) {
+            self.result.notes.push(allowance.stopped("Computing", &halt));
         }
         self.take_points();
+        allowance.moved(held, self.bytes());
         true
     }
 

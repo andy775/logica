@@ -187,8 +187,9 @@ pub(crate) fn open(e: &mut Engine, _: &Ctx, i: FileOpenIn) -> Result<Done, Comma
     }
     for (aid, cfg) in session.analog {
         e.reserve_id(&aid);
+        let made = e.capture(&id).map(|c| super::analog::computed(c, cfg, &e.allowance(c)))?;
         let c = e.capture_mut(&id)?;
-        match super::analog::computed(c, cfg) {
+        match made {
             Ok(a) => {
                 c.analog.insert(aid, a);
             }
@@ -198,7 +199,7 @@ pub(crate) fn open(e: &mut Engine, _: &Ctx, i: FileOpenIn) -> Result<Done, Comma
             }),
         }
     }
-    crate::math::refresh(e.capture_mut(&id)?);
+    e.refresh_math(&id);
     let c = e.capture_mut(&id)?;
     for m in session.markers {
         c.markers.insert(m.id.clone(), m);

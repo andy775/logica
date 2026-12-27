@@ -8,10 +8,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
-use logica_protocols::analyse::decoding_protocol;
-use logica_protocols::stack::{Below, StackSetup, StackedDecoder};
+use logica_protocols::analyse::{Halt, Room, decoding_protocol};
+use logica_protocols::pieces::Held;
+use logica_protocols::stack::{Below, StackSetup, StackedDecoder, feed};
 use logica_protocols::stream::collect_into;
-use logica_protocols::types::{DecodeResult, SettingSpec, Settings};
+use logica_protocols::types::{DecodeResult, Frame, SettingSpec, Settings};
 use logica_protocols::{Protocol, Registry};
 
 use crate::cmd::decoders::article;
@@ -124,8 +125,8 @@ pub fn options(
 /// A stacked decoder and how much of the decoder below it has read.
 pub struct LiveStack {
     decoder: Box<dyn StackedDecoder>,
-    frames: usize,
-    packets: usize,
+    /// Frames and packets read.
+    read: (usize, usize),
 }
 
 impl LiveStack {
@@ -150,37 +151,68 @@ impl LiveStack {
             ));
         }
         let setup = setup(p, &cfg.settings, b, below, sample_rate_hz);
-        Ok(LiveStack { decoder: p.stacked(&setup, None)?, frames: 0, packets: 0 })
+        Ok(LiveStack { decoder: p.stacked(&setup, None)?, read: (0, 0) })
     }
 
     /// The decoder below forgot `frames` and `packets` from its front (a ring capture).
     pub fn shift(&mut self, frames: usize, packets: usize) {
-        self.frames = self.frames.saturating_sub(frames);
-        self.packets = self.packets.saturating_sub(packets);
+        self.read = (self.read.0.saturating_sub(frames), self.read.1.saturating_sub(packets));
     }
 
-    /// Reads what `below` holds beyond what was read before and appends what the decoder
-    /// emitted to `into`. Returns whether anything was appended.
-    pub fn advance(&mut self, below: &DecodeResult, into: &mut DecodeResult) -> bool {
-        let frames = &below.frames[self.frames.min(below.frames.len())..];
-        let packets = &below.packets[self.packets.min(below.packets.len())..];
-        if frames.is_empty() && packets.is_empty() {
-            return false;
-        }
-        self.decoder.push(frames, packets);
-        self.frames = below.frames.len();
-        self.packets = below.packets.len();
+    /// Reads the packets `below` holds beyond what was read before and appends what the decoder
+    /// emitted to `into`, which takes no more memory than `room` allows. Returns whether anything
+    /// was appended.
+    pub fn advance(
+        &mut self,
+        below: &DecodeResult,
+        into: &mut DecodeResult,
+        room: Room,
+    ) -> Result<bool, Halt> {
         let before = (into.frames.len(), into.packets.len(), into.notes.len());
-        collect_into(into, self.decoder.drain());
-        (into.frames.len(), into.packets.len(), into.notes.len()) != before
+        let (decoder, mut full) = (&mut self.decoder, None);
+        feed(below, &mut self.read, |frames, packets| {
+            let mut left = room.bytes.saturating_sub(into.bytes());
+            decoder.limit(left);
+            // it reads a copy of the frames, and a packet can have any number of them
+            let mut cut = None;
+            let mut fit = frames.take_while(|f| {
+                let size = size_of::<Frame>() + f.held();
+                if size > left {
+                    cut = Some(f.start);
+                }
+                left = left.saturating_sub(size);
+                cut.is_none()
+            });
+            decoder.push(&mut fit, packets);
+            let o = decoder.drain();
+            full = o.full.or(cut);
+            collect_into(into, o);
+            full.is_none()
+        });
+        match full {
+            Some(at) => {
+                self.decoder.finish(at);
+                collect_into(into, self.decoder.drain());
+                Err(Halt::Full { at })
+            }
+            None => Ok((into.frames.len(), into.packets.len(), into.notes.len()) != before),
+        }
     }
 
     /// The decoder below is complete and the capture ends at `end`: reads the rest and lets the
     /// decoder emit what is pending.
-    pub fn finish(mut self, below: &DecodeResult, end: Sample, into: &mut DecodeResult) {
-        self.advance(below, into);
+    pub fn finish(
+        mut self,
+        below: &DecodeResult,
+        end: Sample,
+        into: &mut DecodeResult,
+        room: Room,
+    ) -> Result<(), Halt> {
+        self.advance(below, into, room)?;
+        self.decoder.limit(room.bytes.saturating_sub(into.bytes()));
         self.decoder.finish(end);
         collect_into(into, self.decoder.drain());
+        Ok(())
     }
 }
 
@@ -208,4 +240,56 @@ pub fn order(decoders: &BTreeMap<String, Decoder>) -> Vec<String> {
 /// The decoders that read `id`, directly.
 pub fn readers(decoders: &BTreeMap<String, Decoder>, id: &str) -> Vec<String> {
     decoders.iter().filter(|(_, d)| d.config.input.as_deref() == Some(id)).map(|(k, _)| k.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use logica_protocols::types::{FrameKind, Packet, PacketStream};
+
+    #[test]
+    fn a_packet_that_is_too_large_to_copy_is_read_as_far_as_it_fits() {
+        let registry = logica_protocols::registry();
+        let config = |protocol: &str, roles: &[(&str, u32)], input: Option<&str>| DecoderConfig {
+            protocol: protocol.into(),
+            roles: roles.iter().map(|&(k, ch)| (k.to_string(), Some(ch))).collect(),
+            settings: Settings::new(),
+            name: protocol.into(),
+            data_format: Default::default(),
+            packet_line: false,
+            input: input.map(Into::into),
+        };
+        let spi = config("spi", &[("clk", 0), ("cs", 1), ("mosi", 2)], None);
+        let flash = config("spi-flash", &[], Some("spi-1"));
+        // one read of a flash, with chip select active all the time
+        let mut below = DecodeResult::default();
+        for n in 0..10_000u64 {
+            below.frames.push(Frame {
+                start: n * 10,
+                end: n * 10 + 10,
+                lane: 2,
+                kind: FrameKind::Data,
+                value: Some(if n == 0 { 3.0 } else { 0.0 }),
+                label: "00".into(),
+                detail: None,
+                problems: Vec::new(),
+                packet: 0,
+                row: 0,
+            });
+        }
+        let mosi = PacketStream { label: "MOSI".into(), lane: 2, bytes: vec![3] };
+        let title = String::new();
+        below.packets.push(Packet { index: 0, start: 0, end: 100_000, title, streams: vec![mosi] });
+        let advance = |bytes: usize| {
+            let mut live = LiveStack::new(&registry, &flash, "spi-1", &spi, 1e6).unwrap();
+            let mut into = DecodeResult::default();
+            (live.advance(&below, &mut into, Room { bytes, ..Room::default() }), into)
+        };
+        let (end, whole) = advance(usize::MAX);
+        assert_eq!((end, whole.packets.len()), (Ok(true), 0), "the last packet is given out at the end");
+        let (end, part) = advance(below.frames.bytes() / 2);
+        let Err(Halt::Full { at }) = end else { panic!("{end:?}") };
+        assert!((49_000..=50_000).contains(&at), "{at}");
+        assert_eq!(part.packets.len(), 1);
+    }
 }

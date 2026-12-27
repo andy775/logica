@@ -18,6 +18,7 @@ pub mod i2c_eeprom;
 pub mod i2s;
 pub mod jtag;
 pub mod num;
+pub mod pieces;
 pub mod protocol;
 pub mod pulsecode;
 pub mod pwm;

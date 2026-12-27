@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
 
+use crate::pieces::{Held, Pieces, allocated};
+
 // ------------------------------------------------------------------ settings and roles
 
 /// A setting's value: a number, a choice (text) or a switch.
@@ -304,6 +306,16 @@ pub struct PacketStream {
     pub bytes: Vec<u8>,
 }
 
+impl Held for Frame {
+    fn held(&self) -> usize {
+        let messages: usize = self.problems.iter().map(|p| allocated(p.message.capacity())).sum();
+        allocated(self.label.capacity())
+            + self.detail.as_ref().map_or(0, |d| allocated(d.capacity()))
+            + allocated(self.problems.capacity() * size_of::<Problem>())
+            + messages
+    }
+}
+
 /// A group of frames (a UART line, an I2C transaction, a chip-select frame) with its bytes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -313,6 +325,16 @@ pub struct Packet {
     pub end: Sample,
     pub title: String,
     pub streams: Vec<PacketStream>,
+}
+
+impl Held for Packet {
+    fn held(&self) -> usize {
+        let streams: usize =
+            self.streams.iter().map(|s| allocated(s.label.capacity()) + allocated(s.bytes.capacity())).sum();
+        allocated(self.title.capacity())
+            + allocated(self.streams.capacity() * size_of::<PacketStream>())
+            + streams
+    }
 }
 
 impl Packet {
@@ -325,16 +347,26 @@ impl Packet {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct DecodeResult {
-    pub frames: Vec<Frame>,
-    pub packets: Vec<Packet>,
+    #[schemars(with = "Vec<Frame>")]
+    pub frames: Pieces<Frame>,
+    #[schemars(with = "Vec<Packet>")]
+    pub packets: Pieces<Packet>,
     pub problem_counts: BTreeMap<ProblemCode, u64>,
     pub notes: Vec<String>,
     /// Points of a virtual analog source (`docs/architecture.md`); empty for protocol decoders.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub points: Vec<logica_core::analog::Point>,
+    #[serde(default, skip_serializing_if = "Pieces::is_empty")]
+    #[schemars(with = "Vec<logica_core::analog::Point>")]
+    pub points: Pieces<logica_core::analog::Point>,
     /// Where a new decoder could start ([`crate::stream::StartPoint`]); not part of what is shown.
     #[serde(skip)]
     pub starts: Vec<crate::stream::StartPoint>,
+}
+
+impl DecodeResult {
+    /// Memory the frames, packets and points take. The other lists stay short.
+    pub fn bytes(&self) -> usize {
+        self.frames.bytes() + self.packets.bytes() + self.points.bytes()
+    }
 }
 
 // ------------------------------------------------------------------ detection
