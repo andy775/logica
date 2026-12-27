@@ -120,6 +120,8 @@ struct Layer {
     state: State,
     out: Out,
     lane: u32,
+    /// Where the bus decoder used up its memory.
+    full: Option<Sample>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -227,6 +229,7 @@ impl Layer {
     }
 
     fn take(&mut self, o: Output) {
+        self.full = self.full.or(o.full);
         for p in &o.packets {
             self.sample(p);
         }
@@ -255,7 +258,19 @@ impl StreamDecoder for Layer {
     }
 
     fn drain(&mut self) -> Output {
-        self.out.drain()
+        let mut o = self.out.drain();
+        // where the bus could not go on, there are no more samples either
+        o.full = o.full.or(self.full);
+        o
+    }
+
+    fn limit(&mut self, bytes: usize) {
+        self.base.limit(bytes);
+        self.out.limit(bytes);
+    }
+
+    fn waiting(&self) -> (usize, usize) {
+        self.base.waiting()
     }
 
     fn snapshot(&self) -> serde_json::Value {
@@ -392,12 +407,13 @@ impl Source for SerialAdc {
         let mut base_setup = setup.clone();
         base_setup.settings = SettingSpec::with_defaults(base.settings(), &setup.settings);
         let decoder = base.decoder(&base_setup, base_snap)?;
-        Ok(Box::new(Layer { bus: self.bus, field, base: decoder, state, out, lane }))
+        Ok(Box::new(Layer { bus: self.bus, field, base: decoder, state, out, lane, full: None }))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::pieces::Pieces;
     use logica_core::Level;
     use logica_core::analog::Point;
 
@@ -443,7 +459,7 @@ mod tests {
         (vec![ch(clk), ch(cs), ch(mosi), ch(miso)], end)
     }
 
-    fn values(points: &[Point]) -> Vec<Option<f64>> {
+    fn values(points: &Pieces<Point>) -> Vec<Option<f64>> {
         points.iter().map(|p| p.x).collect()
     }
 
@@ -469,7 +485,7 @@ mod tests {
         let want: Vec<Option<f64>> = codes.iter().map(|&c| Some(f64::from(c) / 4096.0)).collect();
         assert_eq!(values(&out.points), want);
         // each point at the start of its frame, in order
-        assert!(out.points.windows(2).all(|w| w[0].sample < w[1].sample));
+        assert!(out.points.iter().zip(out.points.iter().skip(1)).all(|(a, b)| a.sample < b.sample));
         assert_eq!(out.notes, vec!["4 samples from SPI transfers."]);
         assert_eq!(src.output(&SettingSpec::with_defaults(src.settings(), &s)).bits, Some(12));
     }

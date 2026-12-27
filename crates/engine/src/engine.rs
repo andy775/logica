@@ -23,7 +23,7 @@ use logica_protocols::protocol::Protocol;
 
 use crate::commands::spec;
 use crate::contract::{Actor, CommandError, ErrorCode, Event, HistoryEntry, Invocation, LimitStage, Undo};
-use crate::guard::{GuardConfig, Stage, Watch};
+use crate::guard::{Allowance, GuardConfig, Stage, Watch};
 use crate::live::Delivery;
 use crate::state::Capture;
 
@@ -367,6 +367,23 @@ impl Engine {
             return Err(self.missing(id));
         }
         Ok(self.captures.get_mut(id).expect("checked above"))
+    }
+
+    /// What decodes of `c` may take of the memory for everything decoded.
+    pub(crate) fn allowance(&self, c: &Capture) -> Allowance {
+        Allowance {
+            limit: self.cfg.guard.decoded_end,
+            taken: self.captures.values().map(crate::guard::decoded_bytes).sum(),
+            sample_rate_hz: c.meta.sample_rate_hz,
+        }
+    }
+
+    /// Computes the math channels of a capture again; returns their ids.
+    pub(crate) fn refresh_math(&mut self, capture: &str) -> Vec<String> {
+        let Some(mut allowance) = self.captures.get(capture).map(|c| self.allowance(c)) else {
+            return Vec::new();
+        };
+        self.captures.get_mut(capture).map(|c| crate::math::refresh(c, &mut allowance)).unwrap_or_default()
     }
 
     /// Marks the capture a command changed as unsaved. Views are not stored in files, and opening,
@@ -867,6 +884,7 @@ impl Engine {
 
     /// Advances the live decoders of `r`'s capture and reports its progress.
     fn live_update(&mut self, r: &mut Running) {
+        let Some(mut allowance) = self.captures.get(&r.capture).map(|c| self.allowance(c)) else { return };
         let Some(c) = self.captures.get_mut(&r.capture) else { return };
         let samples = c.store.sample_count();
         let mut updated = Vec::new();
@@ -874,16 +892,19 @@ impl Engine {
         for id in crate::stack::order(&c.decoders) {
             let Some(mut d) = c.decoders.remove(&id) else { continue };
             let below = d.config.input.as_ref().and_then(|i| c.decoders.get(i)).map(|b| &b.result);
-            if d.advance_live(&c.store, below) {
+            if d.advance_live(&c.store, below, &mut allowance) {
                 updated.push(id.clone());
             }
             c.decoders.insert(id, d);
         }
-        let mut analog: Vec<String> =
-            c.analog.iter_mut().filter_map(|(id, a)| a.advance_live(&c.store).then(|| id.clone())).collect();
+        let mut analog: Vec<String> = c
+            .analog
+            .iter_mut()
+            .filter_map(|(id, a)| a.advance_live(&c.store, &mut allowance).then(|| id.clone()))
+            .collect();
         // math channels follow their inputs
         if !analog.is_empty() {
-            for id in crate::math::refresh(c) {
+            for id in crate::math::refresh(c, &mut allowance) {
                 if !analog.contains(&id) {
                     analog.push(id);
                 }
@@ -967,7 +988,8 @@ impl Engine {
         failed: Option<String>,
         limit: Option<LimitReached>,
     ) {
-        let Some(c) = self.captures.get_mut(capture) else {
+        let allowance = self.captures.get(capture).map(|c| self.allowance(c));
+        let (Some(c), Some(mut allowance)) = (self.captures.get_mut(capture), allowance) else {
             // closed while capturing
             self.emit(Event::CaptureDone {
                 capture: capture.into(),
@@ -1036,7 +1058,7 @@ impl Engine {
             for id in crate::stack::order(&c.decoders) {
                 let Some(mut d) = c.decoders.remove(&id) else { continue };
                 let below = d.config.input.as_ref().and_then(|i| c.decoders.get(i)).map(|b| &b.result);
-                if d.finish_live(&c.store, end, below) {
+                if d.finish_live(&c.store, end, below, &mut allowance) {
                     updated.push(id.clone());
                 }
                 c.decoders.insert(id, d);
@@ -1044,9 +1066,9 @@ impl Engine {
             let mut analog: Vec<String> = c
                 .analog
                 .iter_mut()
-                .filter_map(|(id, a)| a.finish_live(&c.store, end).then(|| id.clone()))
+                .filter_map(|(id, a)| a.finish_live(&c.store, end, &mut allowance).then(|| id.clone()))
                 .collect();
-            for id in crate::math::refresh(c) {
+            for id in crate::math::refresh(c, &mut allowance) {
                 if !analog.contains(&id) {
                     analog.push(id);
                 }

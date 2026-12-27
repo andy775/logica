@@ -24,6 +24,7 @@ fn guard(memory: (u64, u64), disk: (u64, u64), free: &Arc<AtomicU64>) -> GuardCo
     GuardConfig {
         memory_warn: memory.0,
         memory_end: memory.1,
+        decoded_end: u64::MAX,
         disk_warn: disk.0,
         disk_end: disk.1,
         every: Duration::ZERO,

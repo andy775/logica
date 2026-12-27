@@ -114,6 +114,9 @@ fn pack_lsb_first(bits: &[bool]) -> Vec<u8> {
         .collect()
 }
 
+/// Bits of a shift in one frame. A longer one (loading an FPGA) has a frame for every so many.
+const PART_BITS: u64 = 4096;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Line {
     slot: usize,
@@ -154,7 +157,11 @@ pub struct JtagMachine {
     /// Rising TCK edges in a row with TMS high.
     ones_run: u64,
     shift_start: Sample,
+    /// Clocks of the whole shift.
     shift_clocks: u64,
+    /// Where the bits below begin: at the shift's start, or where the last part of a long one ended.
+    #[serde(default)]
+    part_start: Sample,
     shift_in: Vec<bool>,
     shift_out: Vec<bool>,
     pub stats: JtagStats,
@@ -176,6 +183,7 @@ impl JtagMachine {
             ones_run: 0,
             shift_start: 0,
             shift_clocks: 0,
+            part_start: 0,
             shift_in: Vec::new(),
             shift_out: Vec::new(),
             stats: JtagStats::default(),
@@ -185,7 +193,7 @@ impl JtagMachine {
     /// One TCK edge. Rising edges read TMS (and TDI and TDO in a shift state) and step the TAP.
     fn step(&mut self, ed: &mut Edges, out: &mut Out) -> Res<bool> {
         let k = self.next;
-        let Some(t) = ed.edge(0, k)? else { return Ok(false) };
+        let Some(t) = ed.await_edge(0, k)? else { return Ok(false) };
         let mut sampled = None;
         if ed.level_after(0, k).is_high() {
             let tms = ed.level_at(self.tms, t)?.is_high();
@@ -217,7 +225,10 @@ impl JtagMachine {
             self.stats.resets += 1;
         }
         let register = self.state.register();
-        if register.is_some() {
+        if let Some(reg) = register {
+            if self.shift_clocks > 0 && self.shift_clocks.is_multiple_of(PART_BITS) {
+                self.part(reg, t, true, out);
+            }
             self.shift_clocks += 1;
             self.shift_in.extend(tdi);
             self.shift_out.extend(tdo);
@@ -241,7 +252,7 @@ impl JtagMachine {
                 .row(1),
         );
         if next.register().is_some() {
-            self.shift_start = t;
+            (self.shift_start, self.part_start) = (t, t);
             self.shift_clocks = 0;
             self.shift_in.clear();
             self.shift_out.clear();
@@ -258,11 +269,24 @@ impl JtagMachine {
         }
         if reg == "IR" {
             self.stats.ir_shifts += 1;
-            if self.shift_out.first() == Some(&true) && self.shift_out.get(1) == Some(&false) {
+        }
+        self.part(reg, t, false, out);
+        let n = self.shift_clocks;
+        out.set_title(format!("Shift {reg} ({n} bit{})", format::s(n)));
+        out.close_packet(t);
+    }
+
+    /// Emits the bits read since the last part as one frame that ends at `t`. A shift has several
+    /// only when it is longer than [`PART_BITS`]; `more` says that it goes on.
+    fn part(&mut self, reg: &str, t: Sample, more: bool, out: &mut Out) {
+        let n = self.shift_clocks;
+        let before = n.saturating_sub(1) / PART_BITS * PART_BITS;
+        if before == 0 {
+            if reg == "IR" && self.shift_out.first() == Some(&true) && self.shift_out.get(1) == Some(&false) {
                 self.stats.ir_capture01 += 1;
             }
+            out.open_packet(self.shift_start, format!("Shift {reg}"));
         }
-        let n = self.shift_clocks;
         let (hex_in, hex_out) = (hex_lsb_first(&self.shift_in), hex_lsb_first(&self.shift_out));
         let mut label = vec![reg.to_string()];
         let mut values = Vec::new();
@@ -274,17 +298,18 @@ impl JtagMachine {
             label.push(format!("out {hex_out}"));
             values.push(format!("TDO 0x{hex_out}"));
         }
-        let mut detail = format!(
-            "{n} bit{} shifted into the {} register.",
-            format::s(n),
-            if reg == "IR" { "instruction" } else { "data" }
-        );
+        let register = if reg == "IR" { "instruction" } else { "data" };
+        let mut detail = if more || before > 0 {
+            let (from, to) = (format::int((before + 1) as f64), format::int(n as f64));
+            format!("Bits {from} to {to} of a long shift into the {register} register.")
+        } else {
+            format!("{n} bit{} shifted into the {register} register.", format::s(n))
+        };
         if !values.is_empty() {
             detail.push_str(&format!(" {} (least significant bit first)", values.join(", ")));
         }
-        out.open_packet(self.shift_start, format!("Shift {reg} ({n} bit{})", format::s(n)));
         out.add(
-            NewFrame::new(self.shift_start, t, self.data_lane, FrameKind::Data, label.join(" "))
+            NewFrame::new(self.part_start, t, self.data_lane, FrameKind::Data, label.join(" "))
                 .detail(detail),
         );
         if let Some(l) = &self.tdi {
@@ -297,7 +322,9 @@ impl JtagMachine {
                 out.byte("TDO", l.lane, b, t);
             }
         }
-        out.close_packet(t);
+        self.part_start = t;
+        self.shift_in.clear();
+        self.shift_out.clear();
     }
 }
 

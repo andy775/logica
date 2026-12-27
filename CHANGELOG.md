@@ -55,6 +55,14 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Fixed
 
+- **A decoder on a fast bus no longer ends the engine and loses the capture.** With SPI at 10 MHz on both data
+  lines that happened after some seconds, while capturing, on a finished capture and on opening a saved one.
+  Everything decoded together now takes at most a quarter of the computer's memory and at most 6 GB. A decoder
+  that reaches the limit stops and says so, what it decoded stays, and the capture goes on. SPI with a chip
+  select that is held active ended the engine too; its bytes now appear while the capture runs, as do those of a
+  long JTAG shift, in parts of 4,096 bits. The title of an I2C transaction names its first 100 transfers. Zoomed out, the
+  waveform over millions of decoded bytes is drawn in a fraction of the time. (#405)
+
 - **Samples a DLA dropped at the very end of a capture are reported.** A drop that reached the capture's
   end gave no warning, or was missing from the count, while the levels were held over it. A capture that
   ends with an error, such as an unplugged analyser, now also says what was dropped before that. Tested
