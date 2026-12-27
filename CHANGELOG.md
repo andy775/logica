@@ -11,7 +11,7 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 - **An analyser whose FPGA design is newer than this version of Logica says so,** and asks for an
   update of Logica. Before, it asked for a firmware update, which would not have helped. No such
-  design is released yet. Tested with a pretend analyser; not run on a device. (#NNN)
+  design is released yet. Tested with a pretend analyser; not run on a device. (#401)
 
 - **A live capture with Logica's firmware on the DLA uses less of the computer's processor.** Taking in
   a busy signal, with the USB reads and without storing it, needs 34 to 47 % less processor time. Measured on a
