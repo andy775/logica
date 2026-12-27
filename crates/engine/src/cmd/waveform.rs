@@ -2,6 +2,8 @@
 //! level-of-detail buckets (`docs/architecture.md`), so the answer's size follows the width in pixels, not the
 //! length of the range.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -158,6 +160,31 @@ fn columns(from: Sample, to: Sample, buckets: u32) -> (Sample, u64) {
     }
 }
 
+/// Stretches of frames or packets closer than a bucket, as (start, end, any problem), put together
+/// while they are read: there can be millions of them.
+#[derive(Default)]
+struct Stretches(Vec<(Sample, Sample, bool)>);
+
+impl Stretches {
+    fn add(&mut self, start: Sample, end: Sample, problem: bool, bucket: u64) {
+        match self.0.last_mut() {
+            Some(last) if (last.0..=last.1.saturating_add(bucket)).contains(&start) => {
+                last.1 = last.1.max(end);
+                last.2 |= problem;
+            }
+            _ => self.0.push((start, end, problem)),
+        }
+    }
+
+    /// In order, with those joined that came out of order.
+    fn joined(mut self, bucket: u64) -> Vec<(Sample, Sample, bool)> {
+        self.0.sort_unstable();
+        let mut all = Stretches::default();
+        self.0.into_iter().for_each(|(start, end, problem)| all.add(start, end, problem, bucket));
+        all.0
+    }
+}
+
 fn level_char(l: Level) -> char {
     if l == Level::High { '1' } else { '0' }
 }
@@ -222,15 +249,15 @@ pub(crate) fn get(e: &mut Engine, _: &Ctx, i: WaveformIn) -> Result<Done, Comman
     let mut decoders = Vec::new();
     if i.decoders.unwrap_or(true) {
         for (id, d) in &c.decoders {
-            let inside: Vec<&logica_protocols::types::Frame> =
-                d.result.frames.iter().filter(|f| f.row == 0 && f.end > from && f.start < to).collect();
+            let inside = || d.result.frames.iter().filter(|f| f.row == 0 && f.end > from && f.start < to);
             let lane = |l: u32| match d.lanes.first() {
                 Some(&first) if !d.lanes.contains(&l) => first,
                 _ => l,
             };
-            let (frames, spans) = if inside.len() as u64 <= u64::from(i.buckets) {
-                let frames = inside
-                    .iter()
+            // one more than there may be says that there are too many; there can be millions
+            let few = |n: usize| n as u64 <= u64::from(i.buckets);
+            let (frames, spans) = if few(inside().take(i.buckets as usize + 1).count()) {
+                let frames = inside()
                     .map(|f| WaveFrame {
                         start: f.start,
                         end: f.end,
@@ -244,21 +271,15 @@ pub(crate) fn get(e: &mut Engine, _: &Ctx, i: WaveformIn) -> Result<Done, Comman
                     .collect();
                 (Some(frames), None)
             } else {
-                let mut spans: Vec<(Sample, Sample, bool, u32)> = Vec::new();
-                let mut sorted = inside;
-                sorted.sort_by_key(|f| (lane(f.lane), f.start));
-                for f in sorted {
-                    let problem = !f.problems.is_empty();
+                let mut lanes: BTreeMap<u32, Stretches> = BTreeMap::new();
+                for f in inside() {
                     let l = lane(f.lane);
-                    match spans.last_mut() {
-                        Some(last) if last.3 == l && f.start <= last.1.saturating_add(bucket) => {
-                            last.1 = last.1.max(f.end);
-                            last.2 |= problem;
-                        }
-                        _ => spans.push((f.start, f.end, problem, l)),
-                    }
+                    lanes.entry(l).or_default().add(f.start, f.end, !f.problems.is_empty(), bucket);
                 }
-                (None, Some(spans))
+                let of = |(l, s): (u32, Stretches)| {
+                    s.joined(bucket).into_iter().map(move |(start, end, problem)| (start, end, problem, l))
+                };
+                (None, Some(lanes.into_iter().flat_map(of).collect()))
             };
             let (packets, packet_spans) = if d.config.packet_line {
                 let troubled: std::collections::BTreeSet<u64> = d
@@ -268,11 +289,9 @@ pub(crate) fn get(e: &mut Engine, _: &Ctx, i: WaveformIn) -> Result<Done, Comman
                     .filter(|f| !f.problems.is_empty() && f.end > from && f.start < to)
                     .map(|f| f.packet)
                     .collect();
-                let inside: Vec<&Packet> =
-                    d.result.packets.iter().filter(|p| p.end > from && p.start < to).collect();
-                if inside.len() as u64 <= u64::from(i.buckets) {
-                    let packets = inside
-                        .iter()
+                let inside = || d.result.packets.iter().filter(|p| p.end > from && p.start < to);
+                if few(inside().take(i.buckets as usize + 1).count()) {
+                    let packets = inside()
                         .map(|p| WavePacket {
                             start: p.start,
                             end: p.end,
@@ -282,18 +301,11 @@ pub(crate) fn get(e: &mut Engine, _: &Ctx, i: WaveformIn) -> Result<Done, Comman
                         .collect();
                     (Some(packets), None)
                 } else {
-                    let mut spans: Vec<(Sample, Sample, bool)> = Vec::new();
-                    for p in inside {
-                        let problem = troubled.contains(&p.index);
-                        match spans.last_mut() {
-                            Some(last) if p.start <= last.1.saturating_add(bucket) => {
-                                last.1 = last.1.max(p.end);
-                                last.2 |= problem;
-                            }
-                            _ => spans.push((p.start, p.end, problem)),
-                        }
+                    let mut spans = Stretches::default();
+                    for p in inside() {
+                        spans.add(p.start, p.end, troubled.contains(&p.index), bucket);
                     }
-                    (None, Some(spans))
+                    (None, Some(spans.joined(bucket)))
                 }
             } else {
                 (None, None)
@@ -335,5 +347,23 @@ mod tests {
             assert!(bucket >= asked && bucket <= asked + asked / 4 + level / 4, "{from}..{to}: {bucket}");
             assert!((to - first).div_ceil(bucket) <= u64::from(buckets), "{from}..{to}");
         }
+    }
+
+    #[test]
+    fn stretches_join_what_is_closer_than_a_bucket_in_any_order() {
+        let of = |list: &[(Sample, Sample, bool)]| {
+            let mut s = Stretches::default();
+            list.iter().for_each(|&(start, end, problem)| s.add(start, end, problem, 10));
+            s.joined(10)
+        };
+        assert_eq!(of(&[(0, 5, false), (15, 20, true), (31, 40, false)]), [(0, 20, true), (31, 40, false)]);
+        // a long one first, then one inside it, then one from before
+        assert_eq!(
+            of(&[(100, 200, false), (120, 130, true), (50, 60, false)]),
+            [(50, 60, false), (100, 200, true)]
+        );
+        // the one that closes the gap comes last
+        assert_eq!(of(&[(0, 10, false), (40, 50, false), (15, 35, false)]), [(0, 50, false)]);
+        assert_eq!(of(&[]), []);
     }
 }
