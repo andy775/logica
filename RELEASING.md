@@ -216,14 +216,18 @@ branch described in [Patch releases](#patch-releases).
      `## [Unreleased]`, which must not be empty;
    - a **draft** GitHub release `Logica X.Y.Z` with those notes, marked as a pre-release for an rc
      tag;
-   - the unsigned installers and update feeds from electron-builder: NSIS on Windows, AppImage on
-     Linux, dmg on macOS;
+   - the installers and update feeds from electron-builder: NSIS on Windows, AppImage on Linux, dmg
+     on macOS. None has a certificate. The macOS app has an ad hoc signature, which says that it is
+     whole but not who made it; the run fails when that signature is not valid
+     (`npm run check:mac -w apps/desktop`), because macOS then calls the app damaged;
    - the standalone command-line tool `logica-<version>-<os>-<arch>` (`.exe` on Windows) for
      Linux x64, Windows x64 and macOS arm64;
    - `SHA256SUMS` over every file of the release.
 7. **Publish.** Check the draft: every file is there, the notes read well. Add a short note that
-   the installers are unsigned (how to open them on Windows and macOS) and what was not tried
-   (for example macOS). Publish it. From then on installed copies on Windows and Linux are
+   the installers have no certificate, how to open them on Windows and macOS (the words of
+   [docs/user/install.md](docs/user/install.md)), and what was not tried (for example macOS). On a
+   Mac, download the disk image with a browser and open the app from it: only a browser's download
+   gets the mark that makes macOS check the signature. Publish it. From then on installed copies on Windows and Linux are
    offered the update.
 8. **Close.**
    - On a Windows and a Linux machine with the release candidate installed, the app offers the
