@@ -6,7 +6,9 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use super::*;
+use logica_core::io::MemFile;
 use logica_core::lacap::StoreTarget;
+use logica_core::store::CaptureStore;
 use logica_device::StoreSink;
 use logica_fnirsi_dla_protocol::packed::stream_pattern;
 
@@ -346,5 +348,109 @@ fn the_capture_store_holds_the_same_edges_from_bits_as_from_edges_across_a_chunk
             }
             assert_eq!(words.level_at(slot, 0).unwrap(), edges.level_at(slot, 0).unwrap());
         }
+    }
+}
+
+/// The capture store as a ring capture fills it: after every piece the oldest chunks go.
+struct Ring {
+    store: Option<CaptureStore>,
+    slots: usize,
+    keep: Sample,
+    bits: u64,
+    edges: u64,
+}
+
+impl BlockSink for Ring {
+    fn begin(&mut self, _: &[ChannelInfo], initial: &[Level], _: f64) -> Result<(), DeviceError> {
+        self.slots = initial.len();
+        self.store = Some(CaptureStore::new(initial, Arc::new(MemFile::new()), 16, 1 << 24));
+        Ok(())
+    }
+    fn block(&mut self, block: Block<'_>) -> Result<(), DeviceError> {
+        let store = self.store.as_mut().unwrap();
+        match block {
+            Block::Bits { slot, start, words, count } => {
+                self.bits += 1;
+                store.push_bits(slot, start, words, count).unwrap();
+            }
+            Block::Transitions { slot, edges } => {
+                self.edges += 1;
+                store.push_edges(slot, edges).unwrap();
+            }
+            Block::Advance { end } => {
+                (0..self.slots).for_each(|slot| store.extend(slot, end).unwrap());
+                store.drop_before(end.saturating_sub(self.keep));
+            }
+            Block::Packed { .. } => unreachable!("the DLA's intake sends none"),
+        }
+        Ok(())
+    }
+    fn note(&mut self, _: Note) {}
+    fn trigger(&mut self, _: Sample) {}
+}
+
+#[test]
+fn a_ring_capture_made_of_bits_loses_its_oldest_part_and_nothing_else() {
+    // the store drops whole chunks of 2^24 samples; a busy stretch lies across every chunk's end, so that
+    // bits are cut there, and samples the design dropped take the test quickly from one to the next
+    const CHUNK: Sample = 1 << 24;
+    const CHUNKS: Sample = 7;
+    const AROUND: Sample = 20_000;
+    for width in [Width::W16, Width::W32] {
+        let mut rng = Rng(u64::from(width.bits()));
+        let (mut encoder, mut blocks) = (Encoder::new(width), Vec::new());
+        let mut ring = Ring { store: None, slots: 0, keep: 2 * CHUNK, bits: 0, edges: 0 };
+        let lines: Vec<u32> = (0..width.bits()).collect();
+        let infos = lines.iter().map(|&line| info(line)).collect();
+        let mut intake =
+            Intake::new(width, StartRule::FromZero, Feeder::new(lines.clone(), infos, 1e6, 1 << 40));
+        // every change of the signal: the sample and the value from it on
+        let (mut truth, mut at) = (Vec::<(Sample, u32)>::new(), 0);
+        for chunk in 0..=CHUNKS {
+            let from = (chunk * CHUNK).saturating_sub(AROUND);
+            encoder.drop_samples(from - at, &mut |b| blocks.push(*b));
+            at = from;
+            let length = 2 * AROUND as usize + rng.next() as usize % 64;
+            let mut samples = varied(&mut rng, length, width.mask());
+            let middle = (chunk * CHUNK - from) as usize;
+            for sample in &mut samples[middle.saturating_sub(3_000)..middle + 3_000] {
+                *sample = rng.next() as u32 & width.mask();
+            }
+            for value in samples {
+                if truth.last().is_none_or(|&(_, last)| last != value) {
+                    truth.push((at, value));
+                }
+                encoder.push(value, &mut |b| blocks.push(*b));
+                at += 1;
+            }
+            for piece in blocks.chunks(5) {
+                intake.push(&piece.iter().flat_map(block_to_bytes).collect::<Vec<_>>(), &mut ring).unwrap();
+            }
+            blocks.clear();
+        }
+        let store = ring.store.as_ref().unwrap();
+        let (first, end) = (store.first_sample(), store.sample_count());
+        assert!(ring.bits > 1_000 && ring.edges > 0, "{width:?}: {} bits, {} edges", ring.bits, ring.edges);
+        assert_eq!(first, (CHUNKS - 2) * CHUNK, "{width:?}: the oldest chunks went");
+        assert!(end > CHUNKS * CHUNK, "{width:?}: {end}");
+        let mut in_the_oldest = 0;
+        for (slot, line) in lines.iter().enumerate() {
+            let high = |value: u32| value >> line & 1 != 0;
+            let before = truth.iter().take_while(|&&(at, _)| at <= first).last().unwrap().1;
+            assert_eq!(
+                store.level_at(slot, first).unwrap() == Level::High,
+                high(before),
+                "{width:?}, {line}"
+            );
+            let edges: Vec<Sample> = truth
+                .windows(2)
+                .filter(|pair| high(pair[0].1) != high(pair[1].1) && (first..end).contains(&pair[1].0))
+                .map(|pair| pair[1].0)
+                .collect();
+            in_the_oldest += edges.iter().filter(|&&at| at < first + AROUND).count();
+            assert!(store.edges_in(slot, first, end).unwrap() == edges, "{width:?}, line {line}");
+            assert!(store.level_at(slot, first - 1).is_err(), "{width:?}, line {line}: what went is refused");
+        }
+        assert!(in_the_oldest > 1_000, "{width:?}: {in_the_oldest} edges in the oldest chunk kept");
     }
 }
