@@ -428,6 +428,18 @@ pub fn run<R>(
     sink: &mut dyn BlockSink,
     drive: impl FnOnce(&Feed<'_>) -> R,
 ) -> (R, Outcome) {
+    run_with(Sequencer::with_start(width, rule), feeder, sink, drive)
+}
+
+/// [`run`] with the sequencer that decodes the blocks: for a design whose blocks need one that is
+/// told of them ([`Sequencer::reading_changes`]).
+pub fn run_with<R>(
+    sequencer: Sequencer,
+    feeder: Feeder,
+    sink: &mut dyn BlockSink,
+    drive: impl FnOnce(&Feed<'_>) -> R,
+) -> (R, Outcome) {
+    let width = sequencer.width();
     let shared = Shared::new();
     let shared = &shared;
     let mut feeder = feeder.awaiting_start();
@@ -435,7 +447,7 @@ pub fn run<R>(
     let (result, link) = std::thread::scope(|scope| {
         let (feeder, fired) = (&mut feeder, &mut fired);
         let started = spawn(scope, "dla-framing", move || framing(shared))
-            .and_then(|()| spawn(scope, "dla-decoding", move || decoding(shared, width, rule)))
+            .and_then(|()| spawn(scope, "dla-decoding", move || decoding(shared, sequencer)))
             .and_then(|()| spawn(scope, "dla-feeding", move || feeding(shared, width, feeder, fired, sink)));
         if let Err(error) = started {
             // the stages that did start end at once; the failure is the outcome's
@@ -485,9 +497,9 @@ fn framing(shared: &Shared) {
 }
 
 /// Stage 2: blocks to runs, but for plain blocks, which stay as they are.
-fn decoding(shared: &Shared, width: Width, rule: StartRule) {
+fn decoding(shared: &Shared, sequencer: Sequencer) {
     let _ends = Ends(shared);
-    let mut sequencer = Sequencer::with_start(width, rule).leaving_plain();
+    let mut sequencer = sequencer.leaving_plain();
     while let Some((mut frames, pieces)) = shared.frames.pop() {
         let mut decoded = shared.spare_decoded.take().unwrap_or_default();
         decoded.runs.clear();
@@ -790,7 +802,7 @@ mod tests {
         let mut feeder = feeder.awaiting_start();
         framing(&shared);
         assert_eq!(shared.frames.lock().items.len(), 1, "one step for all of them");
-        decoding(&shared, Width::W8, StartRule::FromZero);
+        decoding(&shared, Sequencer::with_start(Width::W8, StartRule::FromZero));
         feeding(&shared, Width::W8, &mut feeder, &mut false, &mut Nowhere);
         assert_eq!(feeder.samples(), 5_000);
         assert_eq!(shared.finished.load(Ordering::Acquire), given);

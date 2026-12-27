@@ -32,8 +32,8 @@ pub mod features;
 pub mod status;
 
 pub use features::{
-    Features, OutputCaps, SETTINGS_VERSION, SettingsCaps, TAG_OUTPUTS, TAG_SETTINGS, TAG_THRESHOLD,
-    TAG_TRIGGER, THRESHOLD_STEPS, ThresholdCaps, ThresholdLine, ThresholdSetting, TriggerCaps,
+    Features, OutputCaps, SETTINGS_VERSION, SettingsCaps, TAG_BLOCKS, TAG_OUTPUTS, TAG_SETTINGS,
+    TAG_THRESHOLD, TAG_TRIGGER, THRESHOLD_STEPS, ThresholdCaps, ThresholdLine, ThresholdSetting, TriggerCaps,
 };
 pub use status::{Status, StatusError, TriggerState};
 
@@ -210,7 +210,8 @@ pub struct Report {
     /// The rates offered, as tag 13 has them ([`Report::offers_rate`]); `None` when the design
     /// does not say.
     pub rates_offered: Option<u32>,
-    /// What the settings frames can set (tags 9 to 12).
+    /// What the settings frames can set (tags 9 to 12), the interface number (tag 14) and the blocks a
+    /// test design sends (tag 15).
     pub features: Features,
 }
 
@@ -331,6 +332,16 @@ pub fn fast_release(pattern: bool, calibrated: bool) -> Report {
     report
 }
 
+/// What the fast design's test builds with blocks of changes report (gateware/fast, "The test
+/// build with blocks of changes"; issue #250, never to be released): [`fast_release`] under
+/// another name, with the field that says it sends them.
+pub fn fast_changes(pattern: bool, calibrated: bool) -> Report {
+    let mut report = fast_release(pattern, calibrated);
+    report.name = if pattern { "fast changes pattern" } else { "fast changes test" }.to_string();
+    report.features.sends_changes = true;
+    report
+}
+
 /// A report from the checksummed words of its fields: for tests, and for the design's simulation
 /// to be compared with. `fields` are whole fields (a header word and its body, one after the
 /// other).
@@ -348,6 +359,17 @@ fn field(tag: u16, body: &[u32]) -> Vec<u32> {
 }
 
 impl Report {
+    /// Why this version of Logica cannot use the design, in words for the person: it is of a later
+    /// interface than [`INTERFACE`]. `None` when it can.
+    pub fn too_new(&self) -> Option<String> {
+        let interface = self.features.interface.unwrap_or(INTERFACE);
+        (interface > INTERFACE).then(|| {
+            format!(
+                "The analyser's FPGA design has interface {interface}, and this version of Logica knows them up to {INTERFACE}, so it cannot capture with it. Update Logica."
+            )
+        })
+    }
+
     /// The report as the words of a frame, the way the reference says a design builds it.
     /// `Err` for a report that could not be read back: no modes, a width that is not 4, 8, 16
     /// or 32, a name that is too long or holds a zero byte.
@@ -507,7 +529,7 @@ impl Report {
             }
             let body = &words[at + 1..at + 1 + length];
             at += 1 + length;
-            if (1..=TAG_OFFERED).contains(&tag) {
+            if (1..=TAG_BLOCKS).contains(&tag) {
                 // a tag that is known twice is a design that is wrong, not one that is newer
                 if seen & (1 << tag) != 0 {
                     return Err(ReportError::Malformed("a field is there twice"));
