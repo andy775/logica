@@ -54,7 +54,9 @@ pub struct QueueFlow {
     pub most: usize,
     /// The one that fills it found it full.
     pub full: Waits,
-    /// The one that empties it found it empty, between its first item and its last.
+    /// The one that empties it waited for items, between its first and its last: it found none, or
+    /// (the framing stage) fewer than it takes at once, which on a stream slower than the
+    /// computer is most of the time and no fault.
     pub empty: Waits,
 }
 
