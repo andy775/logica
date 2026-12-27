@@ -75,8 +75,7 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   FNIRSI's firmware. (#259, #381)
 
 - **With Logica's own DLA firmware, fast and busy signals on 16 and 32 channels take the computer
-  much less work,** so that captures of them should no longer fall behind and lose samples. Not yet
-  run on a device. (#410)
+  much less work,** so that captures of them should no longer fall behind and lose samples. (#410)
 
 - **The update dialog names the model of an analyser that waits in Logica's bootloader.** An
   analyser whose factory settings name no model gets no firmware, with the reason. (#291)
@@ -88,14 +87,12 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Fixed
 
-- **A capture keeps running and loses nothing while decoders, searches or the window are busy.**
-  Logica now takes in the analyser's data on its own, beside everything else. Before, drawing the
-  minimap, listing the devices or adding a decoder to a fast capture could cost samples; with 8 busy
-  channels at 250 MS/s a DLA lost 19 to 38 % of a 20 s capture. A decoder slower than the bus falls
-  behind and catches up afterwards; on a capture that keeps only its newest part it stops with a
-  note, and the part kept is decoded at the end. A computer or disk slower than the signal can still
-  lose samples. Columns of the overview, also in `waveform.get`, can begin a little before the range
-  asked for; `from` in the answer says where. (#398, #412)
+- **The window no longer costs samples of a fast capture by drawing its minimap or listing the
+  devices.** With 8 busy channels at 250 MS/s a DLA lost 19 to 38 % of a 20 s capture. A minimised
+  or hidden window now asks for nothing. One very long request while capturing, such as adding a
+  decoder on a very busy channel, can still cost samples (#396). Columns of the overview, also in
+  `waveform.get`, can begin a little before the range asked for; `from` in the answer says where.
+  (#398)
 
 - **A decoder on a fast bus no longer ends the engine and loses the capture.** With SPI at 10 MHz
   on both data lines that happened after some seconds. Everything decoded together now takes at most
@@ -105,8 +102,11 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   JTAG shift, in parts of 4,096 bits. The title of an I2C transaction names its first 100 transfers.
   Zoomed out, the waveform over millions of decoded bytes is drawn much faster. (#405)
 
-- **Stopping a capture answers at once, also when a decoder is far behind.** The capture can be
-  saved, closed or changed right away; its decoders go on and say so until they are done. (#414)
+- **The window no longer waits for its own questions about a long decode.** While a capture ran it
+  asked again and again whether an SPI or I2C decoder's data is that of a memory chip, and every
+  answer read all that was decoded: up to 27 s with SPI at 10 MHz. The answer now comes from the
+  first and the newest 2,500 transfers and says so. The window asks one question of a kind at a
+  time, and less often while a capture runs. (#421)
 
 - **Samples that a DLA with Logica's firmware dropped at the very end of a capture are reported.** Such a drop gave no warning,
   or was missing from the count. A capture that ends with an error, such as an unplugged analyser,
