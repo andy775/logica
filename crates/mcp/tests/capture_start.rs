@@ -25,6 +25,10 @@ struct Early {
 }
 
 impl Device for Early {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }

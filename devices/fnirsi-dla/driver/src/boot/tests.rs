@@ -54,6 +54,10 @@ impl Fake {
 }
 
 impl Link for &mut Fake {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
         self.sent.push(command.to_vec());
         let mut reply = [0; REPLY_BYTES];
@@ -909,6 +913,10 @@ struct Counting {
 }
 
 impl Transport for Counting {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn control_in(&mut self, _: ControlRequest, _: usize, _: Duration) -> Result<Vec<u8>, DeviceError> {
         Err(DeviceError::new("A stream has no control requests."))
     }
@@ -1045,6 +1053,10 @@ fn a_command_that_is_not_taken_starts_its_endpoint_again() {
 struct Untaken(Vec<u8>, u32);
 
 impl Transport for Untaken {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn control_in(&mut self, _: ControlRequest, _: usize, _: Duration) -> Result<Vec<u8>, DeviceError> {
         Err(DeviceError::new("No control requests."))
     }
@@ -1137,6 +1149,10 @@ struct Quiet {
 }
 
 impl Transport for Quiet {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn control_in(&mut self, _: ControlRequest, _: usize, _: Duration) -> Result<Vec<u8>, DeviceError> {
         Err(DeviceError::new("A stream has no control requests."))
     }

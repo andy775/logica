@@ -40,6 +40,9 @@ pub use update::{Held, Pair, Stage};
 
 /// How a command and its reply cross the USB link.
 pub trait Link {
+    /// Whether the analyser this link was opened to has left the bus ([`Transport::gone`]).
+    fn gone(&mut self) -> bool;
+
     /// Sends one command as a single bulk transfer.
     fn send(&mut self, command: &[u8]) -> Result<(), DeviceError>;
     /// The next reply, or `None` when none came within `timeout`.
@@ -402,6 +405,10 @@ impl<T: Transport> UsbLink<T> {
 }
 
 impl<T: Transport> Link for UsbLink<T> {
+    fn gone(&mut self) -> bool {
+        self.transport.gone()
+    }
+
     fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
         self.transport.submit_bulk_out(wire::COMMAND_ENDPOINT, command.to_vec())?;
         match self.reap_command(SEND_TIMEOUT)? {

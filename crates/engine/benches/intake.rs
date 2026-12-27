@@ -574,6 +574,10 @@ struct Replay {
 }
 
 impl Device for Replay {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }

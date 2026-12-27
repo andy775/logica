@@ -264,7 +264,8 @@ pub struct Engine {
     /// Captures that ended before their decoders had read them; every poll goes on with them.
     rests: Vec<Rest>,
     away: Away,
-    /// Devices disconnected because their driver panicked, with why; until connected again.
+    /// Devices disconnected because they were unplugged or their driver panicked, with why; until
+    /// connected again.
     pub(crate) lost: BTreeMap<String, String>,
     /// The person's "stop agent actions" switch (`docs/development/ui.md`): agents' capture and output commands
     /// are refused while it is on.
@@ -1122,6 +1123,20 @@ impl Engine {
                 d.device = Some(device);
                 // a capture that failed may have switched outputs off
                 crate::cmd::devices::read_outputs(d);
+            }
+        }
+        let mut result = result;
+        if let Err(why) = &mut result {
+            let gone = r.devices.iter().filter(|id| crate::cmd::devices::drop_gone(self, id)).count();
+            if gone > 0 {
+                *why = if r.begun {
+                    format!(
+                        "The analyser was unplugged. What was captured until then is kept. ({})",
+                        why.trim_end().trim_end_matches('.')
+                    )
+                } else {
+                    crate::cmd::devices::UNPLUGGED.into()
+                };
             }
         }
         if !r.begun {

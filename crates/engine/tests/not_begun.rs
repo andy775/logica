@@ -27,6 +27,10 @@ struct Slow {
 }
 
 impl Device for Slow {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }

@@ -21,6 +21,10 @@ struct OnlyEndpoint0 {
 }
 
 impl Transport for OnlyEndpoint0 {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn control_in(&mut self, req: ControlRequest, len: usize, _: Duration) -> Result<Vec<u8>, DeviceError> {
         let [value, index, length] =
             [req.value, req.index, u16::try_from(len).unwrap()].map(u16::to_le_bytes);

@@ -77,6 +77,10 @@ fn uart(n: u64) -> Vec<u64> {
 }
 
 impl Device for Fast {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }

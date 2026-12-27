@@ -1959,8 +1959,8 @@ capabilities: Capabilities
 capturing: boolean
 connected: boolean
 /**
- * Why the engine disconnected it by itself (its driver stopped unexpectedly), until it is
- * connected again. Its outputs are then not known to be off.
+ * Why the engine disconnected it by itself (it was unplugged, or its driver stopped
+ * unexpectedly), until it is connected again. Its outputs are then not known to be off.
  */
 disconnectedWhy?: (string | null)
 /**

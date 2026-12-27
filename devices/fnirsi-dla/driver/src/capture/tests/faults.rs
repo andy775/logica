@@ -82,6 +82,10 @@ impl Faulty {
 }
 
 impl Link for &mut Faulty {
+    fn gone(&mut self) -> bool {
+        self.gone
+    }
+
     fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
         if self.gone {
             return Err(unplugged());
@@ -580,6 +584,10 @@ struct Script {
 }
 
 impl Link for &mut Script {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
         self.sent.push(command.to_vec());
         Ok(())

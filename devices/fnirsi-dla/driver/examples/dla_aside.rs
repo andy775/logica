@@ -468,6 +468,10 @@ impl<T: Transport> Aside<T> {
 }
 
 impl<T: Transport> Transport for Aside<T> {
+    fn gone(&mut self) -> bool {
+        self.usb.gone()
+    }
+
     fn control_in(
         &mut self,
         request: ControlRequest,
@@ -768,6 +772,10 @@ mod tests {
     }
 
     impl Transport for Fake {
+        fn gone(&mut self) -> bool {
+            false
+        }
+
         fn control_in(&mut self, _: ControlRequest, _: usize, _: Duration) -> Result<Vec<u8>, DeviceError> {
             Ok(Vec::new())
         }
@@ -933,6 +941,10 @@ mod tests {
     }
 
     impl Transport for Watched {
+        fn gone(&mut self) -> bool {
+            false
+        }
+
         fn control_in(&mut self, a: ControlRequest, b: usize, c: Duration) -> Result<Vec<u8>, DeviceError> {
             self.sent();
             self.fake.control_in(a, b, c)

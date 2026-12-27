@@ -2009,9 +2009,10 @@ impl<L: Link + Send> Device for OurAnalyser<L> {
         let config =
             self.config.clone().ok_or_else(|| DeviceError::new("Configure the DLA before capturing."))?;
         let result = self.capture(&config, sink, stop);
-        // after an error nothing is left driving
+        // after an error nothing is left driving; one that is gone has no power and takes no command
+        let gone = result.is_err() && self.gone();
         match result {
-            Err(error) if self.outputs.as_ref().is_some_and(Outputs::may_be_on) => {
+            Err(error) if !gone && self.outputs.as_ref().is_some_and(Outputs::may_be_on) => {
                 Err(match self.outputs_off() {
                     Ok(()) => DeviceError::new(format!("{error} Every output was switched off.")),
                     Err(off) => DeviceError::new(format!("{error} {off}")),
@@ -2050,8 +2051,19 @@ impl<L: Link + Send> Device for OurAnalyser<L> {
         self.tell_keeper();
     }
 
+    fn gone(&mut self) -> bool {
+        lock(&self.firmware).gone()
+    }
+
     fn close(&mut self) {
         self.config = None;
+        if self.gone() {
+            if let Some(keeper) = &self.keeper {
+                // it would switch them off at its end
+                keeper.keep(false);
+            }
+            return;
+        }
         // what was not confirmed stays in `output_state`, which the engine reads and reports
         let _ = self.outputs_off();
     }

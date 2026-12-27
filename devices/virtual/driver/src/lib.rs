@@ -215,6 +215,11 @@ impl Inbox {
 }
 
 impl Device for VlaDevice {
+    /// Each capture makes a connection of its own, so this one never goes stale.
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
