@@ -108,7 +108,7 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 - **Stopping a capture answers at once, also when a decoder is far behind.** The capture can be
   saved, closed or changed right away; its decoders go on and say so until they are done. (#414)
 
-- **Samples a DLA dropped at the very end of a capture are reported.** Such a drop gave no warning,
+- **Samples that a DLA with Logica's firmware dropped at the very end of a capture are reported.** Such a drop gave no warning,
   or was missing from the count. A capture that ends with an error, such as an unplugged analyser,
   now also says what was dropped before that. (#415)
 
