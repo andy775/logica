@@ -143,6 +143,7 @@ Most of this has not happened or been tried on a device.
 | "Waits for firmware" | It is in the bootloader. Choose **Update firmware…** |
 | "Cannot capture yet", and it says to update Logica | The analyser's firmware is from after this version of Logica. Install the newest Logica; the analyser stays as it is |
 | "Needs a firmware update" | The FPGA design is silent or does not fit the firmware. Unplug and plug in first; if it stays, update the firmware |
+| "Cannot capture yet", and its FPGA design did not answer | Unplug it and plug it in again. The firmware needs no update |
 | "Cannot capture yet", on USB 2 | Use a USB 3 port and cable, then plug the analyser in again |
 | It does not answer after the computer slept | Unplug it and plug it in |
 | "The flash with the FPGA image (U38) reads as empty", or the update is refused for this | The flash sleeps. Unplug the analyser, plug it in again, and run the update again |
