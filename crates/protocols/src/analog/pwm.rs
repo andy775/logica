@@ -284,6 +284,7 @@ impl Source for PwmSource {
 
 #[cfg(test)]
 mod tests {
+    use crate::pieces::Pieces;
     use logica_core::analog::Point;
 
     use super::*;
@@ -305,7 +306,7 @@ mod tests {
         edges
     }
 
-    fn values(points: &[Point]) -> Vec<(Sample, Option<f64>)> {
+    fn values(points: &Pieces<Point>) -> Vec<(Sample, Option<f64>)> {
         points.iter().map(|p| (p.sample, p.x)).collect()
     }
 

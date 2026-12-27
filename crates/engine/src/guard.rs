@@ -3,6 +3,9 @@
 //! threshold it warns, once per capture and resource; past the second it ends the capture, keeping
 //! what arrived, with the limit and the reason in the capture's `limit`. Never an abort.
 //!
+//! What decoders and virtual analog channels hold has a limit of its own below those ([`Allowance`],
+//! issue #403): one that reaches it stops with its reason, and the capture goes on.
+//!
 //! Memory is what the engine counts it holds (the store's summaries and open chunks, the chunk
 //! cache, decoded frames and value series), not what the system reports for the process: a count
 //! is the same on every machine and in tests. The thresholds are constants below, set per engine in
@@ -15,7 +18,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use logica_core::capture::LimitResource;
-use logica_protocols::types::{DecodeResult, Frame, Packet};
+use logica_protocols::analyse::{Halt, Room};
+use logica_protocols::format::time;
 
 use crate::state::Capture;
 
@@ -27,14 +31,19 @@ pub const DISK_END_FREE: u64 = 5_000_000_000;
 pub const MEMORY_WARN_SHARE: (u64, u64) = (1, 2);
 /// End the capture when capture data takes this share of the machine's memory (three quarters).
 pub const MEMORY_END_SHARE: (u64, u64) = (3, 4);
+/// Everything decoded takes at most this share of the machine's memory (a quarter), so that decoders
+/// alone never get a capture ended.
+pub const DECODED_SHARE: (u64, u64) = (1, 4);
+/// And at most this much (6 GB), however much memory there is: about 34 million bytes of a bus.
+pub const DECODED_MOST: u64 = 6_000_000_000;
 /// What the guard assumes when the machine's memory cannot be read.
 const ASSUMED_MEMORY: u64 = 8 << 30;
 /// How often the guard looks while a capture runs.
 pub const CHECK_EVERY: Duration = Duration::from_secs(1);
 /// The rate behind "at this rate" is taken over this long.
 const RATE_WINDOW: Duration = Duration::from_secs(10);
-/// Bytes of text (label, detail) a decoded frame holds besides itself, as an estimate.
-const FRAME_TEXT: usize = 64;
+/// Bytes a value of a virtual analog channel takes.
+pub(crate) const VALUE: usize = 16;
 
 /// Reads the bytes free on the disk that holds a folder.
 pub type FreeSpace = Arc<dyn Fn(&Path) -> io::Result<u64> + Send + Sync>;
@@ -46,6 +55,8 @@ pub struct GuardConfig {
     pub memory_warn: u64,
     /// Bytes of capture data in memory at which it ends running captures.
     pub memory_end: u64,
+    /// Bytes everything decoded may take; a decoder that reaches it stops.
+    pub decoded_end: u64,
     /// Free bytes on the working folder's disk below which it warns.
     pub disk_warn: u64,
     /// Free bytes below which it ends running captures.
@@ -62,6 +73,7 @@ impl Default for GuardConfig {
         GuardConfig {
             memory_warn: share(MEMORY_WARN_SHARE),
             memory_end: share(MEMORY_END_SHARE),
+            decoded_end: share(DECODED_SHARE).min(DECODED_MOST),
             disk_warn: DISK_WARN_FREE,
             disk_end: DISK_END_FREE,
             every: CHECK_EVERY,
@@ -80,14 +92,15 @@ impl GuardConfig {
         g
     }
 
-    /// Sets thresholds from `memory-warn=…,memory-end=…,disk-warn=…,disk-end=…` (bytes; any of
-    /// them, in any order). Unknown keys and values that are not numbers are left out.
+    /// Sets thresholds from `memory-warn=…,memory-end=…,decoded-end=…,disk-warn=…,disk-end=…`
+    /// (bytes; any of them, in any order). Unknown keys and values that are not numbers are left out.
     pub fn apply(&mut self, spec: &str) {
         for (key, value) in spec.split(',').filter_map(|kv| kv.split_once('=')) {
             let Ok(n) = value.trim().parse::<u64>() else { continue };
             match key.trim() {
                 "memory-warn" => self.memory_warn = n,
                 "memory-end" => self.memory_end = n,
+                "decoded-end" => self.decoded_end = n,
                 "disk-warn" => self.disk_warn = n,
                 "disk-end" => self.disk_end = n,
                 _ => {}
@@ -159,20 +172,68 @@ impl Watch {
     }
 }
 
-/// Bytes a decode result holds, estimated from its lengths.
-fn result_bytes(r: &DecodeResult) -> usize {
-    r.frames.capacity() * std::mem::size_of::<Frame>()
-        + r.frames.len() * FRAME_TEXT
-        + r.packets.capacity() * std::mem::size_of::<Packet>()
-        + r.points.capacity() * std::mem::size_of::<logica_core::analog::Point>()
+/// The memory everything decoded of a capture takes: its decoders' results with the edges they
+/// keep, and its virtual analog channels.
+pub fn decoded_bytes(c: &Capture) -> u64 {
+    let decoders: usize = c.decoders.values().map(|d| d.bytes()).sum();
+    let analog: usize = c.analog.values().map(|a| a.bytes()).sum();
+    (decoders + analog) as u64
 }
 
-/// The memory the engine counts for one capture: its store outside and inside the cache, its
-/// decoders' results and its virtual analog channels (16 bytes a value).
+/// The memory the engine counts for one capture: its store outside and inside the cache, and
+/// everything decoded.
 pub fn accounted_bytes(c: &Capture) -> u64 {
-    let decoders: usize = c.decoders.values().map(|d| result_bytes(&d.result)).sum();
-    let analog: usize = c.analog.values().map(|a| a.series.len() * 16 + result_bytes(&a.result)).sum();
-    c.store.resident_bytes() + c.store.cache_stats().used as u64 + (decoders + analog) as u64
+    c.store.resident_bytes() + c.store.cache_stats().used as u64 + decoded_bytes(c)
+}
+
+/// What a decode of a capture may take of the memory for everything decoded.
+#[derive(Clone, Copy, Debug)]
+pub struct Allowance {
+    /// [`GuardConfig::decoded_end`].
+    pub limit: u64,
+    /// Taken by everything decoded of all captures.
+    pub taken: u64,
+    /// Of the capture, to say when a decode stopped.
+    pub sample_rate_hz: f64,
+}
+
+impl Allowance {
+    /// The same when `bytes` of what is taken are given back.
+    pub fn without(self, bytes: usize) -> Self {
+        Allowance { taken: self.taken.saturating_sub(bytes as u64), ..self }
+    }
+
+    /// Notes that a decode that held `before` bytes holds `now`.
+    pub fn moved(&mut self, before: usize, now: usize) {
+        self.taken = self.taken.saturating_sub(before as u64) + now as u64;
+    }
+
+    /// The room of a decode that holds `own` bytes of what is taken.
+    pub fn room(&self, own: usize) -> Room {
+        let left = self.limit.saturating_sub(self.without(own).taken);
+        Room { bytes: usize::try_from(left).unwrap_or(usize::MAX), ..Room::default() }
+    }
+
+    /// Why a decode stopped: `what` is "Decoding" or "Computing".
+    pub fn stopped(&self, what: &str, halt: &Halt) -> String {
+        let at = |s: &u64| time(*s as f64 / self.sample_rate_hz);
+        match halt {
+            Halt::Full { at: s } => format!(
+                "{what} stopped at {}: everything decoded together takes {} of memory, the most Logica lets \
+                 it take. What came before that is kept. To go further, remove a decoder or close a capture \
+                 you do not need, then add this one again.",
+                at(s),
+                size(self.limit)
+            ),
+            Halt::Endless { at: s } => format!(
+                "{what} stopped at {}: one packet went on for more than {} million edges without an end. \
+                 Check that each signal is on the right channel, chip select above all.",
+                at(s),
+                Room::default().edges / 1_000_000
+            ),
+            Halt::Failed(why) => format!("{what} stopped: {why}"),
+        }
+    }
 }
 
 /// Bytes as disks are sold (10^9 to the GB), in the unit that fits: "5.0 GB", "1.0 MB", "512 bytes".
@@ -252,6 +313,18 @@ mod tests {
     }
 
     #[test]
+    fn a_decode_gets_what_the_others_leave_and_says_why_it_stopped() {
+        let a = Allowance { limit: 1_000, taken: 900, sample_rate_hz: 1e6 };
+        assert_eq!((a.room(0).bytes, a.room(300).bytes, a.without(400).room(0).bytes), (100, 400, 500));
+        assert_eq!(Allowance { taken: 2_000, ..a }.room(0).bytes, 0);
+        let m = a.stopped("Decoding", &Halt::Full { at: 7_600_000 });
+        assert!(m.starts_with("Decoding stopped at 7.6 s: ") && m.contains("1.0 kB"), "{m}");
+        let m = a.stopped("Computing", &Halt::Endless { at: 1_000_000 });
+        assert!(m.starts_with("Computing stopped at 1 s: ") && m.contains("134 million edges"), "{m}");
+        assert_eq!(a.stopped("Decoding", &Halt::Failed("no file.".into())), "Decoding stopped: no file.");
+    }
+
+    #[test]
     fn the_rate_says_how_long_is_left() {
         let mut w = Watch::default();
         let t = Instant::now();
@@ -274,8 +347,9 @@ mod tests {
     fn thresholds_from_a_setting_and_words_for_people() {
         let mut g = GuardConfig::default();
         assert!(g.memory_warn < g.memory_end && g.disk_warn > g.disk_end);
-        g.apply("disk-warn=7, memory-end=9,bogus=1,disk-end=x");
-        assert_eq!((g.disk_warn, g.memory_end, g.disk_end), (7, 9, DISK_END_FREE));
+        assert!(g.decoded_end < g.memory_warn && g.decoded_end <= DECODED_MOST);
+        g.apply("disk-warn=7, memory-end=9,bogus=1,disk-end=x,decoded-end=5");
+        assert_eq!((g.disk_warn, g.memory_end, g.disk_end, g.decoded_end), (7, 9, DISK_END_FREE, 5));
         assert_eq!(duration(42.4), "42 s");
         assert_eq!(duration(4320.0), "1 h 12 min");
         assert_eq!(size(4_950_000_000), "5.0 GB");

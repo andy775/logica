@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
 use logica_core::analog::ValueSeries;
+use logica_protocols::analyse::Halt;
 use logica_protocols::types::{DecodeResult, Frame, FrameKind, ProblemCode, problem};
 
 use crate::analog::Analog;
+use crate::guard::{Allowance, VALUE};
 use crate::state::Capture;
 
 /// The source id of math channels.
@@ -164,7 +166,7 @@ pub fn cycle(c: &Capture, id: &str, expr: &Expr) -> Option<Vec<String>> {
 }
 
 /// The series of a math channel from its inputs as they are now.
-fn compute(c: &Capture, expr: &Expr) -> (ValueSeries, DecodeResult) {
+fn compute(c: &Capture, expr: &Expr, allowance: &Allowance) -> (ValueSeries, DecodeResult) {
     let mut series = ValueSeries::new();
     let mut result = DecodeResult::default();
     let ids: Vec<String> = expr.channels().into_iter().collect();
@@ -182,6 +184,7 @@ fn compute(c: &Capture, expr: &Expr) -> (ValueSeries, DecodeResult) {
     let mut current: Vec<Option<f64>> = vec![None; inputs.len()];
     let mut open: Option<(Sample, String)> = None;
     let mut values = 0u64;
+    let room = allowance.room(0).bytes;
     let problem_frame = |start: Sample, end: Sample, message: String, result: &mut DecodeResult| {
         *result.problem_counts.entry(ProblemCode::Protocol).or_default() += 1;
         result.frames.push(Frame {
@@ -205,6 +208,10 @@ fn compute(c: &Capture, expr: &Expr) -> (ValueSeries, DecodeResult) {
         }
         if let Some((start, message)) = open.take() {
             problem_frame(start, s, message, &mut result);
+        }
+        if series.len() * VALUE + result.bytes() >= room {
+            result.notes.push(allowance.stopped("Computing", &Halt::Full { at: s }));
+            break;
         }
         let lookup = |id: &str| ids.iter().position(|x| x == id).and_then(|k| current[k]);
         match expr.eval(&lookup) {
@@ -257,11 +264,12 @@ fn order(c: &Capture) -> Vec<String> {
 }
 
 /// Computes every math channel of `c` again from its inputs; returns their ids.
-pub fn refresh(c: &mut Capture) -> Vec<String> {
+pub fn refresh(c: &mut Capture, allowance: &mut Allowance) -> Vec<String> {
     let ids = order(c);
     for id in &ids {
         let Some(expr) = c.analog.get(id).and_then(|a| a.config.expression.clone()) else { continue };
-        let (series, mut result) = compute(c, &expr);
+        let held = c.analog[id].bytes();
+        let (series, mut result) = compute(c, &expr, &allowance.without(held));
         if cycle(c, id, &expr).is_some() {
             result.notes.push(
                 "The formula reads this channel itself, through other channels; change one of them.".into(),
@@ -270,6 +278,7 @@ pub fn refresh(c: &mut Capture) -> Vec<String> {
         if let Some(a) = c.analog.get_mut(id) {
             a.series = series;
             a.result = result;
+            allowance.moved(held, a.bytes());
         }
     }
     ids

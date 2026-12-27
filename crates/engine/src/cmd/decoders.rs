@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
 use logica_core::capture::CaptureState;
-use logica_protocols::analyse::{Batching, Decoding, LiveDecode, decode_store_from, decoding_protocol};
+use logica_protocols::analyse::{Decoding, Halt, LiveDecode, decoding_protocol};
 use logica_protocols::format::as_text;
 use logica_protocols::protocol::Symptom;
 use logica_protocols::types::{
@@ -64,42 +64,77 @@ pub(crate) fn run_decode(
 
 /// Decodes a capture as it is now: a finished capture whole; a capture still running up to its
 /// newest data, with a live decode that follows it from there. A stacked decoder reads the
-/// decode of the decoder below it instead of the capture.
+/// decode of the decoder below it instead of the capture. One that uses up the memory for decoded
+/// data ends there, with a note.
 fn decode_now(
     e: &Engine,
     capture: &str,
     cfg: &DecoderConfig,
 ) -> Result<(DecodeResult, Option<Live>), CommandError> {
+    decode_with(e, capture, cfg, begin(e, capture, cfg)?)
+}
+
+/// [`decode_now`] in place of what decoder `id` holds, which is given back first: both together
+/// could take twice the memory for decoded data. It is kept when the configuration does not fit.
+fn decode_instead(
+    e: &mut Engine,
+    capture: &str,
+    id: &str,
+    cfg: &DecoderConfig,
+) -> Result<(DecodeResult, Option<Live>), CommandError> {
+    let live = begin(e, capture, cfg)?;
+    if let Some(d) = e.capture_mut(capture)?.decoders.get_mut(id) {
+        (d.result, d.live) = (DecodeResult::default(), None);
+    }
+    decode_with(e, capture, cfg, live)
+}
+
+/// A decode that has read nothing yet. An error says what does not fit.
+fn begin(e: &Engine, capture: &str, cfg: &DecoderConfig) -> Result<Live, CommandError> {
     let c = e.capture(capture)?;
     let bad = |m: String| err(ErrorCode::InvalidInput, m);
-    let running = c.meta.state == logica_core::capture::CaptureState::Capturing;
-    let mut result = DecodeResult::default();
     if reads_decoder(&e.registry, cfg).map_err(bad)? {
         let input = cfg.input.as_deref().unwrap_or_default();
         let below = c.decoders.get(input).ok_or_else(|| {
             err(ErrorCode::NotFound, format!("There is no decoder \"{input}\" on this capture to read."))
         })?;
-        let mut live =
-            LiveStack::new(&e.registry, cfg, input, &below.config, c.meta.sample_rate_hz).map_err(bad)?;
-        live.advance(&below.result, &mut result);
-        if running {
-            return Ok((result, Some(Live::Stack(live))));
+        let live = LiveStack::new(&e.registry, cfg, input, &below.config, c.meta.sample_rate_hz);
+        return Ok(Live::Stack(live.map_err(bad)?));
+    }
+    // while it runs a decoder follows the capture from its start
+    let from = match c.meta.state {
+        CaptureState::Capturing => 0,
+        _ => start_of(e, c, cfg).map_or(0, |s| s.at),
+    };
+    decoding_protocol(&e.registry, &cfg.protocol)
+        .and_then(|p| LiveDecode::starting(&Decoding(p), &c.store, &c.meta, &cfg.roles, &cfg.settings, from))
+        .map(Live::Wires)
+        .map_err(bad)
+}
+
+fn decode_with(
+    e: &Engine,
+    capture: &str,
+    cfg: &DecoderConfig,
+    mut live: Live,
+) -> Result<(DecodeResult, Option<Live>), CommandError> {
+    let c = e.capture(capture)?;
+    let below = cfg.input.as_ref().and_then(|i| c.decoders.get(i)).map(|b| &b.result);
+    let allowance = e.allowance(c);
+    let (mut result, room) = (DecodeResult::default(), allowance.room(0));
+    let done = if c.meta.state == CaptureState::Capturing {
+        live.advance(&c.store, below, &mut result, room).map(|_| Some(live))
+    } else {
+        live.finish(&c.store, c.store.sample_count(), below, &mut result, room).map(|()| None)
+    };
+    match done {
+        Ok(live) => Ok((result, live)),
+        Err(Halt::Failed(m)) => Err(err(ErrorCode::InvalidInput, m)),
+        Err(halt) => {
+            result.notes.push(allowance.stopped("Decoding", &halt));
+            Ok((result, None))
         }
-        live.finish(&below.result, c.store.sample_count(), &mut result);
-        return Ok((result, None));
     }
-    if !running {
-        let (p, r, s) = (&cfg.protocol, &cfg.roles, &cfg.settings);
-        let from = start_of(e, c, cfg).map_or(0, |s| s.at);
-        return decoding_protocol(&e.registry, p)
-            .and_then(|p| decode_store_from(&Decoding(p), &c.store, &c.meta, r, s, (from, Batching::Whole)))
-            .map(|result| (result, None))
-            .map_err(bad);
-    }
-    let mut live = LiveDecode::new(&e.registry, &c.store, &c.meta, &cfg.protocol, &cfg.roles, &cfg.settings)
-        .map_err(bad)?;
-    live.advance(&c.store, &mut result).map_err(bad)?;
-    Ok((result, Some(Live::Wires(live))))
 }
 
 /// After a decoder changed: the decoders that read it decode again, and so on up the stack. They
@@ -112,7 +147,7 @@ fn follow_stack(e: &mut Engine, capture: &str, decoder_id: &str) {
     for id in readers(&c.decoders, decoder_id) {
         let Ok(c) = e.capture(capture) else { return };
         let cfg = c.decoders[&id].config.clone();
-        let (result, live) = decode_now(e, capture, &cfg).unwrap_or_else(|x| {
+        let (result, live) = decode_instead(e, capture, &id, &cfg).unwrap_or_else(|x| {
             let note = format!("{}{}", nothing_since(&name), x.message);
             (DecodeResult { notes: vec![note], ..DecodeResult::default() }, None)
         });
@@ -144,31 +179,33 @@ fn decode_again(e: &mut Engine, capture: &str, followed: &[String]) -> (Vec<Stri
     for id in &decoders {
         let Ok(c) = e.capture(capture) else { break };
         let cfg = c.decoders[id].config.clone();
-        let made = decode_now(e, capture, &cfg).map(|(result, _)| decoder(e, capture, cfg, result));
+        let was_live = c.decoders[id].live.is_some();
+        let made = decode_instead(e, capture, id, &cfg).map(|(result, _)| decoder(e, capture, cfg, result));
         let Some(d) = e.capture_mut(capture).ok().and_then(|c| c.decoders.get_mut(id)) else { break };
         match made {
             Ok(made) => *d = made,
             // one that decoded keeps what it had; one that no longer fits its input said so before
-            Err(x) if d.live.take().is_some() || followed.contains(id) => {
+            Err(x) if was_live || followed.contains(id) => {
+                d.live = None;
                 d.result.notes.push(kept_not_decoded(&x.message))
             }
             Err(_) => {}
         }
     }
-    if let Ok(c) = e.capture_mut(capture) {
-        for id in &analog {
-            let made = super::analog::computed(c, c.analog[id].config.clone());
-            let Some(a) = c.analog.get_mut(id) else { break };
-            match made {
-                Ok(made) => *a = made,
-                Err(why) => {
-                    a.live = None;
-                    a.result.notes.push(kept_not_decoded(&why));
-                }
+    for id in &analog {
+        let Ok(c) = e.capture(capture) else { break };
+        let was = &c.analog[id];
+        let made = super::analog::computed(c, was.config.clone(), &e.allowance(c).without(was.bytes()));
+        let Some(a) = e.capture_mut(capture).ok().and_then(|c| c.analog.get_mut(id)) else { break };
+        match made {
+            Ok(made) => *a = made,
+            Err(why) => {
+                a.live = None;
+                a.result.notes.push(kept_not_decoded(&why));
             }
         }
-        crate::math::refresh(c);
     }
+    e.refresh_math(capture);
     (decoders, analog)
 }
 
@@ -222,12 +259,13 @@ fn keep_starts(e: &mut Engine, capture: &str) -> Vec<String> {
     let list = c.decoders.iter().filter(|(_, d)| wires(d));
     let settings: Vec<(String, Settings)> =
         list.map(|(id, d)| (id.clone(), all_settings(e, &d.config))).collect();
+    let mut allowance = e.allowance(c);
     let Ok(c) = e.capture_mut(capture) else { return Vec::new() };
     let (first, end) = (c.store.first_sample(), c.store.sample_count());
     let (mut starts, mut followed) = (Vec::new(), Vec::new());
     for (id, settings) in settings {
         let Some(d) = c.decoders.get_mut(&id) else { continue };
-        d.finish_live(&c.store, end, None);
+        d.finish_live(&c.store, end, None, &mut allowance);
         let of = (d.config.protocol.as_str(), &d.config.roles, settings);
         starts.push(KeptStart::choose(of, &d.result.starts, first, end));
         followed.push(id);
@@ -284,7 +322,7 @@ pub(crate) fn follow_channel(e: &mut Engine, capture: &str, channel: u32) {
         let Ok(c) = e.capture(capture) else { return };
         let cfg = c.decoders[&id].config.clone();
         // it decoded before with the same settings, so it does again
-        let Ok((result, live)) = decode_now(e, capture, &cfg) else { continue };
+        let Ok((result, live)) = decode_instead(e, capture, &id, &cfg) else { continue };
         let mut d = decoder(e, capture, cfg, result);
         d.live = live;
         let Ok(c) = e.capture_mut(capture) else { return };
@@ -524,7 +562,7 @@ pub(crate) fn update(e: &mut Engine, _: &Ctx, i: DecoderUpdateIn) -> Result<Done
             .ok_or_else(|| err(ErrorCode::NotFound, "There is no such decoder."))?;
         (std::mem::take(&mut d.result), d.live.take())
     } else {
-        decode_now(e, &i.capture, &cfg)?
+        decode_instead(e, &i.capture, &i.decoder, &cfg)?
     };
     let after = result.problem_counts.clone();
     let mut d = decoder(e, &i.capture, cfg, result);
@@ -663,6 +701,24 @@ pub struct DecoderFramesOut {
     pub explanation: Option<Explanation>,
 }
 
+/// `limit` of the items from the one numbered `start` on, and in `total` how many there are; only
+/// the page is held.
+fn paged<'a, T>(
+    items: impl Iterator<Item = &'a T>,
+    start: usize,
+    limit: usize,
+    total: &mut usize,
+) -> Vec<&'a T> {
+    let mut page = Vec::new();
+    for item in items {
+        if *total >= start && page.len() < limit {
+            page.push(item);
+        }
+        *total += 1;
+    }
+    page
+}
+
 pub(crate) fn frames(e: &mut Engine, _: &Ctx, i: DecoderFramesIn) -> Result<Done, CommandError> {
     find(e, &i.capture, &i.decoder)?;
     let c = e.capture(&i.capture)?;
@@ -691,27 +747,18 @@ pub(crate) fn frames(e: &mut Engine, _: &Ctx, i: DecoderFramesIn) -> Result<Done
     if i.packets {
         let with_problems: std::collections::BTreeSet<u64> =
             r.frames.iter().filter(|f| !f.problems.is_empty()).map(|f| f.packet).collect();
-        let matching: Vec<&Packet> = r
-            .packets
-            .iter()
-            .filter(|p| {
-                p.end > from
-                    && p.start < to
-                    && (!i.problems || with_problems.contains(&p.index))
-                    && (has(&p.title) || has(&packet_text(p)))
-            })
-            .collect();
-        o.total = matching.len();
-        o.packets = matching
-            .iter()
-            .skip(start)
-            .take(limit)
-            .map(|p| PacketItem { packet: (*p).clone(), text: packet_text(p) })
-            .collect();
+        let matching = r.packets.iter().filter(|p| {
+            p.end > from
+                && p.start < to
+                && (!i.problems || with_problems.contains(&p.index))
+                && (has(&p.title) || has(&packet_text(p)))
+        });
+        let page = paged(matching, start, limit, &mut o.total);
+        o.packets =
+            page.into_iter().map(|p| PacketItem { packet: p.clone(), text: packet_text(p) }).collect();
     } else {
-        let matching: Vec<&Frame> = r.frames.iter().filter(|f| frame_ok(f)).collect();
-        o.total = matching.len();
-        o.frames = matching.iter().skip(start).take(limit).map(|f| (*f).clone()).collect();
+        let matching = r.frames.iter().filter(|f| frame_ok(f));
+        o.frames = paged(matching, start, limit, &mut o.total).into_iter().cloned().collect();
     }
     // a cursor far past the end (u64::MAX) must not overflow
     if start.saturating_add(limit) < o.total {

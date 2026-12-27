@@ -579,6 +579,7 @@ fn save_guard_ended_capture(path: &str) {
     let guard = GuardConfig {
         memory_warn: 1,
         memory_end: 2,
+        decoded_end: u64::MAX,
         disk_warn: 0,
         disk_end: 0,
         every: std::time::Duration::ZERO,

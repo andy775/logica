@@ -494,7 +494,7 @@ struct Wired {
 impl Wired {
     fn hand_on(&mut self) {
         let o = self.base.drain();
-        self.upper.push(&o.frames, &o.packets);
+        self.upper.push(&mut o.frames.iter(), &mut o.packets.iter());
     }
 }
 
@@ -510,6 +510,13 @@ impl StreamDecoder for Wired {
     }
     fn drain(&mut self) -> Output {
         self.upper.drain()
+    }
+    fn limit(&mut self, bytes: usize) {
+        self.base.limit(bytes);
+        self.upper.limit(bytes);
+    }
+    fn waiting(&self) -> (usize, usize) {
+        self.base.waiting()
     }
     fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({ "base": self.base.snapshot(), "upper": self.upper.snapshot() })

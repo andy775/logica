@@ -12,6 +12,7 @@ use logica_core::Sample;
 use crate::bytes::low_byte;
 use crate::format::{self, char_of, hex, hex2};
 use crate::num;
+use crate::pieces::Pieces;
 use crate::protocol::{Protocol, ProtocolInfo, symptoms};
 use crate::stack::{Layer, Recognised, StackSetup, StackedDecoder, decoder, read_all};
 use crate::stream::{NewFrame, Out};
@@ -269,7 +270,7 @@ struct Byte {
     value: u8,
 }
 
-fn bytes_on(frames: &[Frame], lane: u32) -> Vec<Byte> {
+fn bytes_on(frames: &Pieces<Frame>, lane: u32) -> Vec<Byte> {
     frames
         .iter()
         .filter(|f| f.kind == FrameKind::Data && f.lane == lane && f.row == 0)
@@ -414,7 +415,7 @@ impl SpiFlash {
 }
 
 impl Layer for SpiFlash {
-    fn transaction(&mut self, p: &Packet, frames: &[Frame], out: &mut Out) {
+    fn transaction(&mut self, p: &Packet, frames: &Pieces<Frame>, out: &mut Out) {
         let Some(mosi_lane) = p.stream("MOSI").map(|s| s.lane) else { return };
         let mosi = bytes_on(frames, mosi_lane);
         let Some(&first) = mosi.first() else { return };

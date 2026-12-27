@@ -116,12 +116,12 @@ impl I2sMachine {
     fn step(&mut self, ed: &mut Edges, out: &mut Out) -> Res<bool> {
         let sl = self.slots;
         if !self.opened {
-            let first = ed.edge(sl.sck, 0)?;
+            let first = ed.await_edge(sl.sck, 0)?;
             out.open_packet(first.unwrap_or(self.start), "Audio");
             self.opened = true;
             return Ok(true);
         }
-        let Some(t) = ed.edge(sl.sck, self.next)? else { return Ok(false) };
+        let Some(t) = ed.await_edge(sl.sck, self.next)? else { return Ok(false) };
         if ed.level_after(sl.sck, self.next) != Level::High {
             // falling edge: nothing is read on it
             self.next += 1;
@@ -495,7 +495,7 @@ mod tests {
         assert_eq!(r.frames[3].detail.as_deref(), Some("Left channel sample: 300"));
         assert_eq!(r.frames[5].value, Some(-32768.0));
         assert!(r.frames.iter().all(|f| f.kind == FrameKind::Sample && f.lane == 2 && f.start < f.end));
-        assert!(r.frames.windows(2).all(|w| w[0].end == w[1].start));
+        assert!(r.frames.iter().zip(r.frames.iter().skip(1)).all(|(a, b)| a.end == b.start));
         assert_eq!(r.packets.len(), 1);
         assert_eq!(r.packets[0].title, "Audio");
         assert_eq!(r.notes, ["9 samples decoded."]);
