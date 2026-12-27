@@ -211,7 +211,8 @@ command exists for agents and the command line too (ADR 0001).
   trigger and the markers, and the view as a window in it. The window is dragged, a click
   elsewhere centres the view there, a double click shows everything, and with the focus the
   arrow keys, Page Up and Down, Home and End move the view. While a capture runs it is drawn
-  again twice a second.
+  again twice a second. The engine's buckets can be longer than a column of it; a
+  bucket's transitions are then shared out over the columns it covers.
 - A virtual analog channel's row is made taller or shorter at its lower edge, by dragging it
   or with the arrow keys when it has the focus (40 to 800 pixels); the change is one command.
 - Groups made by hand: a channel's Group field in the inspector puts it under that name with the

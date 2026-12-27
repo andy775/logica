@@ -19,6 +19,72 @@ test('activity takes transitions per bucket where the edges are too many to list
   assert.ok(b[1] > 0.05);
 });
 
+/** What `activity` counted per column, from its logarithmic scale: `most` is the busiest column's. */
+const counted = (a, most) => a.map((v) => Math.expm1(v * Math.log1p(most)));
+const total = (a) => a.reduce((n, v) => n + v, 0);
+const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-6 * Math.max(1, b), `${a} is not ${b}`);
+
+test('activity shares a bucket out over the columns it covers, also when there are fewer buckets than columns', () => {
+  // a signal that is busy throughout has no empty column; the lengths of a capture as it grows at
+  // 250 MS/s, with buckets as the engine makes them for 1,384 columns
+  for (const seconds of [1.5, 2, 3, 12, 60]) {
+    const to = seconds * 250e6;
+    const long = Math.ceil(to / 1384);
+    const level = long >= 4 * 65536 ? 65536 : 256;
+    const bucket = Math.ceil(long / level) * level;
+    const counts = Array.from({ length: Math.ceil(to / bucket) }, (_, i) => Math.min(bucket, to - i * bucket) / 10);
+    assert.ok(counts.length < 1384);
+    const a = activity([{ counts }], 0, to, bucket, 1384);
+    assert.ok(Math.min(...a) > 0.999, `an emptier column at ${seconds} s`);
+  }
+  // two buckets on three columns: the middle one has half of each
+  assert.deepEqual(activity([{ counts: [30, 30] }], 0, 600, 300, 3), [1, 1, 1]);
+});
+
+test('activity keeps the number of transitions, with fewer buckets than columns, as many and more', () => {
+  const counts = [5, 0, 7, 100, 3, 0, 1];
+  // the last bucket is cut short by the end of the capture, at 650 samples
+  for (const columns of [1, 2, 5, 10, 13, 65]) {
+    const shares = new Array(columns).fill(0);
+    counts.forEach((c, i) => {
+      const [from, to] = [i * 100, Math.min(650, (i + 1) * 100)];
+      for (let s = from; s < to; s++) shares[Math.floor((s * columns) / 650)] += c / (to - from);
+    });
+    const got = counted(activity([{ counts }], 0, 650, 100, columns), Math.max(...shares));
+    got.forEach((v, i) => near(v, shares[i]));
+    near(total(got), 116);
+  }
+  // as many as there are columns: each bucket is its column
+  const same = counted(activity([{ counts }], 0, 700, 100, 7), 100);
+  same.forEach((v, i) => near(v, counts[i]));
+});
+
+test('activity takes one bucket for the whole strip', () => {
+  assert.deepEqual(activity([{ counts: [9] }], 0, 1000, 1000, 4), [1, 1, 1, 1]);
+  assert.deepEqual(activity([{ counts: [9] }], 0, 1000, 4096, 4), [1, 1, 1, 1]);
+});
+
+test('activity puts a short busy stretch where it is, and nothing beside it', () => {
+  // 1,000 buckets on 1,384 columns, busy in the one from 400,000 to 401,000 only
+  const counts = Array.from({ length: 1000 }, (_, i) => (i === 400 ? 50 : 0));
+  const a = activity([{ counts }], 0, 1e6, 1000, 1384);
+  const busy = a.flatMap((v, i) => (v > 0 ? [i] : []));
+  assert.deepEqual(busy, [553, 554]);
+  assert.equal(Math.max(...a), 1);
+  // bucket and column ends that meet leave the neighbours at exactly nothing
+  const b = activity([{ counts: [0, 0, 0, 1, 0, 0, 0] }], 0, 700, 100, 49);
+  assert.deepEqual(b.flatMap((v, i) => (v > 0 ? [i] : [])), [21, 22, 23, 24, 25, 26, 27]);
+});
+
+test('activity counts from where the answer begins, as after the start of a capture was cut', () => {
+  const counts = [0, 8, 0, 4];
+  const cut = 3 * 65536;
+  assert.deepEqual(activity([{ counts }], cut, cut + 4000, 1000, 6), activity([{ counts }], 0, 4000, 1000, 6));
+  // edges of a quiet channel and buckets of a busy one land in the same columns
+  const both = activity([{ edges: [cut + 1500] }, { counts }], cut, cut + 4000, 1000, 4);
+  assert.deepEqual(both.map((v) => v > 0), [false, true, false, true]);
+});
+
 test('activity of nothing is nothing', () => {
   assert.deepEqual(activity([], 0, 1000, 1, 3), [0, 0, 0]);
   assert.deepEqual(activity([{ edges: [1] }], 0, 0, 1, 3), [0, 0, 0]);
