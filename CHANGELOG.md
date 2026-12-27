@@ -57,6 +57,12 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   long JTAG shift, in parts of 4,096 bits. The title of an I2C transaction names its first 100 transfers. Zoomed out, the
   waveform over millions of decoded bytes is drawn in a fraction of the time. (#405)
 
+- **The window no longer waits for its own questions about a long decode.** While a capture ran it asked
+  again and again whether an SPI or I2C decoder's data is that of a memory chip, and every answer read all that
+  was decoded: up to 27 s with SPI at 10 MHz. The answer now comes from the first and the newest 2,500
+  transfers and says so, and a page of the decoded table no longer goes through all frames. The window asks one
+  question of a kind at a time, and less often while a capture runs. (#421)
+
 - **Samples a DLA dropped at the very end of a capture are reported.** A drop that reached the capture's
   end gave no warning, or was missing from the count, while the levels were held over it. A capture that
   ends with an error, such as an unplugged analyser, now also says what was dropped before that. Tested
