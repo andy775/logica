@@ -365,7 +365,8 @@ with words that say what is wrong.
 - **Tag 14 (interface number)**, one word, added 2026-12-24 (#240): changes when an older
   firmware or host could not use the design. A report without it is of interface 1, the only one
   there is, so no design sends it yet. Our firmware says in its description when the number is not
-  its own.
+  its own; the driver then asks the design itself, and says to update Logica when the number is
+  later than the one it knows (#250).
 - **Tag 13 (rates offered)**, added 2026-12-23 (#241) for the fast design's release builds
   (`gateware/fast`, "The release build"): of the rates the widths allow, only those whose bit is
   set are to be offered. Those builds set all 15, so the rates the stock analyser lacks, such as

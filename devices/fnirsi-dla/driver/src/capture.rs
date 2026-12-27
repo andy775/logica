@@ -1776,6 +1776,10 @@ impl<L: Link + Send> Device for OurAnalyser<L> {
     }
 
     fn configure(&mut self, config: &CaptureConfig) -> Result<(), DeviceError> {
+        // firmware that says what it finds has the list refuse it already
+        if let Some(why) = self.report.as_ref().and_then(Report::too_new) {
+            return Err(DeviceError::new(why));
+        }
         self.capabilities.check(config)?;
         if config.mode != CaptureMode::Stream {
             return Err(DeviceError::new("Logica's capture design streams; choose Stream."));
