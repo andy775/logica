@@ -49,6 +49,9 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Fixed
 
+- **Adding a decoder to a running capture no longer freezes the window.** On a busy bus it took as long as decoding
+  everything captured so far. Now it appears at once, catches up by itself and shows how far it is. (#414)
+
 - **Stopping a capture answers at once, also when a decoder is far behind.** Before, the window waited until
   everything was decoded. Now the capture can be saved, closed or changed right away, its decoders go on, and
   they say so until they are done. (#414)

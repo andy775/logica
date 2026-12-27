@@ -2464,6 +2464,15 @@
         "config": {
           "$ref": "#/$defs/DecoderConfig"
         },
+        "decodedTo": {
+          "description": "While `decoding`: everything before this sample has been read. Absent for a stacked decoder,\nwhich is as far as the one it reads.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "decoding": {
           "description": "More is still to come: the capture runs, or it ended and is still being decoded.",
           "type": "boolean"

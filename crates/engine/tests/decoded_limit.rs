@@ -180,7 +180,9 @@ fn record(e: &mut Engine, bus: &BusDriver, transfers: u64) {
 /// Ends the bus; the capture ends with it.
 fn end(e: &mut Engine, bus: &BusDriver) -> Value {
     bus.end.store(true, Ordering::SeqCst);
-    until(e, |c| c["state"] != "capturing")
+    until(e, |c| c["state"] != "capturing");
+    // its decoders may still have some of it to read
+    until(e, |c| c["decoders"].as_array().unwrap().iter().all(|d| d.get("decoding").is_none()))
 }
 
 fn until(e: &mut Engine, done: impl Fn(&Value) -> bool) -> Value {

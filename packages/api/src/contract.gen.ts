@@ -1666,6 +1666,11 @@ export interface DecoderSummary {
 channels: number[]
 config: DecoderConfig
 /**
+ * While `decoding`: everything before this sample has been read. Absent for a stacked decoder,
+ * which is as far as the one it reads.
+ */
+decodedTo?: (number | null)
+/**
  * More is still to come: the capture runs, or it ended and is still being decoded.
  */
 decoding?: boolean

@@ -359,6 +359,8 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   drawn, measured and decoded while it grows. A command sees the capture as it was when it began.
 - **Live decoders run in the poll**, 25 ms at a time so that commands get their turn. Decoders slower than
   the capture fall behind it without costing samples and read what they missed back from the store.
+  One added while the capture runs starts at its beginning: `decoder.add` answers after a tenth of a second
+  with what is decoded by then, and each decoder goes on from where it is (`decodedTo`).
   In a ring capture they hold back the part they have yet to read, up to as much again as is kept. Further behind they stop with a note, and
   the part kept is decoded when the capture ends.
 - When the capture ends the engine gets the store back and finishes it. `capture.stop` gives the decoders
