@@ -549,7 +549,8 @@ pub struct ProblemChange {
 #[serde(rename_all = "camelCase")]
 pub struct DecoderUpdateOut {
     pub decoder: DecoderSummary,
-    /// How the problem counts changed.
+    /// How the problem counts changed. Empty while the decoder is still `decoding`: its problems are
+    /// not all counted yet.
     pub problem_changes: Vec<ProblemChange>,
 }
 
@@ -606,7 +607,7 @@ pub(crate) fn update(e: &mut Engine, _: &Ctx, i: DecoderUpdateIn) -> Result<Done
     } else {
         decode_instead(e, &i.capture, &i.decoder, &cfg)?
     };
-    let after = result.problem_counts.clone();
+    let after = if live.is_some() { before.clone() } else { result.problem_counts.clone() };
     let mut d = decoder(e, &i.capture, cfg, result);
     d.live = live;
     let c = e.capture_mut(&i.capture)?;
