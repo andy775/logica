@@ -2,6 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CAPTURING_MS, SETTLE_MS, askIn, stacksKey, stacksSet, suggested } from '../src/renderer/src/stackoptions.ts';
+import { growing } from '../src/renderer/src/relevance.ts';
 
 const dec = (id, extra = {}, config = {}) => ({ id, frames: 80, packets: 4, ...extra, config: { protocol: 'i2c', roles: { scl: 1, sda: 2 }, settings: {}, ...config } });
 const option = (protocol, found, decoder = null) => ({ protocol, name: protocol, found, because: '', settings: {}, decoder });
@@ -48,4 +49,10 @@ test('while a capture runs the engine is asked seldom, and at once for a new or 
   // the person does not wait for what they changed themselves
   assert.equal(askIn(undefined, 'a', set, true, 10_001), 0);
   assert.equal(askIn(known, 'b', stacksSet(dec('i2c-1', {}, { settings: { addressBits: 10 } })), true, 10_001), 0);
+});
+
+test('what is decoded grows while the capture runs, and after it until its decoders have read all of it', () => {
+  assert.equal(growing('capturing', []), true);
+  assert.equal(growing('complete', [{}, { decoding: true }]), true);
+  assert.equal(growing('complete', [{ decoding: false }, undefined]), false);
 });

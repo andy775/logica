@@ -109,6 +109,13 @@ fn write_csv(
 pub(crate) fn export(e: &mut Engine, _: &Ctx, i: AnalogExportIn) -> Result<Done, CommandError> {
     let c = e.capture(&i.capture)?;
     let ids: Vec<String> = i.analogs.clone().unwrap_or_else(|| c.analog.keys().cloned().collect());
+    if c.meta.state != logica_core::capture::CaptureState::Capturing && c.is_decoding() {
+        return Err(err(
+            ErrorCode::Busy,
+            "This capture ended a moment ago and is still being decoded, so values would be missing. Try \
+             again when session.get no longer says `decoding` or `live` for it.",
+        ));
+    }
     if ids.is_empty() {
         return Err(err(
             ErrorCode::InvalidInput,

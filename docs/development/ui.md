@@ -175,7 +175,8 @@ command exists for agents and the command line too (ADR 0001).
   by) and has only protocols that read channels. A stacked decoder (ADR 0015) is added from the
   decoder it reads: that decoder's inspector has "Decoders on this one" with the stacked
   protocols that fit it, the one its data reads as chosen already, and the reason it was found
-  or not (`decoder.stacks`, asked one at a time and while a capture runs every 5 s at most);
+  or not (`decoder.stacks`, asked one at a time, and every 5 s at most while a capture runs or
+  is still being decoded);
   the Decoders panel lists the found ones under "Found in what is
   decoded". Nothing is added until the person presses Add. A stacked decoder's inspector has
   "Reads" with a link to that decoder where the channels are; a decoder that is read names its

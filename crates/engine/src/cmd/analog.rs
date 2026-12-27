@@ -226,8 +226,7 @@ fn take_decoder(e: &Engine, cfg: &mut AnalogConfig, d: &crate::state::DecoderCon
     }
 }
 
-/// A channel over the whole of a finished capture whose decoders are there: from a file opened, or
-/// a ring capture that ended. A math channel is empty until the channels it reads are there too
+/// A channel over the whole of a finished capture whose decoders are there. A math channel is empty until the channels it reads are there too
 /// (`math::refresh`).
 pub(crate) fn computed(
     c: &crate::state::Capture,
@@ -237,12 +236,23 @@ pub(crate) fn computed(
     if cfg.source == MATH {
         return Analog::empty(cfg);
     }
-    let mut a = Analog::compute(cfg, c, allowance)?;
-    // its decoder was removed: it says so, as it did
+    Analog::compute(cfg, c, allowance).map(|a| says_removed(a, c))
+}
+
+/// [`computed`] that has read nothing yet and follows the capture as its decoders do.
+pub(crate) fn begun(c: &crate::state::Capture, cfg: AnalogConfig) -> Result<Analog, String> {
+    if cfg.source == MATH {
+        return Analog::empty(cfg);
+    }
+    Analog::begin(cfg, c).map(|a| says_removed(a, c))
+}
+
+/// A channel whose decoder was removed says so, as it did.
+fn says_removed(mut a: Analog, c: &crate::state::Capture) -> Analog {
     if let Some(did) = a.config.decoder.as_deref().filter(|d| !c.decoders.contains_key(*d)) {
         a.result.notes.push(removed_note(did));
     }
-    Ok(a)
+    a
 }
 
 /// The note of a channel whose decoder was removed.

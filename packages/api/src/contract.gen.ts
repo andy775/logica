@@ -1665,6 +1665,15 @@ export interface DecoderSummary {
  */
 channels: number[]
 config: DecoderConfig
+/**
+ * While `decoding`: everything before this sample has been read. Absent for a stacked decoder,
+ * which is as far as the one it reads.
+ */
+decodedTo?: (number | null)
+/**
+ * More is still to come: the capture runs, or it ended and is still being decoded.
+ */
+decoding?: boolean
 frames: number
 id: string
 /**
@@ -1827,6 +1836,10 @@ settings: {
 }
 }
 export interface DecoderFramesOut {
+/**
+ * More is still to come: the capture runs, or it ended and is still being decoded.
+ */
+decoding?: boolean
 explanation?: (Explanation | null)
 frames: Frame[]
 nextCursor?: (number | null)
@@ -1928,7 +1941,8 @@ stacks: StackOption[]
 export interface DecoderUpdateOut {
 decoder: DecoderSummary
 /**
- * How the problem counts changed.
+ * How the problem counts changed. Empty while the decoder is still `decoding`: its problems are
+ * not all counted yet.
  */
 problemChanges: ProblemChange[]
 }
@@ -2263,6 +2277,11 @@ to: number
 width: number
 }
 export interface SearchOut {
+/**
+ * Decoders or virtual analog channels of the capture have more to come, so a search in them
+ * can find more later.
+ */
+decoding?: boolean
 hits: Hit[]
 /**
  * More hits exist than were returned.

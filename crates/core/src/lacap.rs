@@ -179,13 +179,13 @@ pub fn new_capture(
 }
 
 /// Records in the channel table of `chunks`: one per summary with `runs`, else one per chunk.
-fn records(chunks: &[ChunkSummary], runs: bool) -> u64 {
+fn records(chunks: &Summaries, runs: bool) -> u64 {
     if runs { chunks.len() as u64 } else { chunks.last().map_or(0, ChunkSummary::end) }
 }
 
 /// Bytes of the channel table blob of `chunks`: its records and a coarse LOD per chunk with
 /// transitions.
-fn table_len(chunks: &[ChunkSummary], runs: bool) -> u64 {
+fn table_len(chunks: &Summaries, runs: bool) -> u64 {
     let records = records(chunks, runs);
     let active = chunks.iter().filter(|c| c.kind != ChunkKind::Quiet).count() as u64;
     (BLOB_HEADER + TABLE_HEADER + BLOB_TRAILER) as u64
@@ -201,7 +201,7 @@ fn write_table(
     file: &dyn RandomAccess,
     at: u64,
     slot: u32,
-    chunks: &[ChunkSummary],
+    chunks: &Summaries,
     locs: &[(Option<BlobLoc>, Option<BlobLoc>)],
     runs: bool,
     coarse: &dyn Fn(&ChunkSummary) -> LacapResult<Arc<CoarseLod>>,
@@ -387,7 +387,7 @@ pub fn save_as(
         let chunks = store.chunks(slot)?;
         let slot32 = u32::try_from(slot).unwrap_or(u32::MAX);
         let mut locs = Vec::with_capacity(chunks.len());
-        for c in chunks {
+        for c in chunks.iter() {
             let k = c.first;
             if c.kind == ChunkKind::Quiet {
                 locs.push((None, None));

@@ -29,6 +29,7 @@ same pull request as the change it allows.
 | [0021](0021-blocks-of-changes.md) | The DLA's packed stream has blocks of changes, sent while the link to the computer falls behind |
 | [0022](0022-firmware-has-its-own-version.md) | The DLA's firmware package has a version of its own |
 | [0023](0023-usb-names-of-our-own.md) | The DLA's firmware has USB names of its own, and later an ID |
+| [0024](0024-the-intake-owns-a-running-captures-store.md) | The intake owns a running capture's store |
 
 Records 0001 to 0011 were written in the first code base and keep their numbers, because code
 comments cite them; their references were brought up to date for this repository's layout. Other

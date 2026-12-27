@@ -296,9 +296,17 @@ its lanes are every channel one of its frames is on.
 |---|---|
 | chunk payloads and fine levels of detail in a least-recently-used cache with a byte budget (default 512 MB, adjustable), and the coarse levels of a capture being written; summaries always resident | a **backing**: chunks leaving the cache are written there and read back by offset |
 
+Readers on other threads get a view (`CaptureStore::reader`, [ADR 0024](adr/0024-the-intake-owns-a-running-captures-store.md)):
+the store as it is at that moment, which stays so while the writer goes on. The chunk tables are
+kept in pages of 256 summaries that all views share, and the chunk being written is shared until the
+writer adds to it. A view takes no data and never writes to the backing.
+
 A payload is written to the backing only when it is pushed out of the cache (or at save), as a
-`.lacap` blob; whoever pushed it out appends it and records its place in the chunk summary. The
-item just inserted is never pushed out by its own insertion.
+`.lacap` blob, and its place is recorded in the chunk summary. Until then it is set aside, where
+readers still find it. While data is being added the writer appends what was pushed out, also by a
+reader; in a finished capture the reader does. The cache's lock is not held while the file is read
+or written, so a slow disk holds up only whoever needs it. The item just inserted is never pushed
+out by its own insertion.
 
 When the backing cannot be written (a full disk), nothing is lost: the items that could not be
 written go back into the cache, which from then on pushes out only items already in the backing,
@@ -329,8 +337,9 @@ decoders stay plain sequential code. The window never holds capture data, only w
 ### Capture pipeline and ingest
 
 ```
-driver ── raw blocks (packed samples / per-channel bits / transitions) ──▶ bounded queue ──▶ engine
-   engine: unpack → per-channel transitions → chunk store → level of detail
+driver ── raw blocks (packed samples / per-channel bits / transitions) ──▶ bounded queue ──▶ intake
+   intake: unpack → per-channel transitions → chunk store → level of detail
+   engine: views of the store, news of the capture
         └─▶ streaming decoders (fed as data arrives) ──▶ frames and packets
         └─▶ virtual analog sources (the same way) ──▶ scaling ──▶ value series
         └─▶ events (progress, done) ──▶ clients
@@ -339,20 +348,37 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
 - Drivers hand over raw blocks in one of three shapes: **packed samples** (1, 2 or 4 bytes per
   sample, one bit per channel), **per-channel bit blocks**, or **transition lists**. A sink writes
   them into the store.
-- The device runs on its own thread and hands its blocks over a bounded queue to the engine, which
-  writes them into the capture's store whenever it polls (before every command, and 2 ms after the
-  last poll while a capture runs). The capture is in the session from its first block, in the state
-  `capturing`, so it can be drawn, measured and decoded while it grows; the bound (64 MiB of data in
-  flight, not a count of messages) holds memory steady (a faster device waits) while holding
-  tens of milliseconds of a fast stream, so a pause of the poll does not stall the device's reads. Each poll takes in data for at most 25 ms so commands stay
-  responsive, and for as long again as the commands since the last poll took (at most a second),
-  so that it catches up after them.
-- **Commands and the intake take turns** on the engine's one lock, so while a command runs, nothing
-  is taken in. The 64 MiB hold 0.27 s of a busy signal at 250 MB/s; after that the device waits, then
-  its own memory fills, and then it drops samples. So a command that is run while a capture
-  runs has to be short whatever the capture's length: `waveform.get` lines wide buckets up with the levels
-  of detail, and `device.list` asks no driver, as one may take a second to answer. A few commands are still
-  long, such as adding a decoder to a long capture (#396).
+- The device runs on its own thread and hands its blocks over a bounded queue to the capture's
+  **intake**, which has a thread too, owns the capture's store and writes them into it
+  ([ADR 0024](adr/0024-the-intake-owns-a-running-captures-store.md)). The bound (64 MiB of data in flight,
+  not a count of messages) holds memory steady: a device faster than the intake waits.
+- **No command holds up the intake**: it never needs the engine's lock. The engine gets a view of the store at most
+  every 20 ms and the rest as messages in order (begun, notes, trigger, failed, a limit reached, ended),
+  and takes both in when it polls: before every command, and 2 ms after the last poll while a capture
+  runs. The capture is in the session from its first block, in the state `capturing`, so it can be
+  drawn, measured and decoded while it grows. A command sees the capture as it was when it began.
+- **Live decoders run in the poll**, 25 ms at a time so that commands get their turn. Decoders slower than
+  the capture fall behind it without costing samples and read what they missed back from the store.
+  One added while the capture runs starts at its beginning: `decoder.add` answers after a tenth of a second
+  with what is decoded by then, and each decoder goes on from where it is (`decodedTo`).
+  In a ring capture they hold back the part they have yet to read, up to as much again as is kept. Further behind they stop with a note, and
+  the part kept is decoded when the capture ends.
+- When the capture ends the engine gets the store back and finishes it. `capture.stop` gives the decoders
+  a tenth of a second for the rest. After that it answers: the capture has ended and can be saved, closed and
+  changed, and its decoders read on with every poll. `decoding` on a decoder, on `decoder.frames` and on
+  `search.run` says that more is to come, and `analog.export` waits for it. A file holds the decoders' settings, not
+  what they decoded, so one saved meanwhile is decoded whole when it is opened. A ring capture is cut
+  to what it keeps first; its decoders then begin again there.
+- If the intake itself fails
+  (an error of ours), the last view becomes the store, at most about half a second older, and the capture ends
+  `aborted` with the reason.
+- The intake's thread goes before other programs: in real time on macOS, with the highest normal priority on
+  Windows (`logica-device`, `realtime::keep_up`). It is an ordinary thread while it uses the capture file, so it
+  never waits for the disk in real time. Linux needs special rights for that, so nothing changes there.
+- A delivery that completes no chunk does not wait for the chunk cache, which readers may use without a pause.
+- `LOGICA_INTAKE=poll` takes data in between commands instead, as up to Logica 0.2: then a command longer than
+  the 0.27 s that the queue holds at 250 MB/s makes the device wait. It stays for one release, in case
+  the thread causes trouble.
 - Our analyser's driver reads the link on the device thread and does the rest of the intake on
   three more, each with a queue bounded in bytes (`devices/fnirsi-dla/driver/src/capture/stages.rs`):
   framing (blocks and their checksums), decoding (blocks to runs; the samples of a plain block
@@ -376,7 +402,8 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   capture and resource (a note and a `capture.limit` event with the time left at the current
   rate), and ends the capture past the end limit as a stop does, with `limit` naming the resource
   and the reason. Defaults: warn at half the machine's memory and end at three quarters; warn
-  below 10 GB free and end below 5 GB. `LOGICA_GUARD` overrides them.
+  below 10 GB free and end below 5 GB. `LOGICA_GUARD` overrides them. While a command keeps the
+  engine from looking for a second more, the capture's intake looks and ends it.
 - **Decoded data has a limit of its own** (#403), so that no decoder ends the engine or costs the
   capture: everything decoded, of all captures together, takes at most a quarter of the machine's
   memory and at most 6 GB (`GuardConfig::decoded_end`; about 175 bytes a byte of an SPI bus). A
@@ -436,7 +463,7 @@ one stream, and there is no separate batch decoder.
 - **Snapshot**: the whole state as serialisable data (JSON), so a decode can resume later.
 
 While a capture runs, each decoder on it keeps one streaming decoder that is pushed the edges that
-arrived since the last poll; when the capture ends it is finished at the end sample. A live decode
+arrived since the last poll, or a part of them when it is behind; when the capture ends it is finished at the end sample. A live decode
 gives exactly the frames and packets of a decode of the finished capture.
 
 A decoder buffers its channels' edges and runs a resumable loop. When it needs data that has not
