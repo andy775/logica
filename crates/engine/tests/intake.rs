@@ -281,6 +281,11 @@ fn two_captures_stay_whole_beside_decoders_and_reads() {
             run(e, "waveform.get", json!({ "capture": c, "from": 0, "to": 40 * BLOCK, "buckets": 500 }));
         }
     }
+    // on a slow computer the decoder has not read all of it yet
+    assert!(until(SOON, || {
+        e.poll();
+        !e.is_busy()
+    }));
     let after = run(e, "decoder.add", uart)["decoder"]["id"].as_str().unwrap().to_string();
     let mut frames = |d: &str| run(e, "decoder.frames", json!({ "capture": a, "decoder": d, "limit": 1000 }));
     let (live, after) = (frames(&live), frames(&after));
