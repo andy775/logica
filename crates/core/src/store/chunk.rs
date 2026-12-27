@@ -50,7 +50,7 @@ pub struct BlobLoc {
 /// What is always resident about one chunk of one channel, or about a run of quiet chunks: about
 /// 80 bytes, plus 544 bytes of coarse LOD when the chunk is not quiet. 5e9 samples on 8 channels
 /// are at most 2,400 summaries; a quiet line is one summary however long it is.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ChunkSummary {
     /// The first chunk this summary covers.
     pub first: u64,
@@ -112,80 +112,151 @@ impl ChunkSummary {
     }
 }
 
+/// Summaries per page of [`Summaries`].
+const PAGE: usize = 256;
+
 /// The summaries of one channel's completed chunks, in chunk order and without gaps; two quiet
 /// summaries are never next to each other (`docs/architecture.md`, "Transitions, chunked").
-#[derive(Debug, Default)]
+///
+/// They are kept in pages that a clone shares, and a page is copied when it changes while a clone
+/// has it (ADR 0024). A clone costs a reference per 256 summaries, and a chunk's summary is the
+/// same one in all of them, so a place recorded later is known to each.
+#[derive(Clone, Debug, Default)]
 pub struct Summaries {
-    list: Vec<ChunkSummary>,
+    /// Every page but the last is full.
+    pages: Vec<Arc<Vec<Arc<ChunkSummary>>>>,
+    /// Entries at the front of the first page that were dropped.
+    skip: usize,
     /// How many summaries have a coarse LOD, for [`Summaries::heap_bytes`].
     coarse: usize,
 }
 
 impl Summaries {
+    /// How many summaries there are.
+    pub fn len(&self) -> usize {
+        let last = self.pages.last().map_or(0, |p| p.len());
+        self.pages.len().saturating_sub(1) * PAGE + last - self.skip
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get(&self, i: usize) -> Option<&ChunkSummary> {
+        let i = i + self.skip;
+        self.pages.get(i / PAGE)?.get(i % PAGE).map(|s| &**s)
+    }
+
+    pub fn first(&self) -> Option<&ChunkSummary> {
+        self.get(0)
+    }
+
+    pub fn last(&self) -> Option<&ChunkSummary> {
+        self.get(self.len().checked_sub(1)?)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ChunkSummary> {
+        self.pages.iter().flat_map(|p| p.iter()).skip(self.skip).map(|s| &**s)
+    }
+
+    /// The place in the list of the first summary for which `before` is false.
+    fn partition_point(&self, before: impl Fn(&ChunkSummary) -> bool) -> usize {
+        let (mut low, mut high) = (0, self.len());
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if before(&self[middle]) { low = middle + 1 } else { high = middle }
+        }
+        low
+    }
+
+    /// The summary at `i`, to change it: its page and itself are copied if a clone has them.
+    fn entry(&mut self, i: usize) -> &mut Arc<ChunkSummary> {
+        let i = i + self.skip;
+        &mut Arc::make_mut(&mut self.pages[i / PAGE])[i % PAGE]
+    }
+
+    fn append(&mut self, s: ChunkSummary) {
+        if self.pages.last().is_none_or(|p| p.len() == PAGE) {
+            self.pages.push(Arc::default());
+        }
+        let page = self.pages.last_mut().expect("just pushed");
+        Arc::make_mut(page).push(Arc::new(s));
+    }
+
     /// Where in the list the summary of chunk `k` is, if `k` is completed. Without a run before
     /// `k` that is position `k` itself; otherwise a binary search.
     pub fn position(&self, k: u64) -> Option<usize> {
         let at = usize::try_from(k).ok();
-        if let Some(s) = at.and_then(|i| self.list.get(i))
+        if let Some(s) = at.filter(|&i| i < self.len()).and_then(|i| self.get(i))
             && s.first == k
         {
             return at;
         }
-        let i = self.list.partition_point(|s| s.first <= k).checked_sub(1)?;
-        (k < self.list[i].end()).then_some(i)
+        let i = self.partition_point(|s| s.first <= k).checked_sub(1)?;
+        (k < self[i].end()).then_some(i)
     }
 
     /// The summary covering chunk `k`, if it is completed.
     pub fn of(&self, k: u64) -> Option<&ChunkSummary> {
-        self.position(k).map(|i| &self.list[i])
+        self.position(k).map(|i| &self[i])
     }
 
     /// Chunks completed: every chunk before this one.
     pub fn chunk_count(&self) -> u64 {
-        self.list.last().map_or(0, ChunkSummary::end)
+        self.last().map_or(0, ChunkSummary::end)
     }
 
     /// Appends the summary of the next chunk(s); a quiet one joins a quiet run before it.
     pub fn push(&mut self, s: ChunkSummary) {
         debug_assert_eq!(s.first, self.chunk_count());
         if s.kind == ChunkKind::Quiet
-            && let Some(last) = self.list.last_mut()
+            && let Some(last) = self.last()
             && last.kind == ChunkKind::Quiet
         {
             debug_assert_eq!(last.exit, s.entry);
-            last.count += s.count;
+            Arc::make_mut(self.entry(self.len() - 1)).count += s.count;
             return;
         }
         self.coarse += usize::from(s.coarse.is_some());
-        self.list.push(s);
+        self.append(s);
     }
 
-    /// Bytes these summaries take in memory: the list with its spare room, and the coarse LODs.
+    /// Bytes these summaries take in memory: the lists with their spare room, the summaries with
+    /// their reference counts, and the coarse LODs.
     pub fn heap_bytes(&self) -> usize {
-        self.list.capacity() * std::mem::size_of::<ChunkSummary>()
-            + self.coarse * std::mem::size_of::<CoarseLod>()
+        let one = std::mem::size_of::<ChunkSummary>() + 2 * std::mem::size_of::<usize>();
+        let lists: usize = self.pages.iter().map(|p| p.capacity() * std::mem::size_of::<usize>()).sum();
+        let pages = self.pages.capacity() * std::mem::size_of::<usize>();
+        pages + lists + (self.len() + self.skip) * one + self.coarse * std::mem::size_of::<CoarseLod>()
     }
 
     /// Drops every chunk before `k` (at most the completed ones): they become one quiet run from chunk 0 at
     /// the level chunk `k` begins with, which readers never read past the store's first sample.
     /// Returns the summaries dropped that had transitions, whose blobs are no longer needed.
-    pub(crate) fn drop_head(&mut self, k: u64) -> Vec<ChunkSummary> {
+    pub(crate) fn drop_head(&mut self, k: u64) -> Vec<Arc<ChunkSummary>> {
         if k == 0 || k > self.chunk_count() {
             return Vec::new();
         }
-        let i = self.list.partition_point(|s| s.end() <= k);
-        let mut dropped: Vec<ChunkSummary> = self.list.drain(..i).collect();
-        let entry = self.list.first().map(|s| s.entry).or(dropped.last().map(|s| s.exit)).unwrap_or_default();
-        dropped.retain(|s| s.kind != ChunkKind::Quiet);
+        let i = self.partition_point(|s| s.end() <= k);
+        let entry = self.get(i).map(|s| s.entry).or(self.last().map(|s| s.exit)).unwrap_or_default();
+        let all = self.pages.iter().flat_map(|p| p.iter()).skip(self.skip);
+        let dropped: Vec<_> = all.take(i).filter(|s| s.kind != ChunkKind::Quiet).cloned().collect();
         self.coarse -= dropped.iter().filter(|s| s.coarse.is_some()).count();
-        match self.list.first_mut() {
+        if let Some(s) = self.get(i)
+            && s.kind == ChunkKind::Quiet
+        {
             // a quiet run across `k` reaches back to chunk 0
-            Some(s) if s.kind == ChunkKind::Quiet => {
-                s.count += s.first;
-                s.first = 0;
-            }
-            _ => self.list.insert(0, ChunkSummary::quiet(0, k, entry)),
+            let s = Arc::make_mut(self.entry(i));
+            s.count += s.first;
+            s.first = 0;
+            self.skip += i;
+        } else {
+            // the run takes the place of the last one dropped: `k` is a chunk's end, so there is one
+            *self.entry(i - 1) = Arc::new(ChunkSummary::quiet(0, k, entry));
+            self.skip += i - 1;
         }
+        self.pages.drain(..self.skip / PAGE);
+        self.skip %= PAGE;
         dropped
     }
 
@@ -193,15 +264,21 @@ impl Summaries {
     /// level chunk `k` began with and, when chunk `k` had transitions, its summary, so its data can
     /// be taken up again; `None` when chunk `k` was not completed.
     pub(crate) fn cut_from(&mut self, k: u64) -> Option<(Level, Option<ChunkSummary>)> {
-        let i = self.list.partition_point(|s| s.end() <= k);
-        let tail = self.list.split_off(i);
-        self.coarse -= tail.iter().filter(|s| s.coarse.is_some()).count();
-        let mut s = tail.into_iter().next()?;
+        let i = self.partition_point(|s| s.end() <= k);
+        let mut s = self.get(i)?.clone();
+        self.coarse -= self.iter().skip(i).filter(|s| s.coarse.is_some()).count();
+        let at = i + self.skip;
+        self.pages.truncate(at.div_ceil(PAGE));
+        if !at.is_multiple_of(PAGE)
+            && let Some(page) = self.pages.last_mut()
+        {
+            Arc::make_mut(page).truncate(at % PAGE);
+        }
         let entry = s.entry;
         if s.kind == ChunkKind::Quiet {
             if s.first < k {
                 s.count = k - s.first;
-                self.list.push(s);
+                self.append(s);
             }
             return Some((entry, None));
         }
@@ -209,10 +286,10 @@ impl Summaries {
     }
 }
 
-impl std::ops::Deref for Summaries {
-    type Target = [ChunkSummary];
-    fn deref(&self) -> &[ChunkSummary] {
-        &self.list
+impl std::ops::Index<usize> for Summaries {
+    type Output = ChunkSummary;
+    fn index(&self, i: usize) -> &ChunkSummary {
+        self.get(i).expect("a summary within the list")
     }
 }
 
@@ -296,6 +373,52 @@ mod tests {
         assert_eq!(s.position((1 << 30) + 5), None, "not completed yet");
         assert_eq!(s.position(u64::MAX), None);
         assert_eq!(s.of((1 << 30) + 3).map(|c| c.first), Some((1 << 30) + 3));
+    }
+
+    /// Pages against a plain list: pushes, drops at the front and clones taken in between.
+    #[test]
+    fn pages_hold_what_a_list_would_and_clones_stay_as_they_were() {
+        let mut s = Summaries::default();
+        let mut plain: Vec<(u64, u64)> = Vec::new();
+        let mut clones = Vec::new();
+        let of = |s: &Summaries| s.iter().map(|c| (c.first, c.count)).collect::<Vec<_>>();
+        let mut k = 0;
+        for i in 0..1500u64 {
+            if i % 7 == 3 {
+                s.push(ChunkSummary::quiet(k, 5, Level::Low));
+                plain.push((k, 5));
+                k += 5;
+            } else {
+                s.push(active(k));
+                plain.push((k, 1));
+                k += 1;
+            }
+            if i % 90 == 0 {
+                clones.push((s.clone(), plain.clone()));
+            }
+            if i % 170 == 169 {
+                // sometimes at a chunk with transitions, sometimes inside a quiet run
+                let to = k - 40 - i % 6;
+                s.drop_head(to);
+                let at = plain.iter().position(|(f, n)| f + n > to).unwrap();
+                plain.drain(..at);
+                if plain[0].1 > 1 {
+                    plain[0] = (0, plain[0].0 + plain[0].1);
+                } else {
+                    plain.insert(0, (0, to));
+                }
+            }
+            assert_eq!((s.len(), s.chunk_count()), (plain.len(), k));
+        }
+        clones.push((s.clone(), plain.clone()));
+        s.cut_from(k - 300);
+        assert_eq!(s.chunk_count(), k - 300);
+        for (c, plain) in clones {
+            assert_eq!(of(&c), plain);
+            for (i, (first, count)) in plain.iter().enumerate() {
+                assert_eq!(c.position(first + count - 1), Some(i));
+            }
+        }
     }
 
     #[test]

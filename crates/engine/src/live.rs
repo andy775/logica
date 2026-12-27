@@ -1,6 +1,6 @@
 //! Live capture (`docs/architecture.md` "Ingest", `docs/development/ui.md` "live view while capturing"). A device runs on its own
 //! thread and hands its blocks to a [`RelaySink`], which passes owned copies over a bounded
-//! channel. The engine applies them to the capture's store whenever it polls, so the capture is
+//! channel. The capture's intake ([`crate::intake`]) applies them to its store, so the capture is
 //! in the session, readable and decodable from its first block, and the store keeps one owner.
 //! The bound holds memory steady: a device faster than the engine waits. It is a bound on the
 //! bytes in flight, not on the number of deliveries: a count of deliveries holds a few

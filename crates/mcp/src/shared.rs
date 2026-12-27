@@ -47,7 +47,7 @@ impl Shared {
                 std::thread::sleep(rest);
                 let Some(s) = weak.upgrade() else { break };
                 let mut e = s.engine();
-                rest = if e.is_capturing() {
+                rest = if e.is_busy() {
                     e.poll();
                     PUMP_CAPTURING
                 } else {

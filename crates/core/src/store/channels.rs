@@ -2,11 +2,16 @@
 //!
 //! Writing takes `&mut self` (one writer); reading takes `&self` (any number of readers). Readers
 //! see every sample below [`CaptureStore::sample_count`], including the chunk being written, so a
-//! live view is never a whole chunk behind. The engine (M1) wraps the store for live capture.
+//! live view is never a whole chunk behind.
 //!
-//! Eviction: inserting into the cache can push out items not yet in the backing; whoever inserted
-//! (the writer completing a chunk, or a reader loading one) appends them to the backing while
-//! holding the cache lock, and records where in the summary's `OnceLock`.
+//! Views: [`CaptureStore::reader`] gives another thread the store as it is now, to read while the
+//! writer goes on (ADR 0024). A view takes no data and never writes to the backing.
+//!
+//! Eviction: inserting into the cache can push out items not yet in the backing. The cache sets them
+//! aside, where readers still find them, until they are appended to the backing and the summary's
+//! `OnceLock` says where. While data is being added the writer does that, whoever pushed them out;
+//! in a finished store the reader that did, unless it reads a view. The cache is never locked while the backing is read or
+//! written, so a slow disk holds up only whoever needs it (issue #396).
 //!
 //! A write to the backing that fails (a full disk) loses nothing: the items that could not be
 //! written go back into the cache, which from then on holds every unwritten item ([`ChunkCache::hold_dirty`]).
@@ -36,12 +41,35 @@ pub struct CaptureStore {
     /// chunk start; 0 for every other capture.
     first: Sample,
     finished: bool,
+    /// Whether this is a view of another store.
+    view: bool,
+    /// Of the cache when this store last completed chunks anew ([`ChunkCache::generation`]).
+    generation: u32,
+    shared: Arc<Shared>,
+}
+
+/// What a store has in common with its views.
+struct Shared {
     cache: Mutex<ChunkCache>,
+    /// Held by whoever appends blobs to the backing. Taken before the cache's lock, never after.
+    writing: Mutex<()>,
     backing: Arc<dyn RandomAccess>,
     /// Where the next blob goes in the backing.
     append_at: AtomicU64,
     /// Why the backing could not be written, once that happened.
     write_failure: OnceLock<String>,
+}
+
+impl Shared {
+    fn new(backing: Arc<dyn RandomAccess>, append_at: u64, cache_budget: usize) -> Arc<Self> {
+        Arc::new(Shared {
+            cache: Mutex::new(ChunkCache::new(cache_budget)),
+            writing: Mutex::new(()),
+            backing,
+            append_at: AtomicU64::new(append_at),
+            write_failure: OnceLock::new(),
+        })
+    }
 }
 
 impl std::fmt::Debug for CaptureStore {
@@ -79,10 +107,9 @@ impl CaptureStore {
             sample_count: 0,
             first: 0,
             finished: false,
-            cache: Mutex::new(ChunkCache::new(cache_budget)),
-            backing,
-            append_at: AtomicU64::new(append_at),
-            write_failure: OnceLock::new(),
+            view: false,
+            generation: 0,
+            shared: Shared::new(backing, append_at, cache_budget),
         }
     }
 
@@ -106,11 +133,47 @@ impl CaptureStore {
             sample_count,
             first: 0,
             finished: true,
-            cache: Mutex::new(ChunkCache::new(cache_budget)),
-            backing,
-            append_at: AtomicU64::new(append_at),
-            write_failure: OnceLock::new(),
+            view: false,
+            generation: 0,
+            shared: Shared::new(backing, append_at, cache_budget),
         }
+    }
+
+    /// The store as it is now, for readers beside the writer: it stays as it is while this store
+    /// goes on. The chunks are shared, and so is the one being written until the writer adds to it.
+    /// A view refuses data, and drops samples for itself only ([`CaptureStore::drop_before`]). It
+    /// reads no further than this store allows: a chunk dropped or cut back here since is an error
+    /// there, unless it is still in the file, and never other data.
+    pub fn reader(&self) -> CaptureStore {
+        CaptureStore {
+            channels: self.channels.clone(),
+            sample_count: self.sample_count,
+            first: self.first,
+            finished: self.finished,
+            view: true,
+            generation: self.generation,
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// [`CaptureStore::reader`] that ends at `end`, for a reader that takes a long capture in parts.
+    pub fn reader_to(&self, end: Sample) -> CaptureStore {
+        let mut view = self.reader();
+        view.sample_count = end.min(self.sample_count);
+        view
+    }
+
+    /// Makes a view the store itself, when that is gone (its thread ended in the middle of a
+    /// delivery): with everything the view has, and nothing that came after it.
+    pub fn take_over(mut self) -> CaptureStore {
+        self.view = false;
+        let done: Vec<u64> = self.channels.iter().map(|c| c.chunks.chunk_count()).collect();
+        let mut cache = self.lock();
+        cache.remove_where(|k| done.get(k.slot as usize).is_none_or(|&n| k.chunk >= n));
+        let generation = cache.next_generation();
+        drop(cache);
+        self.generation = generation;
+        self
     }
 
     // ------------------------------------------------------------------ accessors
@@ -136,7 +199,8 @@ impl CaptureStore {
     /// Drops the chunks that end at or before `sample` on every channel, as far as they are
     /// completed on all of them, and returns the new first sample (a chunk start). Their data is
     /// forgotten: out of the cache, their blobs released to the backing. Sample indices stay as
-    /// they were; what was dropped reads as nothing (no edges) and its levels are refused.
+    /// they were; what was dropped reads as nothing (no edges) and its levels are refused. A view
+    /// forgets them for itself; the cache and the backing keep them.
     pub fn drop_before(&mut self, sample: Sample) -> Sample {
         let done = self.channels.iter().map(|c| c.chunks.chunk_count()).min().unwrap_or(0);
         let k = super::chunk_of(sample).min(done);
@@ -152,9 +216,11 @@ impl CaptureStore {
             // the dropped run starts at the level the kept part begins with, as a saved one does
             ch.initial = ch.chunks.first().map_or(ch.level, |s| s.entry);
         }
-        self.lock().remove_where(|key| key.chunk < k);
-        for loc in released {
-            self.backing.release(loc.offset, loc.len);
+        if !self.view {
+            self.lock().remove_where(|key| key.chunk < k);
+            for loc in released {
+                self.shared.backing.release(loc.offset, loc.len);
+            }
         }
         self.first = super::chunk_base(k);
         self.first
@@ -209,7 +275,7 @@ impl CaptureStore {
 
     /// Summaries of the completed chunks of `slot` (all of them once the store is finished), in
     /// chunk order; a run of quiet chunks is one summary ([`ChunkSummary::count`]).
-    pub fn chunks(&self, slot: usize) -> StoreResult<&[ChunkSummary]> {
+    pub fn chunks(&self, slot: usize) -> StoreResult<&Summaries> {
         check_slot(slot, self.channels.len())?;
         Ok(&self.channels[slot].chunks)
     }
@@ -236,35 +302,47 @@ impl CaptureStore {
         (channels + held) as u64
     }
 
+    /// The part of [`CaptureStore::resident_bytes`] in chunks being written.
+    pub fn open_bytes(&self) -> u64 {
+        self.channels.iter().map(ChannelState::open_bytes).sum::<usize>() as u64
+    }
+
     pub fn cache_stats(&self) -> CacheStats {
         self.lock().stats()
     }
 
     pub fn backing(&self) -> &Arc<dyn RandomAccess> {
-        &self.backing
+        &self.shared.backing
     }
 
     /// Where the next blob will be appended to the backing.
     pub fn append_position(&self) -> u64 {
-        self.append_at.load(Ordering::Acquire)
+        self.shared.append_at.load(Ordering::Acquire)
     }
 
     /// Why the backing could not be written, if that happened: every chunk is still readable, from
     /// memory, but no more data can be added.
     pub fn write_failure(&self) -> Option<&str> {
-        self.write_failure.get().map(String::as_str)
+        self.shared.write_failure.get().map(String::as_str)
     }
 
     /// Changes the cache budget; items pushed out are written to the backing first.
     pub fn set_cache_budget(&self, budget: usize) -> StoreResult<()> {
-        let mut cache = self.lock();
-        let out = cache.set_budget(budget);
-        self.write_evicted(&mut cache, out)
+        self.lock().set_budget(budget);
+        self.write_leaving()
     }
 
     // ------------------------------------------------------------------ writing
 
+    fn check_not_view(&self) -> StoreResult<()> {
+        if self.view {
+            return Err(StoreError::Invalid("A view of a capture being written takes no data.".into()));
+        }
+        Ok(())
+    }
+
     fn check_writable(&self) -> StoreResult<()> {
+        self.check_not_view()?;
         if self.finished {
             return Err(StoreError::Finished);
         }
@@ -494,6 +572,7 @@ impl CaptureStore {
     /// Ends the capture at `end` samples: the last chunk is completed and nothing more can be
     /// added. Data already written past `end` is an error.
     pub fn finish(&mut self, end: Sample) -> StoreResult<()> {
+        self.check_not_view()?;
         if self.finished {
             return Err(StoreError::Finished);
         }
@@ -515,6 +594,7 @@ impl CaptureStore {
         // a chunk that cannot be written stays in memory (see the module), so the capture is
         // finished and readable either way; `write_failure` says why its file is incomplete
         let _ = self.store_completed(done);
+        let _ = self.write_leaving();
         self.sample_count = end;
         self.finished = true;
         Ok(())
@@ -524,6 +604,7 @@ impl CaptureStore {
     /// channels whose data runs past `end`: a capture that fails mid-delivery keeps every channel up
     /// to the same sample, the last one all of them have.
     pub fn finish_cut(&mut self, end: Sample) -> StoreResult<()> {
+        self.check_not_view()?;
         if self.finished {
             return Err(StoreError::Finished);
         }
@@ -540,7 +621,13 @@ impl CaptureStore {
         let cut: Vec<u32> =
             reopened.iter().map(|(slot, _)| u32::try_from(*slot).unwrap_or(u32::MAX)).collect();
         // the chunks from `end` on are completed again or not at all
-        self.lock().remove_where(|k| k.chunk >= first && cut.contains(&k.slot));
+        if !cut.is_empty() {
+            let mut cache = self.lock();
+            cache.remove_where(|k| k.chunk >= first && cut.contains(&k.slot));
+            let generation = cache.next_generation();
+            drop(cache);
+            self.generation = generation;
+        }
         for (slot, payload) in reopened {
             self.channels[slot].cut_to(end, payload.as_deref());
         }
@@ -557,11 +644,18 @@ impl CaptureStore {
         self.sample_count = self.channels.iter().map(|c| c.written_to).min().unwrap_or(0);
     }
 
-    /// Puts completed payloads and fine LODs into the cache as not yet written. Every one of them
-    /// goes in even when writing what they push out fails; the first failure is returned.
+    /// Puts completed payloads and fine LODs into the cache as not yet written, and writes what
+    /// they and readers pushed out. Every one of them goes in even when that fails; the first
+    /// failure is returned.
+    ///
+    /// Most deliveries complete nothing. They come thousands of times a second, and readers may use
+    /// the cache without a pause, so such a delivery does not wait for it: what readers pushed out
+    /// is then for a later one.
     fn store_completed(&self, done: Vec<(usize, Completed)>) -> StoreResult<()> {
-        let mut cache = self.lock();
-        let mut result = Ok(());
+        if done.is_empty() && !self.shared.cache.try_lock().is_ok_and(|c| c.next_leaving().is_some()) {
+            return Ok(());
+        }
+        let mut result = self.write_leaving();
         for (slot, c) in done {
             let slot32 = u32::try_from(slot).unwrap_or(u32::MAX);
             let items = [
@@ -570,12 +664,8 @@ impl CaptureStore {
                 c.coarse.map(|l| (Part::CoarseLod, Cached::CoarseLod(Arc::from(l)))),
             ];
             for (part, item) in items.into_iter().flatten() {
-                let out = cache.insert(CacheKey { slot: slot32, chunk: c.chunk, part }, item, true);
-                if let Err(e) = self.write_evicted(&mut cache, out)
-                    && result.is_ok()
-                {
-                    result = Err(e);
-                }
+                self.lock().insert(CacheKey { slot: slot32, chunk: c.chunk, part }, item, true);
+                result = result.and(self.write_leaving());
             }
         }
         result
@@ -584,7 +674,7 @@ impl CaptureStore {
     // ------------------------------------------------------------------ cache and backing
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, ChunkCache> {
-        self.cache.lock().unwrap_or_else(|e| e.into_inner())
+        self.shared.cache.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn summary(&self, slot: usize, chunk: u64) -> StoreResult<&ChunkSummary> {
@@ -595,27 +685,59 @@ impl CaptureStore {
         })
     }
 
-    /// Appends items pushed out of the cache to the backing. When one cannot be written, it and the
-    /// ones after it go back into the cache, which holds unwritten items from then on, and the
+    /// Appends the items pushed out of the cache to the backing. When one cannot be written, it and
+    /// the ones after it go back into the cache, which holds unwritten items from then on, and the
     /// failure is recorded: no chunk is lost.
-    fn write_evicted(&self, cache: &mut ChunkCache, items: Vec<(CacheKey, Cached)>) -> StoreResult<()> {
-        let mut items = items.into_iter();
-        while let Some((key, item)) = items.next() {
-            if let Err(e) = self.write_item(key, &item) {
-                cache.hold_dirty();
-                let _ = self.write_failure.set(e.to_string());
-                for (k, v) in std::iter::once((key, item)).chain(items) {
-                    // nothing dirty is pushed out while held
-                    let _ = cache.insert(k, v, true);
-                }
-                return Err(e);
-            }
+    fn write_leaving(&self) -> StoreResult<()> {
+        if self.view {
+            // the chunk pushed out can be newer than the view; the writer knows it
+            return Ok(());
         }
-        Ok(())
+        let _writing = self.shared.writing.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let next = self.lock().next_leaving();
+            let Some((key, item)) = next else { return Ok(()) };
+            self.write_out(key, &item)?;
+        }
     }
 
-    /// Appends one cached item to the backing and records where it went. Called with the cache
-    /// locked; a write that fails gives its place back, so the file has no hole where it was.
+    /// Appends one item, which stays in the cache until the summary says where it went.
+    fn write_out(&self, key: CacheKey, item: &Cached) -> StoreResult<()> {
+        let written = self.write_item(key, item);
+        let mut cache = self.lock();
+        match &written {
+            Ok(_) => cache.mark_clean(&key),
+            Err(e) => {
+                cache.hold_dirty();
+                let _ = self.shared.write_failure.set(e.to_string());
+            }
+        }
+        written.map(|_| ())
+    }
+
+    /// The item for `key`, if it is in memory. A view from before a cut finds nothing there.
+    fn held(&self, key: &CacheKey) -> Option<Cached> {
+        let mut cache = self.lock();
+        if cache.generation() == self.generation { cache.get(key) } else { None }
+    }
+
+    /// Keeps what a reader read from the backing.
+    fn keep_read(&self, key: CacheKey, item: Cached) {
+        let mut cache = self.lock();
+        if cache.generation() != self.generation {
+            return;
+        }
+        cache.insert_read(key, item);
+        drop(cache);
+        if self.finished {
+            // no writer comes by any more. A failed write keeps its items and is recorded; the
+            // reader has what it needs
+            let _ = self.write_leaving();
+        }
+    }
+
+    /// Appends one cached item to the backing and records where it went. Called with
+    /// `writing` held; a write that fails gives its place back, so the file has no hole where it was.
     fn write_item(&self, key: CacheKey, item: &Cached) -> StoreResult<BlobLoc> {
         let slot = key.slot as usize;
         let s = self.summary(slot, key.chunk)?;
@@ -627,10 +749,10 @@ impl CaptureStore {
             Cached::CoarseLod(c) => (blob::encode_coarse(key.slot, key.chunk, c), &s.coarse_at),
         };
         let len = blob.len() as u64;
-        let at = self.append_at.fetch_add(len, Ordering::AcqRel);
-        if let Err(e) = self.backing.write_all_at(at, &blob) {
-            // only if nothing was appended since, which the cache lock makes the usual case
-            let _ = self.append_at.compare_exchange(at + len, at, Ordering::AcqRel, Ordering::Acquire);
+        let at = self.shared.append_at.fetch_add(len, Ordering::AcqRel);
+        if let Err(e) = self.shared.backing.write_all_at(at, &blob) {
+            // only if nothing was appended since, which `writing` makes the usual case
+            let _ = self.shared.append_at.compare_exchange(at + len, at, Ordering::AcqRel, Ordering::Acquire);
             return Err(io_err(format!(
                 "Could not write chunk {} of channel {slot} to the capture file",
                 key.chunk
@@ -644,25 +766,23 @@ impl CaptureStore {
     /// Reserves `len` bytes at the end of the backing for a `.lacap` blob the caller writes there;
     /// returns where they start.
     pub(crate) fn reserve(&self, len: u64) -> u64 {
-        self.append_at.fetch_add(len, Ordering::AcqRel)
+        self.shared.append_at.fetch_add(len, Ordering::AcqRel)
     }
 
     /// Moves the append position (after an index and footer were written behind the blobs).
     pub(crate) fn set_append_position(&self, at: u64) {
-        self.append_at.store(at, Ordering::Release);
+        self.shared.append_at.store(at, Ordering::Release);
     }
 
     /// Writes every cached item that is not in the backing yet (before saving).
     pub fn flush(&self) -> StoreResult<()> {
-        let mut cache = self.lock();
-        for key in cache.dirty_keys() {
-            if let Some(item) = cache.get(&key) {
-                if let Err(e) = self.write_item(key, &item) {
-                    cache.hold_dirty();
-                    let _ = self.write_failure.set(e.to_string());
-                    return Err(e);
-                }
-                cache.mark_clean(&key);
+        self.check_not_view()?;
+        let _writing = self.shared.writing.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = self.lock().dirty_keys();
+        for key in keys {
+            let item = self.lock().get(&key);
+            if let Some(item) = item {
+                self.write_out(key, &item)?;
             }
         }
         Ok(())
@@ -673,7 +793,7 @@ impl CaptureStore {
             return Err(StoreError::Damaged { slot, chunk, reason: "the blob length is impossible".into() });
         }
         let mut buf = vec![0u8; idx(loc.len)];
-        self.backing.read_exact_at(loc.offset, &mut buf).map_err(|e| {
+        self.shared.backing.read_exact_at(loc.offset, &mut buf).map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
                 StoreError::Damaged { slot, chunk, reason: "the file ends inside it".into() }
             } else {
@@ -689,8 +809,8 @@ impl CaptureStore {
     /// The payload of a completed, non-quiet chunk, from the cache or the backing.
     pub(crate) fn payload(&self, slot: usize, chunk: u64) -> StoreResult<Arc<Payload>> {
         let key = CacheKey { slot: u32::try_from(slot).unwrap_or(u32::MAX), chunk, part: Part::Payload };
-        let mut cache = self.lock();
-        if let Some(Cached::Payload(p)) = cache.get(&key) {
+        let held = self.held(&key);
+        if let Some(Cached::Payload(p)) = held {
             return Ok(p);
         }
         let s = self.summary(slot, chunk)?;
@@ -703,9 +823,7 @@ impl CaptureStore {
             return Err(damaged("it does not match the channel table".into()));
         }
         let p = Arc::new(p);
-        let out = cache.insert(key, Cached::Payload(p.clone()), false);
-        // a failed write keeps its items and is recorded; this read has what it needs
-        let _ = self.write_evicted(&mut cache, out);
+        self.keep_read(key, Cached::Payload(p.clone()));
         Ok(p)
     }
 
@@ -717,8 +835,8 @@ impl CaptureStore {
             return Ok(c.clone());
         }
         let key = CacheKey { slot: u32::try_from(slot).unwrap_or(u32::MAX), chunk, part: Part::CoarseLod };
-        let mut cache = self.lock();
-        if let Some(Cached::CoarseLod(c)) = cache.get(&key) {
+        let held = self.held(&key);
+        if let Some(Cached::CoarseLod(c)) = held {
             return Ok(c);
         }
         let damaged = |reason: String| StoreError::Damaged { slot, chunk, reason };
@@ -728,16 +846,15 @@ impl CaptureStore {
             .ok_or_else(|| damaged("its coarse LOD is neither in memory nor in the file".into()))?;
         let bytes = self.read_blob(slot, chunk, loc)?;
         let c = Arc::new(blob::decode_coarse(&bytes, key.slot, chunk).map_err(damaged)?);
-        let out = cache.insert(key, Cached::CoarseLod(c.clone()), false);
-        let _ = self.write_evicted(&mut cache, out);
+        self.keep_read(key, Cached::CoarseLod(c.clone()));
         Ok(c)
     }
 
     /// The fine LOD of a dense completed chunk, from the cache or the backing.
     pub(crate) fn fine_lod(&self, slot: usize, chunk: u64) -> StoreResult<Arc<FineLod>> {
         let key = CacheKey { slot: u32::try_from(slot).unwrap_or(u32::MAX), chunk, part: Part::FineLod };
-        let mut cache = self.lock();
-        if let Some(Cached::FineLod(f)) = cache.get(&key) {
+        let held = self.held(&key);
+        if let Some(Cached::FineLod(f)) = held {
             return Ok(f);
         }
         let s = self.summary(slot, chunk)?;
@@ -748,8 +865,7 @@ impl CaptureStore {
             .ok_or_else(|| damaged("its fine LOD is neither in memory nor in the file".into()))?;
         let bytes = self.read_blob(slot, chunk, loc)?;
         let f = Arc::new(blob::decode_fine(&bytes, key.slot, chunk).map_err(damaged)?);
-        let out = cache.insert(key, Cached::FineLod(f.clone()), false);
-        let _ = self.write_evicted(&mut cache, out);
+        self.keep_read(key, Cached::FineLod(f.clone()));
         Ok(f)
     }
 }

@@ -13,7 +13,7 @@ use super::{
 };
 
 /// The data of the chunk being written.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum OpenData {
     /// Chunk-relative transition positions so far.
     Offsets(Vec<u32>),
@@ -21,10 +21,10 @@ pub(crate) enum OpenData {
     Bits(Box<[u64]>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct OpenChunk {
     pub entry: Level,
-    pub data: OpenData,
+    pub data: Arc<OpenData>,
     pub transitions: u32,
 }
 
@@ -37,7 +37,7 @@ pub(crate) struct Completed {
 }
 
 /// One channel's chunks and its write position.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ChannelState {
     /// Level at sample 0.
     pub initial: Level,
@@ -61,19 +61,23 @@ impl ChannelState {
     /// Bytes this channel keeps in memory outside the cache: its summaries with their coarse
     /// LODs, and the chunk being written.
     pub fn heap_bytes(&self) -> usize {
-        let open = match self.open.as_ref().map(|o| &o.data) {
+        self.chunks.heap_bytes() + self.open_bytes()
+    }
+
+    /// The part of them in the chunk being written.
+    pub fn open_bytes(&self) -> usize {
+        match self.open.as_ref().map(|o| &*o.data) {
             Some(OpenData::Offsets(v)) => v.capacity() * 4,
             Some(OpenData::Bits(w)) => w.len() * 8,
             None => 0,
-        };
-        self.chunks.heap_bytes() + open
+        }
     }
 
     fn open_chunk(&mut self) -> &mut OpenChunk {
         let entry = self.level;
         self.open.get_or_insert_with(|| OpenChunk {
             entry,
-            data: OpenData::Offsets(Vec::new()),
+            data: Arc::new(OpenData::Offsets(Vec::new())),
             transitions: 0,
         })
     }
@@ -108,7 +112,7 @@ impl ChannelState {
             }
             let to = target.min(end);
             let (from, level) = (self.written_to - base, self.level);
-            if let OpenData::Bits(w) = &mut self.open_chunk().data {
+            if let OpenData::Bits(w) = Arc::make_mut(&mut self.open_chunk().data) {
                 bits::fill(w, from, to - base, level);
             }
             self.written_to = to;
@@ -138,7 +142,7 @@ impl ChannelState {
         // an edge must be at or after this: the write position, then the one after the last taken
         let mut next = written_to;
         let mut taken = 0;
-        match &mut open.data {
+        match Arc::make_mut(&mut open.data) {
             OpenData::Offsets(offsets) => {
                 let room = (MAX_OFFSETS as usize).saturating_sub(offsets.len());
                 for &edge in edges.iter().take(room) {
@@ -199,11 +203,12 @@ impl ChannelState {
         // The open chunk must exist before the level flips: its entry is the level before the edge.
         let open = self.open_chunk();
         open.transitions += 1;
-        match &mut open.data {
+        match Arc::make_mut(&mut open.data) {
             OpenData::Offsets(v) => {
                 v.push(off);
                 if v.len() > MAX_OFFSETS as usize {
-                    open.data = OpenData::Bits(offsets_to_bits(open.entry, v, u64::from(off) + 1));
+                    let bits = offsets_to_bits(open.entry, v, u64::from(off) + 1);
+                    open.data = Arc::new(OpenData::Bits(bits));
                 }
             }
             OpenData::Bits(w) => bits::fill(w, u64::from(off), u64::from(off) + 1, level),
@@ -237,16 +242,17 @@ impl ChannelState {
             let (t, last) = bits::count_transitions(src, off + p, m, prev);
             let t = u32::try_from(t).unwrap_or(u32::MAX);
             let open = self.open_chunk();
-            let fits = matches!(open.data, OpenData::Offsets(_)) && open.transitions + t <= MAX_OFFSETS;
+            let fits = matches!(*open.data, OpenData::Offsets(_)) && open.transitions + t <= MAX_OFFSETS;
             if fits {
-                if let OpenData::Offsets(v) = &mut open.data {
+                if let OpenData::Offsets(v) = Arc::make_mut(&mut open.data) {
                     bits::for_each_transition(src, off + p, m, prev, |r| v.push(off32(at + r)));
                 }
             } else {
-                if let OpenData::Offsets(v) = &open.data {
-                    open.data = OpenData::Bits(offsets_to_bits(open.entry, v, at));
+                if let OpenData::Offsets(v) = &*open.data {
+                    let bits = offsets_to_bits(open.entry, v, at);
+                    open.data = Arc::new(OpenData::Bits(bits));
                 }
-                if let OpenData::Bits(w) = &mut open.data {
+                if let OpenData::Bits(w) = Arc::make_mut(&mut open.data) {
                     bits::copy(w, at, src, off + p, m);
                 }
             }
@@ -285,10 +291,10 @@ impl ChannelState {
                 (Some(_), Some(Payload::Bits(w))) => OpenData::Bits(w.clone()),
                 _ => OpenData::Offsets(Vec::new()),
             };
-            self.open = Some(OpenChunk { entry, data, transitions: 0 });
+            self.open = Some(OpenChunk { entry, data: Arc::new(data), transitions: 0 });
         }
         self.level = match &mut self.open {
-            Some(open) if within > 0 => match &mut open.data {
+            Some(open) if within > 0 => match Arc::make_mut(&mut open.data) {
                 OpenData::Offsets(v) => {
                     v.retain(|&o| u64::from(o) < within);
                     open.transitions = off32(v.len() as u64);
@@ -374,7 +380,7 @@ fn finalise(
     let entry = open.entry;
     let mut summary = ChunkSummary::quiet(chunk, 1, entry);
     summary.exit = exit;
-    match open.data {
+    match Arc::unwrap_or_clone(open.data) {
         OpenData::Offsets(offs) => {
             let t = off32(offs.len() as u64);
             if t == 0 {

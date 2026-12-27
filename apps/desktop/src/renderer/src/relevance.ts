@@ -18,6 +18,13 @@ export interface EngineEvent {
   total?: number;
 }
 
+/**
+ * Whether what was decoded still changes all the time, so that it is read again seldom: while the
+ * capture runs, and after its end until its decoders have read all of it (#396).
+ */
+export const growing = (state: string, decoders: readonly ({ decoding?: boolean | undefined } | undefined)[]): boolean =>
+  state === 'capturing' || decoders.some((d) => d?.decoding);
+
 /** The session summary: anything recorded, captures, leases; views only from others. */
 export const sessionNeeds = (e: EngineEvent): boolean =>
   ['state.changed', 'capture.done', 'capture.limit', 'lease.changed', 'device.disconnected'].includes(e.event) ||

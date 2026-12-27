@@ -8,7 +8,7 @@ import { Button, Icon } from '@logica/ui';
 import { bridge, client } from '../bridge.ts';
 import { count, int, tick, time } from '../format.ts';
 import { jumpTo, setBottomOpen, useEventCount, useStore, type CaptureInfo } from '../store.ts';
-import { tableNeeds } from '../relevance.ts';
+import { growing, tableNeeds } from '../relevance.ts';
 import { addPage, againLimit, type Paged } from '../pages.ts';
 import { Splitter, useSize } from '../Splitter.tsx';
 import { useNewest } from '../asking.ts';
@@ -25,7 +25,7 @@ export function Decoded({ capture }: { capture: CaptureInfo }) {
   const height = useSize('bottom');
   const [chosen, setChosen] = useState<string | null>(null);
   const decoder = capture.decoders.find((d) => d.id === chosen) ?? capture.decoders[0];
-  const capturing = capture.state === 'capturing';
+  const capturing = growing(capture.state, [decoder]);
   /** The frames read so far, how many match in all, and where the next page starts (null: none). */
   const [data, setData] = useState<(Paged<Frame> & { of: string }) | null>(null);
   const shown = useRef(data);

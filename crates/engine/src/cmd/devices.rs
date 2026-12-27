@@ -592,6 +592,17 @@ pub(crate) fn start(e: &mut Engine, ctx: &Ctx, i: CaptureStartIn) -> Result<Done
             r
         })
     };
+    let guard = crate::intake::Guard {
+        config: e.cfg.guard.clone(),
+        folder: e.cfg.data_dir.clone(),
+        meter: e.meter.clone(),
+        capture: id.clone(),
+    };
+    let intake = if e.cfg.intake_thread {
+        crate::intake::Handle::on_a_thread(feed, target, stop.clone(), guard)
+    } else {
+        crate::intake::Handle::polled(feed, target, stop.clone(), guard)
+    };
     let running = Running {
         devices: ids.clone(),
         capture: id.clone(),
@@ -599,10 +610,11 @@ pub(crate) fn start(e: &mut Engine, ctx: &Ctx, i: CaptureStartIn) -> Result<Done
         source,
         stop,
         handle,
-        feed,
-        target: Some(target),
+        intake,
         samples,
         begun: false,
+        ended: false,
+        slice: crate::engine::DECODE_SLICE,
         failed: None,
         reported: 0,
         warned: Vec::new(),
@@ -612,7 +624,7 @@ pub(crate) fn start(e: &mut Engine, ctx: &Ctx, i: CaptureStartIn) -> Result<Done
     let wait = i.wait.unwrap_or(true);
     let mut capture = None;
     if wait {
-        if let Some(why) = e.finish_running(running) {
+        if let Some(why) = e.finish_running(running, crate::engine::END_WAIT) {
             return Err(err(
                 ErrorCode::Failed,
                 format!("The capture did not start on {}: {}", ids.join(" and "), why.trim()),
@@ -636,7 +648,7 @@ pub(crate) fn stop(e: &mut Engine, ctx: &Ctx, i: DeviceRef) -> Result<Done, Comm
         .ok_or_else(|| err(ErrorCode::InvalidInput, format!("No capture is running on {}.", i.device)))?;
     let r = e.running.remove(k);
     r.stop.stop();
-    e.finish_running(r);
+    e.finish_running(r, crate::engine::END_WAIT);
     Ok(Done::never(out(&Nothing {}), format!("stopped the capture on {}", i.device)))
 }
 

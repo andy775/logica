@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::time::Instant;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,7 @@ use logica_protocols::analyse::{Halt, LiveDecode, Room};
 use logica_protocols::types::{DataFormat, DecodeResult, FrameKind, ProblemCode, Roles, Settings};
 
 use crate::contract::Actor;
+use crate::engine::{DECODE_SLICE, END_WAIT, next_slice};
 use crate::guard::Allowance;
 use crate::stack::LiveStack;
 use crate::starts::{DecoderStart, WholePackets};
@@ -64,6 +66,21 @@ impl Live {
         }
     }
 
+    /// [`Live::advance`] for a decode that joins a capture later: it reads for `END_WAIT` at most,
+    /// and the rest follows with the polls. A stacked decoder reads what there is.
+    pub fn join(
+        &mut self,
+        store: &CaptureStore,
+        below: Option<&DecodeResult>,
+        into: &mut DecodeResult,
+        room: Room,
+    ) -> Result<(), Halt> {
+        match self {
+            Live::Wires(live) => join(live, store, into, room),
+            Live::Stack(_) => self.advance(store, below, into, room).map(|_| ()),
+        }
+    }
+
     /// The capture ended at `end`: decodes the rest and what is pending.
     pub fn finish(
         self,
@@ -87,6 +104,24 @@ impl Live {
             Live::Stack(_) => 0,
         }
     }
+}
+
+/// [`Live::join`] for what reads the channels.
+pub fn join(
+    live: &mut LiveDecode,
+    store: &CaptureStore,
+    into: &mut DecodeResult,
+    room: Room,
+) -> Result<(), Halt> {
+    let began = Instant::now();
+    let mut slice = DECODE_SLICE;
+    while live.position() < store.sample_count() && began.elapsed() < END_WAIT {
+        let part = Instant::now();
+        let to = live.position().saturating_add(slice);
+        live.advance(&store.reader_to(to), into, room)?;
+        slice = next_slice(slice, part.elapsed());
+    }
+    Ok(())
 }
 
 const NOTHING_BELOW: &str = "the decoder it reads is gone.";
@@ -134,6 +169,15 @@ impl Decoder {
             }
         }
         Decoder { config, result, lanes: lanes.into_iter().collect(), channels, live: None, start: None }
+    }
+
+    /// Everything before this sample has been read by the decode that follows the capture. A stacked
+    /// decoder has none: it follows the one it reads.
+    pub fn position(&self) -> Option<Sample> {
+        match &self.live {
+            Some(Live::Wires(live)) => Some(live.position()),
+            _ => None,
+        }
     }
 
     /// Adds the lanes of frames from index `from` on.
@@ -277,6 +321,26 @@ impl Capture {
     pub fn seconds(&self, s: Sample) -> f64 {
         s as f64 / self.meta.sample_rate_hz
     }
+
+    /// Everything before this sample has been read by all that follow the capture.
+    pub fn decoded_to(&self) -> Sample {
+        let decoders = self.decoders.values().filter_map(Decoder::position);
+        let analog = self.analog.values().filter_map(|a| a.position());
+        decoders.chain(analog).chain([self.store.sample_count()]).min().unwrap_or(0)
+    }
+
+    /// Whether decoders or virtual analog channels have more to come: the capture runs, or they
+    /// still read one that ended.
+    pub fn is_decoding(&self) -> bool {
+        self.decoders.values().any(|d| d.live.is_some()) || self.analog.values().any(|a| a.live.is_some())
+    }
+
+    /// Shows a newer state of a running capture, without what a ring capture dropped already.
+    pub(crate) fn show(&mut self, store: CaptureStore) {
+        let first = self.store.first_sample();
+        self.store = store;
+        self.store.drop_before(first);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -309,6 +373,13 @@ pub struct DecoderSummary {
     /// (`wholePackets`); absent when it begins where the kept part does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<DecoderStart>,
+    /// More is still to come: the capture runs, or it ended and is still being decoded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decoding: bool,
+    /// While `decoding`: everything before this sample has been read. Absent for a stacked decoder,
+    /// which is as far as the one it reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoded_to: Option<Sample>,
 }
 
 impl DecoderSummary {
@@ -323,6 +394,8 @@ impl DecoderSummary {
             problem_counts: d.result.problem_counts.clone(),
             notes: d.result.notes.clone(),
             start: d.start.clone(),
+            decoding: d.live.is_some(),
+            decoded_to: d.position(),
         }
     }
 }

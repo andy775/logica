@@ -7,6 +7,7 @@ import { client } from '../bridge.ts';
 import { inspect, run, type CaptureInfo } from '../store.ts';
 import { askIn, stacksKey, stacksSet, type StackOption, type StacksAnswer } from '../stackoptions.ts';
 import { useNewest } from '../asking.ts';
+import { growing } from '../relevance.ts';
 
 export { suggested, type StackOption } from '../stackoptions.ts';
 
@@ -15,7 +16,7 @@ export function useStacks(capture: CaptureInfo): Record<string, StackOption[]> {
   /** The answers, by capture and decoder: two captures can have decoders of the same id. */
   const [known, setKnown] = useState<Record<string, StacksAnswer>>({});
   const newest = useRef(known);
-  const capturing = capture.state === 'capturing';
+  const capturing = growing(capture.state, capture.decoders);
   const asks = capture.decoders.map((d) => ({
     of: `${capture.id}/${d.id}`,
     decoder: d.id,

@@ -55,6 +55,19 @@ the finished capture gives. `capture` with `stop` ends it early; what arrived is
 If data was lost, or if the device cannot tell whether any was (a DLA stream carries no counter),
 the capture says so in its notes, and every summary repeats it.
 
+### If samples are lost
+
+At high rates the computer has to take in up to 250 MB every second. When it cannot, the device's memory fills
+up and samples are lost; Logica says so and marks where.
+
+- Close programs that use the processor a lot, and leave some room on the disk.
+- Use fewer channels, or a lower sample rate.
+- On Linux a very busy computer loses samples sooner than on macOS and Windows, where Logica's receiving
+  goes before other programs.
+- If captures lose samples that Logica 0.2 took in without a loss, start Logica with the environment variable
+  `LOGICA_INTAKE` set to `poll`. It then receives the old way. A long request, such as adding a decoder,
+  can cost samples that way. This setting is there for one release only, so please report what you saw.
+
 ## Keep only the newest part
 
 A Stream capture "until I stop it" can run for days when it keeps only its newest part: switch on

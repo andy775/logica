@@ -503,6 +503,11 @@ impl LiveDecode {
         Ok(LiveDecode { decoder: protocol.create(&setup, None)?, slots, pos: start })
     }
 
+    /// Everything before this sample has been read.
+    pub fn position(&self) -> Sample {
+        self.pos
+    }
+
     /// Pushes the edges up to the store's current end and appends what the decoder emitted to
     /// `into`, which takes no more memory than `room` allows. Returns whether anything was appended.
     /// After an error the decode is over; what was decoded until then is in `into`.

@@ -81,6 +81,7 @@ set; the engine's tests leave USB off, so an attached analyser does not change w
 | `LOGICA_DATA_DIR` | The data folder (working captures, the lock file, logs) instead of the default |
 | `LOGICA_USB=0` | Do not look for USB analysers |
 | `LOGICA_GUARD` | The capture guard's limits in bytes, any of `memory-warn=…,memory-end=…,decoded-end=…,disk-warn=…,disk-end=…`; defaults: half and three quarters of the machine's memory, a quarter of it (at most 6 GB) for decoded data, 10 GB and 5 GB free on the working folder's disk |
+| `LOGICA_INTAKE` | `poll`: take a running capture's data in between commands, as up to Logica 0.2, instead of on a thread of its own. Only for this release, if the thread causes trouble |
 | `LOGICA_VLA` | Where to look for virtual analysers: comma-separated `host:port`; default `127.0.0.1:7171` to `7174` |
 | `LOGICA_TEST_FIRMWARE_DEVICE=<ms>` | The app's engine offers a pretend analyser that waits for firmware, for tests of the update dialog; the number is how long a hundredth of its update takes |
 | `LOGICA_TEST_DLA=<state>` | The app's engine offers a pretend DLA-32 Plus, for tests of what the window says about its firmware: `runs <firmware>` (`runs Logica 0.1.0`, `runs 1.3`), `usb2 <firmware>`, `no-design <firmware>` or `waits` (in its bootloader) |
