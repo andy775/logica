@@ -11,6 +11,9 @@
 //! dropped, also after an error or a panic. Elsewhere than on macOS, and when the system refuses
 //! the policy, nothing is changed: [`waker`] gives none and the transport waits as it always did.
 //!
+//! [`keep_up`] is for a thread that takes in what the reader delivers. On Windows it gets the highest
+//! priority a program may give without special rights, which is not real time.
+//!
 //! A thread in real time that computes without a pause does not take a core for good: the system
 //! takes the policy from one that runs far longer than it said.
 
@@ -86,7 +89,8 @@ impl Drop for Stream {
     }
 }
 
-/// The calling thread is scheduled in real time until this is dropped.
+/// The calling thread goes before others until this is dropped: in real time on macOS, with a raised
+/// priority on Windows, and as it was elsewhere or when the system refuses.
 #[must_use = "the thread has the policy only as long as this is kept"]
 pub struct KeepUp {
     /// It belongs to the thread that made it.
@@ -96,14 +100,14 @@ pub struct KeepUp {
 /// Starts it for a thread that takes in a stream another one reads. It must not wait for a disk in
 /// real time ([`step_aside`]).
 pub fn keep_up() -> KeepUp {
-    KEEPS_UP.set(imp::time_constraint(imp::this_thread()));
+    KEEPS_UP.set(imp::raise());
     KeepUp { own_thread: PhantomData }
 }
 
 impl Drop for KeepUp {
     fn drop(&mut self) {
         if KEEPS_UP.take() {
-            imp::standard(imp::this_thread());
+            imp::lower();
         }
     }
 }
@@ -115,13 +119,13 @@ pub fn step_aside<T>(work: impl FnOnce() -> T) -> T {
     struct Back;
     impl Drop for Back {
         fn drop(&mut self) {
-            KEEPS_UP.set(imp::time_constraint(imp::this_thread()));
+            KEEPS_UP.set(imp::raise());
         }
     }
     if !KEEPS_UP.take() {
         return work();
     }
-    imp::standard(imp::this_thread());
+    imp::lower();
     let _back = Back;
     work()
 }
@@ -194,6 +198,22 @@ mod imp {
         unsafe { thread_policy_set(thread, STANDARD, std::ptr::null(), 0) };
     }
 
+    /// The calling thread goes before others, and whether the system allowed it.
+    pub fn raise() -> bool {
+        time_constraint(this_thread())
+    }
+
+    /// The calling thread is one among others again.
+    pub fn lower() {
+        standard(this_thread());
+    }
+
+    /// Whether the calling thread goes before others now.
+    #[cfg(test)]
+    pub fn raised() -> bool {
+        in_real_time(this_thread())
+    }
+
     /// Whether the thread has the time constraint policy, as the system says.
     #[cfg(test)]
     pub fn in_real_time(thread: Port) -> bool {
@@ -230,6 +250,57 @@ mod imp {
     }
 
     pub const fn standard(_: Port) {}
+
+    #[cfg(not(windows))]
+    pub const fn raise() -> bool {
+        false
+    }
+
+    #[cfg(not(windows))]
+    pub const fn lower() {}
+
+    #[cfg(windows)]
+    pub use windows::*;
+
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    mod windows {
+        use std::ffi::{c_int, c_void};
+
+        // <winbase.h>
+        const NORMAL: c_int = 0;
+        const HIGHEST: c_int = 2;
+
+        unsafe extern "system" {
+            safe fn GetCurrentThread() -> *mut c_void;
+            fn SetThreadPriority(thread: *mut c_void, priority: c_int) -> c_int;
+        }
+
+        fn set(priority: c_int) -> bool {
+            // SAFETY: the handle always stands for the calling thread and need not be closed.
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+        }
+
+        /// The calling thread goes before others, and whether the system allowed it.
+        pub fn raise() -> bool {
+            set(HIGHEST)
+        }
+
+        /// The calling thread is one among others again.
+        pub fn lower() {
+            set(NORMAL);
+        }
+
+        /// Whether the calling thread goes before others now.
+        #[cfg(test)]
+        pub fn raised() -> bool {
+            unsafe extern "system" {
+                fn GetThreadPriority(thread: *mut c_void) -> c_int;
+            }
+            // SAFETY: as in `set`.
+            unsafe { GetThreadPriority(GetCurrentThread()) == HIGHEST }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -332,9 +403,9 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     fn a_thread_that_keeps_up_steps_aside_for_the_disk_and_leaves_at_the_end() {
-        let now = || imp::in_real_time(imp::this_thread());
+        let now = imp::raised;
         std::thread::spawn(move || {
             assert!(!step_aside(now));
             let keeps = keep_up();
