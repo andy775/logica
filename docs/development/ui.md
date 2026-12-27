@@ -211,7 +211,8 @@ command exists for agents and the command line too (ADR 0001).
   trigger and the markers, and the view as a window in it. The window is dragged, a click
   elsewhere centres the view there, a double click shows everything, and with the focus the
   arrow keys, Page Up and Down, Home and End move the view. While a capture runs it is drawn
-  again twice a second.
+  again twice a second. The engine's buckets can be longer than a column of it; a
+  bucket's transitions are then shared out over the columns it covers.
 - A virtual analog channel's row is made taller or shorter at its lower edge, by dragging it
   or with the arrow keys when it has the focus (40 to 800 pixels); the change is one command.
 - Groups made by hand: a channel's Group field in the inspector puts it under that name with the
@@ -314,7 +315,9 @@ data, only what it draws. While the view moves, one read is always under way and
 for where the view is by then (`newest.ts`), so the picture follows a wheel or a drag instead of
 waiting for it to rest; each read covers the view and as much again to either side
 (`readRange`), so what comes into view while panning or zooming out is drawn before its own
-answer arrives. What was read but lies outside the view is not drawn, and a stretch that reaches
+answer arrives. The minimap and the look for devices keep to one read at a time too, and a window that cannot be
+seen (minimised, hidden or covered) asks for none of these (`asking.ts`): every read takes the engine's time
+from a running capture (#396). What was read but lies outside the view is not drawn, and a stretch that reaches
 out of the view (the selection, a marker's stretch) is cut off just outside it (`stretchToX`): a
 canvas computes with too little precision for an end billions of pixels away. A live view that
 follows the newest data reads only itself. The person's own panning is sent to the engine throttled and not

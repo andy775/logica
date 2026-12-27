@@ -3,6 +3,7 @@
 import type { KeyboardEvent, PointerEvent } from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { CommandError } from '@logica/api';
+import { useNewest, useShown } from '../asking.ts';
 import { bridge, client } from '../bridge.ts';
 import { time } from '../format.ts';
 import { activity, dragTo, grab, rangeForKey, windowAt } from '../minimap.ts';
@@ -11,7 +12,7 @@ import type { CaptureInfo, ViewState } from '../store.ts';
 // The strip is always there, also before a live capture has its first data: its width is
 // measured once, when it appears.
 const HEIGHT = 28;
-/** How often a running capture's overview is asked for again, in milliseconds. */
+/** How often a running capture's overview is asked for again at most, in milliseconds. */
 const LIVE_MS = 500;
 
 export function Minimap({
@@ -38,6 +39,7 @@ export function Minimap({
   const count = capture.sampleCount;
   const rate = capture.sampleRateHz;
   const capturing = capture.state === 'capturing';
+  const shown = useShown();
 
   useEffect(() => {
     const el = box.current;
@@ -49,13 +51,24 @@ export function Minimap({
 
   // a running capture grows all the time: its overview is asked for at a steady pace instead
   useEffect(() => {
-    if (!capturing) return;
+    if (!capturing || !shown) return;
     const t = window.setInterval(() => setTick((n) => n + 1), LIVE_MS);
     return () => window.clearInterval(t);
-  }, [capturing]);
+  }, [capturing, shown]);
 
   const countRef = useRef(count);
   countRef.current = count;
+  const captureId = useRef(capture.id);
+  captureId.current = capture.id;
+  // an answer can take longer than the pace: the next is asked for once it is here
+  const askOverview = useNewest<{ capture: string; to: number; width: number }>(({ capture: of, to, width: columns }) =>
+    client
+      .run('waveform.get', { capture: of, from: 0, to, buckets: Math.min(8192, columns), decoders: false })
+      .then((w) => {
+        if (of === captureId.current) setBusy(activity(w.traces, w.from, w.to, w.bucket, columns));
+      })
+      .catch((e: unknown) => bridge().log('warn', `the minimap's waveform.get failed: ${e instanceof CommandError ? e.message : String(e)}`)),
+  );
   const when = capturing ? `live:${tick}` : `${count}:${changes}`;
   useEffect(() => {
     const to = countRef.current;
@@ -63,17 +76,8 @@ export function Minimap({
       setBusy([]);
       return;
     }
-    let stale = false;
-    client
-      .run('waveform.get', { capture: capture.id, from: 0, to, buckets: Math.min(8192, width), decoders: false })
-      .then((w) => {
-        if (!stale) setBusy(activity(w.traces, w.from, w.to, w.bucket, width));
-      })
-      .catch((e: unknown) => bridge().log('warn', `the minimap's waveform.get failed: ${e instanceof CommandError ? e.message : String(e)}`));
-    return () => {
-      stale = true;
-    };
-  }, [capture.id, width, when]);
+    if (shown) askOverview({ capture: capture.id, to, width });
+  }, [capture.id, width, when, shown, askOverview]);
 
   const win = useMemo(() => windowAt(view, count, width), [view, count, width]);
 

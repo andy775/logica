@@ -27,8 +27,34 @@ use crate::guard::{GuardConfig, Stage, Watch};
 use crate::live::Delivery;
 use crate::state::Capture;
 
-/// Longest a poll spends taking in device data, so commands stay responsive while capturing.
+/// How long a poll takes in device data at least, if there is any. It takes in for as long again
+/// as commands have run since ([`Away`]), so that what the device brings catches up.
 const POLL_BUDGET: Duration = Duration::from_millis(25);
+
+/// The longest a poll takes in device data, so that a device faster than this computer does not
+/// keep commands waiting for good (the stop among them).
+const POLL_MOST: Duration = Duration::from_secs(1);
+
+/// How long commands have run that polls have not made up for: while one runs, nothing takes in
+/// what the devices bring.
+#[derive(Debug, Default)]
+struct Away(Duration);
+
+impl Away {
+    fn ran(&mut self, command: Duration) {
+        self.0 += command;
+    }
+
+    /// How long the next poll may take in data.
+    fn budget(&self) -> Duration {
+        (POLL_BUDGET + self.0).min(POLL_MOST)
+    }
+
+    /// A poll took `spent` of its `budget`. With time left, nothing was waiting any more.
+    fn polled(&mut self, spent: Duration, budget: Duration) {
+        self.0 = if spent < budget { Duration::ZERO } else { self.0.saturating_sub(spent) };
+    }
+}
 
 pub struct EngineConfig {
     /// Where working `.lacap` files of new captures and imports go; memory when `None`.
@@ -203,6 +229,7 @@ pub struct Engine {
     pub(crate) devices: BTreeMap<String, OpenDevice>,
     pub(crate) leases: BTreeMap<String, Actor>,
     pub(crate) running: Vec<Running>,
+    away: Away,
     /// Devices disconnected because their driver panicked, with why; until connected again.
     pub(crate) lost: BTreeMap<String, String>,
     /// The person's "stop agent actions" switch (`docs/development/ui.md`): agents' capture and output commands
@@ -259,6 +286,7 @@ impl Engine {
             devices: BTreeMap::new(),
             leases: BTreeMap::new(),
             running: Vec::new(),
+            away: Away::default(),
             lost: BTreeMap::new(),
             agents_paused: false,
             catalogue: Vec::new(),
@@ -391,6 +419,13 @@ impl Engine {
     /// it only reads), and tells every subscriber.
     pub fn execute(&mut self, actor: &Actor, inv: &Invocation) -> Result<Value, CommandError> {
         self.poll();
+        let began = Instant::now();
+        let result = self.perform(actor, inv);
+        self.away.ran(began.elapsed());
+        result
+    }
+
+    fn perform(&mut self, actor: &Actor, inv: &Invocation) -> Result<Value, CommandError> {
         let s = spec(&inv.command).ok_or_else(|| {
             err(
                 ErrorCode::NotFound,
@@ -621,12 +656,15 @@ impl Engine {
     }
 
     /// Takes in what running captures delivered and collects finished ones; called before every
-    /// command and, while capturing, regularly by the host.
+    /// command and, while capturing, regularly by the host. It gets as much time as the commands
+    /// before it took, so that it catches up after them (issue #396).
     pub fn poll(&mut self) {
+        let began = Instant::now();
+        let budget = self.away.budget();
         let mut i = 0;
         while i < self.running.len() {
             let mut r = self.running.remove(i);
-            self.pump(&mut r, Some(Instant::now() + POLL_BUDGET));
+            self.pump(&mut r, Some((began + budget).max(Instant::now() + POLL_BUDGET)));
             if r.handle.is_finished() {
                 self.finish_running(r);
             } else {
@@ -634,6 +672,7 @@ impl Engine {
                 i += 1;
             }
         }
+        self.away.polled(began.elapsed(), budget);
         if !self.running.is_empty() {
             self.guard();
         }
@@ -1081,5 +1120,35 @@ mod usb_switch {
         assert!(usb_enabled(None), "people get their analyser without setting anything");
         assert!(usb_enabled(Some("1")) && usb_enabled(Some("")) && usb_enabled(Some("yes")));
         assert!(!usb_enabled(Some("0")) && !usb_enabled(Some(" 0\n")), "tests set 0");
+    }
+}
+
+#[cfg(test)]
+mod away {
+    use super::*;
+
+    #[test]
+    fn the_intake_gets_as_long_as_the_commands_took() {
+        let ms = Duration::from_millis;
+        let mut away = Away::default();
+        assert_eq!(away.budget(), POLL_BUDGET);
+        away.ran(ms(300));
+        away.ran(ms(100));
+        assert_eq!(away.budget(), POLL_BUDGET + ms(400));
+        // not done yet: what is left is still owed
+        away.polled(ms(425), ms(425));
+        assert_eq!(away.budget(), POLL_BUDGET);
+        // caught up before the time was over: nothing is owed
+        away.ran(ms(400));
+        away.polled(ms(30), ms(425));
+        assert_eq!(away.budget(), POLL_BUDGET);
+        // a long command is made up for in pieces, so that a stop gets its turn
+        away.ran(ms(3_000));
+        assert_eq!(away.budget(), POLL_MOST);
+        away.polled(POLL_MOST, POLL_MOST);
+        assert_eq!(away.budget(), POLL_MOST);
+        away.polled(POLL_MOST, POLL_MOST);
+        away.polled(POLL_MOST, POLL_MOST);
+        assert_eq!(away.budget(), POLL_BUDGET);
     }
 }

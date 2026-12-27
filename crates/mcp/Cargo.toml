@@ -33,5 +33,9 @@ rmcp = { version = "3.10", default-features = false, features = ["client", "tran
 name = "tools"
 harness = false
 
+[[bench]]
+name = "readers"
+harness = false
+
 [lints]
 workspace = true

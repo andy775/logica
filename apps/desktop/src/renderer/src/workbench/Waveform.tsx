@@ -17,7 +17,7 @@ import { formatValue, tickCount, valueLines, valueRange, valueTicks, valueTickSt
 import { Minimap } from './Minimap.tsx';
 import { moved, type Place } from '../markermove.ts';
 import { clampRange, pan, readRange, sampleToX, stretchToX, wheelAction, xToSample, zoomAt, type Range } from '../viewmath.ts';
-import { newest, type Newest } from '../newest.ts';
+import { useNewest, useShown } from '../asking.ts';
 import { place, SNAP_EDGES, snapTo, type Fetched, type Snap } from '../measuretool.ts';
 import { withoutMod } from '../commands.ts';
 import { dimmedUntil } from '../ring.ts';
@@ -117,22 +117,6 @@ function flag(g: CanvasRenderingContext2D, x: number, text: string, fill: string
   g.font = `600 10px ${k.ui}`;
   g.fillText(text, Math.round(x - 8) + (w - g.measureText(text).width) / 2, SCALE - 8);
   return w;
-}
-
-/** `newest` for as long as the component is there: asks for the newest thing, one read at a time. */
-function useNewest<T>(read: (t: T, superseded: () => boolean) => Promise<void>): (t: T) => void {
-  const fn = useRef(read);
-  fn.current = read;
-  const reader = useRef<Newest<T> | null>(null);
-  useEffect(() => {
-    const n = newest<T>((t, superseded) => fn.current(t, superseded));
-    reader.current = n;
-    return () => {
-      n.stop();
-      reader.current = null;
-    };
-  }, []);
-  return useCallback((t: T) => reader.current?.ask(t), []);
 }
 
 export function Waveform({
@@ -235,6 +219,7 @@ export function Waveform({
   // then (newest.ts), so the picture follows a wheel or a drag instead of waiting for it to rest.
   // More than the view is read (readRange), so what comes into view is drawn before its own
   // answer is here.
+  const shown = useShown();
   const captureId = useRef(capture.id);
   captureId.current = capture.id;
   const empty = count === 0 || asked.to <= asked.from;
@@ -260,8 +245,9 @@ export function Waveform({
       setFailed(null);
       return;
     }
+    if (!shown) return;
     askWave({ capture: capture.id, ...readRange(asked, width, count, !follow) });
-  }, [capture.id, asked.from, asked.to, width, changes, retry, empty, count, follow, askWave]);
+  }, [capture.id, asked.from, asked.to, width, changes, retry, empty, count, follow, shown, askWave]);
 
   // the values of the virtual analog channels in view, in their units (ADR 0010); a scaling or
   // style change arrives as a new session, so the channel list is part of what is asked for
@@ -282,9 +268,10 @@ export function Waveform({
       setValues(new Map());
       return;
     }
+    if (!shown) return;
     askValues({ capture: capture.id, ids, key: analogKey, ...readRange(view, width, count, !follow) });
     // analogKey stands for capture.analog
-  }, [capture.id, view.from, view.to, width, analogChanges, analogKey, empty, count, follow, askValues]);
+  }, [capture.id, view.from, view.to, width, analogChanges, analogKey, empty, count, follow, shown, askValues]);
 
   const draw = useCallback(() => {
     const c = canvas.current;

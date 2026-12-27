@@ -7,6 +7,8 @@ import { useEffect, useRef, useState } from 'react';
 import { create } from 'zustand';
 import { CommandError, type CommandName, type Input, type Output } from '@logica/api';
 import type { Target } from './firmwareoffer.ts';
+import { useShown } from './asking.ts';
+import { newest } from './newest.ts';
 import { bridge, client, type EngineState, type Env, type McpStatus, type Settings } from './bridge.ts';
 import { captureFailure, captureLimit, sessionLiveNeeds, sessionNeeds, type EngineEvent } from './relevance.ts';
 import { adoptEngineView, centreOn, type Range } from './viewmath.ts';
@@ -545,28 +547,32 @@ const listed = (devices: Listed[]): string =>
   JSON.stringify(devices.map((d) => [d.info.id, d.connected, d.capturing, d.holder ?? null, d.info.waiting ?? null, d.info.problem ?? null, d.info.firmware ?? null, d.outputs?.map((o) => o.enabled) ?? []]));
 
 /**
- * While `on`, looks for devices every two seconds (a virtual analyser or a plugged-in device can
+ * While `on` and the window can be seen, looks for devices every two seconds (a virtual analyser or a plugged-in device can
  * appear or go at any time; the engine only looks when asked) and reads the session again while
  * what was found differs from what the session on screen shows. Comparing with the screen, not
  * with the last look, means a session read that was lost or overtaken is made good at the next
  * look. Quiet: no busy label, and a failure is left to the next look.
  */
 export function useDeviceWatch(on: boolean): void {
+  const shown = useShown();
   useEffect(() => {
-    if (!on) return;
+    if (!on || !shown) return;
     let alive = true;
-    const look = () =>
+    // one look at a time, as one can take longer than two seconds
+    const looks = newest<null>(() =>
       client
         .run('device.list', {})
         .then((r) => {
           if (alive && listed(r.devices) !== listed(get().session?.devices ?? [])) refresh();
         })
-        .catch(() => {});
-    void look();
-    const t = window.setInterval(() => void look(), DEVICE_WATCH_MS);
+        .catch(() => {}),
+    );
+    looks.ask(null);
+    const t = window.setInterval(() => looks.ask(null), DEVICE_WATCH_MS);
     return () => {
       alive = false;
+      looks.stop();
       window.clearInterval(t);
     };
-  }, [on]);
+  }, [on, shown]);
 }
