@@ -92,7 +92,7 @@ impl VirtualDriver for Driver {
     fn enumerate(&self) -> Vec<DeviceInfo> {
         let mut info = logica_synthetic::SyntheticDriver.enumerate().remove(0);
         (info.id, info.driver) = (ID.into(), "test".into());
-        if self.0.load(Ordering::Acquire) % 2 == 0 { vec![info] } else { Vec::new() }
+        if self.0.load(Ordering::Acquire).is_multiple_of(2) { vec![info] } else { Vec::new() }
     }
     fn open(&self, _: &str) -> Result<Box<dyn Device>, DeviceError> {
         let info = self.enumerate().pop().ok_or_else(|| DeviceError::new("No analyser is connected."))?;
