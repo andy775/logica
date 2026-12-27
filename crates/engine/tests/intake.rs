@@ -192,6 +192,19 @@ fn state(e: &mut Engine, capture: &str) -> Value {
     state_of(e, capture).expect("the capture is there")
 }
 
+/// That no decoder of the capture was cut short by the memory limit for decoded data, so that a
+/// failure on a small computer names its reason.
+fn all_was_decoded(e: &mut Engine, capture: &str) {
+    for d in state(e, capture)["decoders"].as_array().unwrap() {
+        let said = d["notes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|n| n.as_str().unwrap().starts_with("Decoding stopped at "));
+        assert!(said.is_none(), "{}: {said:?}", d["id"]);
+    }
+}
+
 fn state_of(e: &mut Engine, capture: &str) -> Option<Value> {
     let s = run(e, "session.get", json!({}));
     s["captures"].as_array().unwrap().iter().find(|c| c["id"] == capture).cloned()
@@ -289,6 +302,7 @@ fn two_captures_stay_whole_beside_decoders_and_reads() {
     let after = run(e, "decoder.add", uart)["decoder"]["id"].as_str().unwrap().to_string();
     let mut frames = |d: &str| run(e, "decoder.frames", json!({ "capture": a, "decoder": d, "limit": 1000 }));
     let (live, after) = (frames(&live), frames(&after));
+    all_was_decoded(e, &a);
     assert!(live["total"].as_u64().unwrap() > 100_000, "{}", live["total"]);
     assert_eq!((&live["total"], &live["frames"]), (&after["total"], &after["frames"]));
     has_everything(e, &a, 40);
@@ -367,17 +381,22 @@ fn stopping_answers_before_a_slow_decoder_has_read_the_capture() {
     let back = of(e, &gone);
     assert!(back.get("decoding").is_none(), "what is added to an ended capture is decoded at once");
 
-    poll_to_the_end(e);
-    let done = of(e, &live);
-    assert!(done.get("decoding").is_none());
-    assert!(done["total"].as_u64() > early["total"].as_u64());
-    assert_eq!((&done["total"], &done["frames"]), (&back["total"], &back["frames"]));
     let last = |e: &mut Engine, d: &str| {
         run(e, "decoder.frames", json!({ "capture": c, "decoder": d, "limit": 1000, "from": 19 * BLOCK }))
                 ["frames"]
                 .clone()
     };
-    assert_eq!(last(e, &live), last(e, &gone));
+    let back_last = last(e, &gone);
+    all_was_decoded(e, &c);
+    // both together can be more than a small computer gives to decoded data
+    run(e, "decoder.remove", json!({ "capture": c, "decoder": gone }));
+    poll_to_the_end(e);
+    let done = of(e, &live);
+    all_was_decoded(e, &c);
+    assert!(done.get("decoding").is_none());
+    assert!(done["total"].as_u64() > early["total"].as_u64());
+    assert_eq!((&done["total"], &done["frames"]), (&back["total"], &back["frames"]));
+    assert_eq!(last(e, &live), back_last);
 }
 
 /// An engine whose capture was stopped while a decoder is far behind it, and the decoder's id.
