@@ -3,7 +3,8 @@
 //! that names it says so, instead of claiming there is no such capture.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -52,7 +53,12 @@ impl Device for Slow {
     fn close(&mut self) {}
 }
 
-struct SlowDriver(Arc<AtomicBool>);
+#[derive(Default)]
+struct SlowDriver {
+    go: Arc<AtomicBool>,
+    /// How often the engine asked which devices there are.
+    looks: Arc<AtomicU32>,
+}
 
 impl VirtualDriver for SlowDriver {
     fn id(&self) -> &str {
@@ -61,7 +67,11 @@ impl VirtualDriver for SlowDriver {
     fn name(&self) -> &str {
         "Slow device"
     }
+    fn hotplug(&self) -> bool {
+        true
+    }
     fn enumerate(&self) -> Vec<DeviceInfo> {
+        self.looks.fetch_add(1, Ordering::SeqCst);
         let mut info = logica_synthetic::SyntheticDriver.enumerate().remove(0);
         info.id = SLOW.into();
         info.driver = SLOW.into();
@@ -69,7 +79,7 @@ impl VirtualDriver for SlowDriver {
     }
     fn open(&self, _: &str) -> Result<Box<dyn Device>, DeviceError> {
         let inner = logica_synthetic::SyntheticDriver.open("synthetic/mix")?;
-        Ok(Box::new(Slow { inner, info: self.enumerate().remove(0), go: self.0.clone() }))
+        Ok(Box::new(Slow { inner, info: self.enumerate().remove(0), go: self.go.clone() }))
     }
 }
 
@@ -81,7 +91,7 @@ fn run(e: &mut Engine, command: &str, input: Value) -> Result<Value, String> {
 fn a_command_on_a_capture_that_has_not_begun_says_so_and_works_once_it_has() {
     let go = Arc::new(AtomicBool::new(false));
     let mut e = Engine::new(EngineConfig { synthetic: true, ..EngineConfig::default() });
-    e.add_driver(Box::new(SlowDriver(go.clone())));
+    e.add_driver(Box::new(SlowDriver { go: go.clone(), ..SlowDriver::default() }));
     let rx = e.subscribe();
     run(&mut e, "device.list", json!({})).unwrap();
     run(&mut e, "device.connect", json!({ "device": SLOW })).unwrap();
@@ -107,6 +117,40 @@ fn a_command_on_a_capture_that_has_not_begun_says_so_and_works_once_it_has() {
     assert!(m.contains("has not delivered its first data yet"), "{m}");
 
     go.store(true, Ordering::SeqCst);
+    until_done(&mut e, &rx, &id);
+    run(&mut e, "decoder.add", add).unwrap();
+}
+
+/// A driver can take a second to say which devices there are, and while the engine waits for it,
+/// nothing takes in what the capture's device brings: samples would be lost (issue #396).
+#[test]
+fn no_driver_is_asked_for_devices_while_a_capture_runs() {
+    let (go, looks) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU32::new(0)));
+    let mut e = Engine::new(EngineConfig::default());
+    e.add_driver(Box::new(SlowDriver { go: go.clone(), looks: looks.clone() }));
+    let rx = e.subscribe();
+    run(&mut e, "device.list", json!({})).unwrap();
+    run(&mut e, "device.connect", json!({ "device": SLOW })).unwrap();
+    let config = json!({ "channels": [0], "sampleRateHz": 1e8, "samples": 100, "mode": "stream" });
+    run(&mut e, "device.configure", json!({ "device": SLOW, "config": config })).unwrap();
+    let o = run(&mut e, "capture.start", json!({ "device": SLOW, "wait": false })).unwrap();
+
+    let before = looks.load(Ordering::SeqCst);
+    let listed = run(&mut e, "device.list", json!({})).unwrap();
+    assert_eq!(listed["devices"][0]["info"]["id"], SLOW);
+    assert_eq!(listed["devices"][0]["capturing"], true);
+    let said = run(&mut e, "device.connect", json!({ "device": "slow/other" })).unwrap_err();
+    assert!(said.contains("when the running capture has ended"), "{said}");
+    assert_eq!(looks.load(Ordering::SeqCst), before, "a driver was asked beside the capture");
+
+    go.store(true, Ordering::SeqCst);
+    until_done(&mut e, &rx, o["id"].as_str().unwrap());
+    let listed = run(&mut e, "device.list", json!({})).unwrap();
+    assert_eq!(listed["devices"][0]["capturing"], false);
+    assert!(looks.load(Ordering::SeqCst) > before, "and again after it");
+}
+
+fn until_done(e: &mut Engine, rx: &Receiver<Event>, id: &str) {
     let began = Instant::now();
     loop {
         e.poll();
@@ -116,5 +160,4 @@ fn a_command_on_a_capture_that_has_not_begun_says_so_and_works_once_it_has() {
         assert!(began.elapsed() < Duration::from_secs(30), "the capture did not end");
         std::thread::sleep(Duration::from_millis(2));
     }
-    run(&mut e, "decoder.add", add).unwrap();
 }

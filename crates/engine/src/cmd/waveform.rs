@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
-use logica_core::store::Level;
+use logica_core::store::{COARSE_SHIFT, FINE_SHIFT, Level};
 use logica_protocols::format::value_as;
 use logica_protocols::types::{DataFormat, FrameKind, Packet};
 
@@ -131,12 +131,31 @@ pub struct WaveDecoder {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WaveformOut {
+    /// Where the first bucket begins: at the `from` asked for, or a little before it (less than a
+    /// quarter of a bucket) where buckets are wide.
     pub from: Sample,
     pub to: Sample,
     /// Samples per bucket (at least 1).
     pub bucket: u64,
     pub traces: Vec<WaveTrace>,
     pub decoders: Vec<WaveDecoder>,
+}
+
+/// The buckets for `buckets` columns over `from..to`: where the first begins and how long each is.
+/// Wide ones line up with the store's levels of detail (`docs/architecture.md`, "Level of
+/// detail"): a bucket that ends between two of their samples would be counted from the chunk's
+/// samples, and an overview of a long capture would read all of it back from the disk. They
+/// begin less than a quarter of a bucket before `from` and are at most a quarter longer.
+fn columns(from: Sample, to: Sample, buckets: u32) -> (Sample, u64) {
+    let long = |from: Sample| (to - from).div_ceil(u64::from(buckets)).max(1);
+    let level = [COARSE_SHIFT, FINE_SHIFT].map(|shift| 1u64 << shift);
+    match level.into_iter().find(|level| long(from) >= 4 * level) {
+        Some(level) => {
+            let from = from - from % level;
+            (from, long(from).next_multiple_of(level))
+        }
+        None => (from, long(from)),
+    }
 }
 
 fn level_char(l: Level) -> char {
@@ -159,9 +178,8 @@ pub(crate) fn get(e: &mut Engine, _: &Ctx, i: WaveformIn) -> Result<Done, Comman
             format!("The number of buckets must be 1 to {MAX_BUCKETS}; {} was asked for.", i.buckets),
         ));
     }
-    let span = to - i.from;
-    let bucket = span.div_ceil(u64::from(i.buckets)).max(1);
-    let n = usize::try_from(span.div_ceil(bucket)).unwrap_or(0);
+    let (from, bucket) = columns(i.from, to, i.buckets);
+    let n = usize::try_from((to - from).div_ceil(bucket)).unwrap_or(0);
     // edges are cheap to draw while there are about two per pixel column or fewer
     let edge_limit = u64::from(i.buckets) * 2;
     let wanted: Vec<u32> = match &i.channels {
@@ -177,10 +195,10 @@ pub(crate) fn get(e: &mut Engine, _: &Ctx, i: WaveformIn) -> Result<Done, Comman
         // the level before `from`, so an edge exactly at `from` is not counted twice (a view that
         // started on an edge was drawn inverted)
         let before = |s: Sample| c.store.level_before(slot, s);
-        let start_level = before(i.from).map_err(fail)?;
-        let total = c.store.transitions_in(slot, i.from, to).map_err(fail)?;
+        let start_level = before(from).map_err(fail)?;
+        let total = c.store.transitions_in(slot, from, to).map_err(fail)?;
         if total <= edge_limit {
-            let edges = c.store.edges_in(slot, i.from, to).map_err(fail)?;
+            let edges = c.store.edges_in(slot, from, to).map_err(fail)?;
             traces.push(WaveTrace {
                 channel: ch,
                 start_level,
@@ -189,7 +207,7 @@ pub(crate) fn get(e: &mut Engine, _: &Ctx, i: WaveformIn) -> Result<Done, Comman
                 levels: None,
             });
         } else {
-            let lod = c.store.lod(slot, i.from, bucket, n).map_err(fail)?;
+            let lod = c.store.lod(slot, from, bucket, n).map_err(fail)?;
             let counts = lod.iter().map(|b| u32::try_from(b.transitions).unwrap_or(u32::MAX)).collect();
             let levels = lod.iter().map(|b| level_char(b.start_level)).collect();
             traces.push(WaveTrace {
@@ -205,7 +223,7 @@ pub(crate) fn get(e: &mut Engine, _: &Ctx, i: WaveformIn) -> Result<Done, Comman
     if i.decoders.unwrap_or(true) {
         for (id, d) in &c.decoders {
             let inside: Vec<&logica_protocols::types::Frame> =
-                d.result.frames.iter().filter(|f| f.row == 0 && f.end > i.from && f.start < to).collect();
+                d.result.frames.iter().filter(|f| f.row == 0 && f.end > from && f.start < to).collect();
             let lane = |l: u32| match d.lanes.first() {
                 Some(&first) if !d.lanes.contains(&l) => first,
                 _ => l,
@@ -247,11 +265,11 @@ pub(crate) fn get(e: &mut Engine, _: &Ctx, i: WaveformIn) -> Result<Done, Comman
                     .result
                     .frames
                     .iter()
-                    .filter(|f| !f.problems.is_empty() && f.end > i.from && f.start < to)
+                    .filter(|f| !f.problems.is_empty() && f.end > from && f.start < to)
                     .map(|f| f.packet)
                     .collect();
                 let inside: Vec<&Packet> =
-                    d.result.packets.iter().filter(|p| p.end > i.from && p.start < to).collect();
+                    d.result.packets.iter().filter(|p| p.end > from && p.start < to).collect();
                 if inside.len() as u64 <= u64::from(i.buckets) {
                     let packets = inside
                         .iter()
@@ -290,5 +308,32 @@ pub(crate) fn get(e: &mut Engine, _: &Ctx, i: WaveformIn) -> Result<Done, Comman
             });
         }
     }
-    Ok(Done::query(out(&WaveformOut { from: i.from, to, bucket, traces, decoders })))
+    Ok(Done::query(out(&WaveformOut { from, to, bucket, traces, decoders })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_buckets_line_up_with_the_levels_of_detail() {
+        let (fine, coarse) = (1u64 << FINE_SHIFT, 1u64 << COARSE_SHIFT);
+        // narrow ones are as asked for
+        assert_eq!(columns(7, 1_007, 100), (7, 10));
+        assert_eq!(columns(7, 7 + 1_023 * 100, 100), (7, 1_023));
+        for (from, to, buckets, level) in [
+            (300, 300 + 1_024 * 100, 100, fine),
+            (999_999, 999_999 + 4 * coarse * 100 - 1_000, 100, fine),
+            (1, 1 + 4 * coarse * 100, 100, coarse),
+            (0, 5_000_000_000, 1_500, coarse),
+            (123_456_789, 5_000_000_000, MAX_BUCKETS, coarse),
+        ] {
+            let (first, bucket) = columns(from, to, buckets);
+            let asked = (to - from).div_ceil(u64::from(buckets));
+            assert!(first.is_multiple_of(level) && bucket.is_multiple_of(level), "{from}..{to}");
+            assert!(first <= from && from - first < level && 4 * level <= bucket, "{from}..{to}");
+            assert!(bucket >= asked && bucket <= asked + asked / 4 + level / 4, "{from}..{to}: {bucket}");
+            assert!((to - first).div_ceil(bucket) <= u64::from(buckets), "{from}..{to}");
+        }
+    }
 }

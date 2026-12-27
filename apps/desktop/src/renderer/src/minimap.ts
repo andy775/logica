@@ -12,6 +12,8 @@ export interface Trace {
 /**
  * How busy each of `columns` columns is, 0 to 1, over the samples `from` to `to`: the transitions
  * of all traces, on a logarithmic scale so that a quiet bus next to a fast clock still shows.
+ * The engine's buckets can be longer than a column (`waveform.get`), so a bucket's transitions are
+ * shared out over the columns it covers; put into one of them, the others would look quiet.
  */
 export function activity(traces: readonly Trace[], from: number, to: number, bucket: number, columns: number): number[] {
   const n = Math.max(0, Math.floor(columns));
@@ -19,10 +21,22 @@ export function activity(traces: readonly Trace[], from: number, to: number, buc
   const span = to - from;
   if (n === 0 || span <= 0) return out;
   const column = (sample: number) => Math.max(0, Math.min(n - 1, Math.floor(((sample - from) / span) * n)));
+  // transitions per bucket, of all traces together
+  const sums: number[] = [];
   for (const t of traces) {
     if (t.edges) for (const e of t.edges) out[column(e)]! += 1;
-    else if (t.counts) t.counts.forEach((c, i) => (out[column(from + i * bucket)]! += c));
+    else if (t.counts) t.counts.forEach((c, i) => (sums[i] = (sums[i] ?? 0) + c));
   }
+  // in units of a sample divided by n, where a bucket's and a column's ends are whole numbers: a
+  // column that is only touched gets nothing, not a rounding error that would be drawn
+  sums.forEach((c, i) => {
+    const start = i * bucket * n;
+    const end = Math.min(span, (i + 1) * bucket) * n;
+    if (c <= 0 || end <= start) return;
+    for (let k = Math.floor(start / span); k * span < end; k++) {
+      out[k]! += (c * (Math.min(end, (k + 1) * span) - Math.max(start, k * span))) / (end - start);
+    }
+  });
   const most = Math.max(...out);
   if (most <= 0) return out;
   const scale = Math.log1p(most);
