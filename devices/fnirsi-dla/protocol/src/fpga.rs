@@ -339,9 +339,9 @@ pub fn fast_top_word(duty: u16, sign: bool) -> u32 {
 }
 
 /// Levels for one capture with a design that sends blocks of changes only when needed
-/// (gateware/fast, "Changes when needed"), in place of those it was built with. For the bench, which
-/// looks for the best ones: a driver outside of it sets none. They go into the start's word 1, on top
-/// of [`fast_top_word`], and only to a design that says it takes them
+/// (gateware/fast, "Changes when needed"), in place of those it was built with: the bench's, which
+/// looks for the best ones, or those the rate asks for ([`LinkLevels::for_rate`]). They go into the
+/// start's word 1, on top of [`fast_top_word`], and only to a design that says it takes them
 /// (`design::Features::takes_levels`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LinkLevels {
@@ -358,6 +358,19 @@ impl LinkLevels {
     /// The levels the designs are built with (`fast_needed_top.v`).
     pub const PRESSED_MIB: u32 = 32;
     pub const EASED_MIB: u32 = 4;
+    /// [`LinkLevels::plain_from`] for changes wherever they save something, however the link does.
+    pub const ALWAYS_CHANGES: u32 = 1_920;
+    /// The most bytes of samples a second that go out plain without a drop: the release's top
+    /// rates. Of twice that plain blocks come faster than the design hands them on, however empty
+    /// its memory is (bench, 2026-12-27).
+    pub const PLAIN_BYTES_A_SECOND: f64 = 250e6;
+
+    /// The levels a capture needs in which each sample has `bits` bits: those the design was built
+    /// with up to [`Self::PLAIN_BYTES_A_SECOND`], and always changes above.
+    pub fn for_rate(samples_a_second: f64, bits: u32) -> Self {
+        let fits = samples_a_second * f64::from(bits) / 8.0 <= Self::PLAIN_BYTES_A_SECOND;
+        Self { plain_from: (!fits).then_some(Self::ALWAYS_CHANGES), ..Self::default() }
+    }
 
     /// Bits 27:14 of the start's word 1. A field that is 0 leaves the design's own level.
     pub fn bits(self) -> Result<u32, &'static str> {
@@ -598,6 +611,13 @@ mod tests {
     fn levels_for_the_link_stay_clear_of_the_threshold_and_the_test_outputs() {
         let levels = |plain_from, pressed_mib, eased_mib| LinkLevels { plain_from, pressed_mib, eased_mib };
         assert_eq!(LinkLevels::default().bits(), Ok(0), "as built");
+        // the release's top rates go by the built levels, the doubled ones always send changes
+        for (rate, bits) in [(500e6, 4), (250e6, 8), (125e6, 16), (62.5e6, 32), (1e6, 32)] {
+            assert_eq!(LinkLevels::for_rate(rate, bits), LinkLevels::default(), "{rate} {bits}");
+        }
+        for (rate, bits) in [(1e9, 4), (500e6, 8), (333.3e6, 8), (250e6, 16), (125e6, 32)] {
+            assert_eq!(LinkLevels::for_rate(rate, bits).bits(), Ok(15 << 14), "{rate} {bits}");
+        }
         // the levels the design is built with, as the start says them: 2^21 and 2^18 words of 16 bytes
         assert_eq!(levels(Some(1_024), Some(32), Some(4)).bits(), Ok(8 << 14 | 21 << 18 | 18 << 23));
         for plain in (128..=1_920).step_by(128) {

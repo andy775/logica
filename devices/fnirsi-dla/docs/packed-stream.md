@@ -397,9 +397,10 @@ with words that say what is wrong.
   when needed, and bits 27:14 of the start's word 1, above the threshold's, can name the levels for
   that capture: 17:14 from how many groups of 4 bits, in units of 128, a block goes out plain while the
   link keeps up (15: always changes), 22:18 and 27:23 the memory's upper and lower level, n for 2^n
-  words of 16 bytes. A field of 0 leaves the level the design was built with. They are for the
-  bench (`fpga::LinkLevels`, `dla_flow`, `dla_accept`); Logica sends 0, and refuses to send others to a
-  design without the bit.
+  words of 16 bytes. A field of 0 leaves the level the design was built with. The bench sets them
+  (`fpga::LinkLevels`, `dla_flow`, `dla_accept`), and only for a design with the bit. Logica sends 0 up
+  to 250 MB/s of samples, which are the release's rates, and 15 (always changes) above that
+  (`LinkLevels::for_rate`, 2026-12-27): there plain blocks come faster than the design hands them on.
 - **Tag 13 (rates offered)**, added 2026-12-23 (#241) for the fast design's release builds
   (`gateware/fast`, "The release build"): of the rates the widths allow, only those whose bit is
   set are to be offered. Those builds set all 15, so the rates the stock analyser lacks, such as

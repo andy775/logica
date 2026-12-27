@@ -224,3 +224,44 @@ fn the_most_the_memory_held_is_read_from_its_own_word_only() {
         assert_eq!(held_at_most(other), None, "{why}");
     }
 }
+
+#[test]
+fn a_rate_above_the_releases_always_sends_changes_and_nobody_has_to_say_so() {
+    use logica_fnirsi_dla_protocol::design::fast;
+    let always = 15 << 14;
+    let asks = |plain_from| LinkLevels { plain_from: Some(plain_from), ..LinkLevels::default() };
+    for (channels, rate, width, asked, takes, word) in [
+        // the release's top rate and the doubled one, of each width and folded
+        (1, 1e9, Width::W4, LinkLevels::default(), true, 0),
+        (2, 1e9, Width::W4, LinkLevels::default(), true, 0),
+        (4, 500e6, Width::W4, LinkLevels::default(), true, 0),
+        (4, 1e9, Width::W4, LinkLevels::default(), true, always),
+        (8, 250e6, Width::W8, LinkLevels::default(), true, 0),
+        (8, 500e6, Width::W8, LinkLevels::default(), true, always),
+        (16, 125e6, Width::W16, LinkLevels::default(), true, 0),
+        (16, 250e6, Width::W16, LinkLevels::default(), true, always),
+        (32, 50e6, Width::W32, LinkLevels::default(), true, 0),
+        (32, 125e6, Width::W32, LinkLevels::default(), true, always),
+        // what the bench asks for goes first
+        (8, 500e6, Width::W8, asks(1_024), true, 8 << 14),
+        // a design that takes none is sent none
+        (8, 500e6, Width::W8, LinkLevels::default(), false, 0),
+    ] {
+        let lines = channels.min(width.bits());
+        let blocks = blocks(width, lines, 6_000, false);
+        // the release's report does not offer the doubled rates (#372); the design takes them
+        let mut report = report(true);
+        report.packs = fast(false, true).packs;
+        report.features.takes_levels = takes;
+        let mut bench = Bench::new(MODEL_DLA32, &blocks);
+        let watching = flow::Bench::watching(asked);
+        let mut device = analyser(&mut bench).with_report(report).for_bench(&watching);
+        device.configure(&stream_config((0..channels).collect(), rate, 5_000)).unwrap();
+        device.run(&mut Recorder::default(), &StopSignal::new()).unwrap();
+        drop(device);
+        let sent = &bench.fake.chip.sent;
+        let starts: Vec<u32> =
+            sent.iter().filter(|sent| sent.0 == fpga_wire::START).map(|sent| sent.1[1] >> 12 << 12).collect();
+        assert_eq!(starts, [word], "{channels} channels at {rate} Hz, {asked:?}");
+    }
+}

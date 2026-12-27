@@ -27,8 +27,8 @@ pub mod stages;
 use flow::Bench;
 
 use super::boot::Link;
-use super::design::{Report, capabilities_from, plan};
-use super::fpga_wire::{self, InputsSetting};
+use super::design::{Plan, Report, capabilities_from, plan};
+use super::fpga_wire::{self, InputsSetting, LinkLevels};
 use super::ours::{DESIGN_ANSWERS_WITHIN_MS, DESIGN_ASKS, Firmware, FirmwareError, HELD_UP};
 use super::ours_wire::{CAN_RELAY, CAN_SEND_TO_FPGA, HOST_SILENT_MS, HSPI_AUX_PLAIN, HSPI_CFG_TOGGLE};
 use super::outputs::{KEEP_EVERY, Keeper, Outputs, lock, of_design};
@@ -1316,15 +1316,25 @@ impl<L: Link + Send> OurAnalyser<L> {
         }
     }
 
-    /// The levels a bench program asked for ([`Bench::watching`]), as bits of the start's word 1.
-    fn bench_levels(&self) -> Result<u32, DeviceError> {
-        let bits = self.bench.levels.bits().map_err(DeviceError::new)?;
-        if bits != 0 && !self.report.as_ref().is_some_and(|report| report.features.takes_levels) {
-            return Err(DeviceError::new(
-                "This capture design takes no levels: they are for one that sends blocks of changes only when needed.",
-            ));
+    /// The levels for a capture at `rate_hz`, as bits of the start's word 1: those a bench program
+    /// asked for ([`Bench::watching`]), else those the rate needs ([`LinkLevels::for_rate`]). 0 for
+    /// a design that takes none.
+    fn levels(&self, plan: &Plan, rate_hz: f64) -> Result<u32, DeviceError> {
+        let asked = self.bench.levels;
+        if !self.report.as_ref().is_some_and(|report| report.features.takes_levels) {
+            return if asked == LinkLevels::default() {
+                Ok(0)
+            } else {
+                Err(DeviceError::new(
+                    "This capture design takes no levels: they are for one that sends blocks of changes only when needed.",
+                ))
+            };
         }
-        Ok(bits)
+        // a folded sample has the bits of several sample times
+        let needed = LinkLevels::for_rate(rate_hz / f64::from(plan.times), plan.width.bits());
+        LinkLevels { plain_from: asked.plain_from.or(needed.plain_from), ..asked }
+            .bits()
+            .map_err(DeviceError::new)
     }
 
     /// The same, saying to `bench` how the stages of each capture did.
@@ -1545,8 +1555,7 @@ impl<L: Link + Send> OurAnalyser<L> {
         } else {
             fpga_wire::rate_word(divide, width)
         };
-        // the levels are a bench program's; without one the design goes by its own
-        let top = setting.word() | self.bench_levels()?;
+        let top = setting.word() | self.levels(&plan, config.sample_rate_hz)?;
         // words 10 and 11: the table to wait for, and the lanes in use for a design that takes them
         let settings = (nonce.is_some() || plan.in_use.is_some()).then(|| StartSettings {
             lanes: plan.in_use.unwrap_or(0),
