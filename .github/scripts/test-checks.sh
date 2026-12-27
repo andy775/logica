@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Tests of the repository checks in this directory and of scripts/set-version.mjs, run by CI (job
+# Tests of the repository checks in this directory and of the scripts in scripts/, run by CI (job
 # "Repository checks") and by hand: bash .github/scripts/test-checks.sh
 set -euo pipefail
 unset GITHUB_ACTIONS GITHUB_STEP_SUMMARY
@@ -289,6 +289,15 @@ expect_output 'the bootloader manifest holds another version' "holds version '0\
   bash -c "'$release' dla-bootloader-v0.4.0 origin/main '$r' 2>&1 || true"
 git -C "$r" tag dla-bootloader-v0.3.1
 expect fail 'lightweight bootloader tag' "$release" dla-bootloader-v0.3.1 origin/main "$r"
+
+# --- gateware-build.mjs and dla-package.mjs, against a made-up build server on this computer ---
+if tests=$(node --test --test-concurrency=2 "$repo"/scripts/tests/*.test.mjs 2>&1); then
+  passed=$((passed + 1))
+else
+  failed=$((failed + 1))
+  echo 'FAIL: the tests in scripts/tests'
+  sed 's/^/    /' <<<"$tests"
+fi
 
 echo "$passed passed, $failed failed"
 ((failed == 0))
