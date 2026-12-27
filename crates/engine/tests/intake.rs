@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use logica_core::Level;
-use logica_core::capture::ChannelInfo;
+use logica_core::capture::{ChannelInfo, Note, NoteLevel};
 use logica_device::{
     Block, BlockSink, Capabilities, CaptureConfig, CaptureMode, Device, DeviceError, DeviceInfo, RateLimit,
     RunOutcome, StopSignal, VirtualDriver,
@@ -25,6 +25,9 @@ const SOON: Duration = Duration::from_secs(60);
 const RATE: f64 = 100e6;
 /// Samples a block, 1 MiB of bits.
 const BLOCK: u64 = 1 << 23;
+
+/// What the device says after its last block.
+const LAST_NOTE: &str = "The last samples were dropped.";
 
 /// What a device did.
 #[derive(Default)]
@@ -101,6 +104,8 @@ impl Device for Fast {
             sink.block(Block::Advance { end: n * BLOCK })?;
             self.seen.blocks.store(n, Ordering::Release);
         }
+        // what a driver finds out about its last block comes after it
+        sink.note(Note { level: NoteLevel::Warning, message: LAST_NOTE.into() });
         Ok(RunOutcome { samples: n * BLOCK, stopped: stop.is_stopped() })
     }
     fn close(&mut self) {}
@@ -181,6 +186,10 @@ fn poll_to_the_end(e: &mut Engine) {
 fn state(e: &mut Engine, capture: &str) -> Value {
     let s = run(e, "session.get", json!({}));
     s["captures"].as_array().unwrap().iter().find(|c| c["id"] == capture).unwrap().clone()
+}
+
+fn has_last_note(capture: &Value) -> bool {
+    capture["notes"].as_array().unwrap().iter().any(|n| n["message"] == LAST_NOTE)
 }
 
 /// Checks every sample of both channels, through the saved file.
@@ -360,9 +369,24 @@ fn a_limit_ends_a_capture_while_a_command_runs() {
     poll_to_the_end(&mut e);
     let c = state(&mut e, &capture);
     assert_eq!((&c["state"], &c["limit"]["resource"]), (&json!("aborted"), &json!("disk")), "{c}");
+    assert!(has_last_note(&c), "{}", c["notes"]);
     has_everything(&mut e, &capture, seen.blocks.load(Ordering::Acquire));
     drop(e);
     let _ = std::fs::remove_dir_all(folder("limit"));
+}
+
+#[test]
+fn what_the_device_says_after_its_last_block_is_kept_however_the_capture_ends() {
+    let e = &mut Engine::new(EngineConfig { intake_thread: true, ..EngineConfig::default() });
+    let (whole, _) = start(e, "whole", 3);
+    poll_to_the_end(e);
+    let (stopped, seen) = start(e, "stopped", ENDLESS);
+    assert!(until(SOON, || seen.blocks.load(Ordering::Acquire) > 3), "no data arrives");
+    run(e, "capture.stop", json!({ "device": "fast/stopped" }));
+    for c in [whole, stopped] {
+        let c = state(e, &c);
+        assert!(has_last_note(&c), "{}", c["notes"]);
+    }
 }
 
 #[test]
