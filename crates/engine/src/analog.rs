@@ -111,36 +111,37 @@ impl Analog {
         Ok(Analog { config, output, series: ValueSeries::new(), result: DecodeResult::default(), live: None })
     }
 
-    /// Computes a channel over a capture as it is now: a finished capture whole, a running one up
-    /// to its newest data and then live. One that reads a bus begins where its decoder does
-    /// ([`crate::starts`]).
+    /// A channel that has read nothing of the capture yet and follows it from its start, or in a
+    /// finished capture from where the decoder of the bus it reads begins ([`crate::starts`]).
+    pub fn begin(config: AnalogConfig, c: &crate::state::Capture) -> Result<Self, String> {
+        let mut a = Analog::empty(config)?;
+        let src = find_source(&a.config.source)?;
+        let (roles, settings) = (&a.config.roles, &a.config.settings);
+        // nothing is found while it runs
+        let from = crate::cmd::protocol_for(&a.config.source)
+            .and_then(|p| crate::starts::for_source(c, p, roles, settings))
+            .unwrap_or(0);
+        a.live =
+            Some(LiveDecode::starting(&Sourcing(src.as_ref()), &c.store, &c.meta, roles, settings, from)?);
+        Ok(a)
+    }
+
+    /// Computes a channel over a capture as it is now: a finished capture whole; a running one as far
+    /// as it gets in a moment, and the rest follows live.
     pub fn compute(
         config: AnalogConfig,
         c: &crate::state::Capture,
         allowance: &Allowance,
     ) -> Result<Self, String> {
-        let (store, meta) = (&c.store, &c.meta);
-        let output = check(&config)?;
-        let src = find_source(&config.source)?;
-        let d = Sourcing(src.as_ref());
-        let mut a = Analog {
-            config,
-            output,
-            series: ValueSeries::new(),
-            result: DecodeResult::default(),
-            live: None,
-        };
-        let (roles, settings, room) = (&a.config.roles, &a.config.settings, allowance.room(0));
-        let done = if meta.state == CaptureState::Capturing {
-            let mut live = LiveDecode::with(&d, store, meta, roles, settings)?;
-            let done = live.advance(store, &mut a.result, room);
-            done.map(|_| a.live = Some(live))
-        } else {
-            let from = crate::cmd::protocol_for(&a.config.source)
-                .and_then(|p| crate::starts::for_source(c, p, roles, settings))
-                .unwrap_or(0);
-            let live = LiveDecode::starting(&d, store, meta, roles, settings, from)?;
-            live.finish(store, store.sample_count(), &mut a.result, room)
+        let mut a = Analog::begin(config, c)?;
+        let (store, room) = (&c.store, allowance.room(0));
+        let done = match a.live.take() {
+            Some(mut live) if c.meta.state == CaptureState::Capturing => {
+                let done = crate::state::join(&mut live, store, &mut a.result, room);
+                done.map(|()| a.live = Some(live))
+            }
+            Some(live) => live.finish(store, store.sample_count(), &mut a.result, room),
+            None => Ok(()),
         };
         a.take_points();
         match done {
@@ -172,6 +173,11 @@ impl Analog {
     /// Forgets the points no sample from `first` on needs (a ring capture).
     pub fn drop_before(&mut self, first: Sample) {
         self.series.drop_before(first);
+    }
+
+    /// Everything before this sample has been read by the computation that follows the capture.
+    pub fn position(&self) -> Option<Sample> {
+        self.live.as_ref().map(LiveDecode::position)
     }
 
     /// Memory it takes.

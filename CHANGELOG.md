@@ -55,6 +55,21 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Fixed
 
+- **Adding a decoder to a running capture no longer freezes the window.** On a busy bus it took as long as decoding
+  everything captured so far. Now it appears at once, catches up by itself and shows how far it is. (#414)
+
+- **Stopping a capture answers at once, also when a decoder is far behind.** Before, the window waited until
+  everything was decoded. Now the capture can be saved, closed or changed right away, its decoders go on, and
+  they say so until they are done. (#414)
+
+- **A capture keeps running whatever you do in the window meanwhile.** Logica now takes in the analyser's
+  data on its own, beside everything else. Before, a request that took longer than a fraction of a second,
+  such as adding a decoder to a fast capture, could cost samples. A decoder slower than the bus falls behind and
+  catches up afterwards; on a capture that keeps only its newest part it stops with a note, and the part
+  kept is decoded at the end. A computer or disk slower than the signal can still lose samples, on Linux sooner
+  than on macOS and Windows. If a capture loses samples that Logica 0.2 did not, set `LOGICA_INTAKE=poll` to go
+  back to the old way, for this release only (`docs/user/capture.md`). (#412, #414)
+
 - **A decoder on a fast bus no longer ends the engine and loses the capture.** With SPI at 10 MHz on both data
   lines that happened after some seconds, while capturing, on a finished capture and on opening a saved one.
   Everything decoded together now takes at most a quarter of the computer's memory and at most 6 GB. A decoder

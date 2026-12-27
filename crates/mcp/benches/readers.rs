@@ -9,6 +9,10 @@
 //! `cargo bench -p logica-mcp --bench readers -- [seconds] [columns] [clients]` (20, 1500, and 1
 //! and then 36). It writes as much as it captures to the temporary folder, 5 GB in 20 s, and
 //! deletes it.
+//!
+//! `-- hold [seconds]` holds everything up for that long (60) during a capture, as a command that
+//! takes so long does; `-- decoder [seconds]` captures for that long (30) with a live decoder that is
+//! slower than the bus. Neither may drop a sample, and the capture ends whole.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -157,6 +161,11 @@ impl VirtualDriver for Driver {
 }
 
 fn main() {
+    let mut words = std::env::args().skip(1).filter(|a| a != "--bench");
+    if let Some(what) = words.next().filter(|w| w == "hold" || w == "decoder") {
+        let seconds = words.next().and_then(|s| s.parse().ok());
+        return if what == "hold" { hold(seconds.unwrap_or(60)) } else { decoder(seconds.unwrap_or(30)) };
+    }
     let mut numbers = std::env::args().skip(1).filter_map(|a| a.parse::<u64>().ok());
     let (seconds, columns) = (numbers.next().unwrap_or(20), numbers.next().unwrap_or(1_500));
     let dropped: u64 = match numbers.next() {
@@ -164,6 +173,72 @@ fn main() {
         None => capture(seconds, columns, 1) + capture(seconds, columns, 36),
     };
     assert_eq!(dropped, 0, "the reads cost samples");
+}
+
+/// A capture during which nothing else gets the engine for `seconds`.
+fn hold(seconds: u64) {
+    let took = beside(seconds + 6, |shared, _| {
+        let engine = shared.engine();
+        std::thread::sleep(Duration::from_secs(seconds));
+        drop(engine);
+    });
+    println!("everything held up for {:.1} s", took.as_secs_f64());
+}
+
+/// A capture with a decoder that has far more to do than there is time.
+fn decoder(seconds: u64) {
+    let took = beside(seconds, |shared, capture| {
+        let uart = json!({ "capture": capture, "protocol": "uart", "roles": { "data": 0 }, "settings": { "baud": 100_000_000 } });
+        shared.run(&Actor::User, "decoder.add", uart).unwrap_or_else(|e| panic!("{}", e.message));
+    });
+    println!("adding the decoder took {:.1} s", took.as_secs_f64());
+}
+
+/// Does `work` two seconds into a capture of `seconds`, and checks that the capture ends whole.
+fn beside(seconds: u64, work: impl FnOnce(&Shared, &str)) -> Duration {
+    let folder = std::env::temp_dir().join(format!("logica-readers-{}", std::process::id()));
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut engine = Engine::new(EngineConfig { data_dir: Some(folder.clone()), ..EngineConfig::default() });
+    engine.add_driver(Box::new(Driver(seen.clone())));
+    let shared = Shared::new(engine, false);
+    let run = |command: &str, input: Value| {
+        shared.run(&Actor::User, command, input).unwrap_or_else(|e| panic!("{command}: {}", e.message))
+    };
+    let samples = seconds * RATE_HZ / BLOCK * BLOCK;
+    let config = json!({ "channels": [0, 1, 2, 3, 4, 5, 6, 7], "sampleRateHz": RATE, "samples": samples, "mode": "stream" });
+    run("device.connect", json!({ "device": DEVICE }));
+    run("device.configure", json!({ "device": DEVICE, "config": config }));
+    let started = run("capture.start", json!({ "device": DEVICE, "wait": false }));
+    let capture = started["id"].as_str().expect("a capture has an id");
+    let began = Instant::now();
+    std::thread::sleep(Duration::from_secs(2));
+    let asked = Instant::now();
+    work(&shared, capture);
+    let took = asked.elapsed();
+    while shared.engine().is_capturing() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let ended = began.elapsed().as_secs_f64();
+    let session = run("session.get", json!({}));
+    let c = &session["captures"][0];
+    let seen = seen.lock().unwrap();
+    println!(
+        "{seconds} s of a busy signal on 8 channels at 250 MS/s: {} after {ended:.1} s with {} of {samples} samples",
+        c["state"], c["sampleCount"]
+    );
+    println!(
+        "  the device waited {:.0} ms at most and was {:.2} s behind the signal at most; dropped {:.1} %",
+        seen.longest_wait.as_secs_f64() * 1e3,
+        seen.most_behind,
+        seen.dropped as f64 / samples as f64 * 100.0
+    );
+    println!("  decoders: {}", c["decoders"].to_string().chars().take(600).collect::<String>());
+    let whole = c["state"] == "complete" && c["sampleCount"] == samples && seen.dropped == 0;
+    drop(shared);
+    std::thread::sleep(Duration::from_millis(200));
+    let _ = std::fs::remove_dir_all(&folder);
+    assert!(whole, "samples were lost");
+    took
 }
 
 /// One capture with its readers; the samples dropped.

@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Output } from '@logica/api';
 import { Button, Icon, IconButton, SearchSelect, Select, Switch, TextField } from '@logica/ui';
-import { at, count, int, rangeTimes } from '../format.ts';
+import { at, count, int, rangeTimes, time } from '../format.ts';
 import { client } from '../bridge.ts';
 import { inspect, jumpTo, notify, run, type CaptureInfo, type Inspected, type ViewState } from '../store.ts';
 import { addMarker } from './markers.ts';
@@ -159,6 +159,12 @@ function DecoderView({ capture, decoder: d }: { capture: CaptureInfo; decoder: D
         {d.start && (
           <p className="note">
             {!d.start.certain && <Icon name="warn" size={13} />} {d.start.because}
+          </p>
+        )}
+        {d.decoding && d.decodedTo != null && capture.sampleCount - d.decodedTo > capture.sampleRateHz / 2 && (
+          <p className="note">
+            Still decoding: read up to {time(d.decodedTo / capture.sampleRateHz)} of{' '}
+            {time(capture.sampleCount / capture.sampleRateHz)}. The rest follows by itself.
           </p>
         )}
         {d.notes.map((n) => (

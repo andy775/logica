@@ -11,13 +11,14 @@
 //! is the same on every machine and in tests. The thresholds are constants below, set per engine in
 //! [`GuardConfig`]; `LOGICA_GUARD` overrides them for a host ([`GuardConfig::from_env`]).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use logica_core::capture::LimitResource;
+use logica_core::store::CaptureStore;
 use logica_protocols::analyse::{Halt, Room};
 use logica_protocols::format::time;
 
@@ -116,6 +117,55 @@ pub enum Stage {
     Ended,
 }
 
+/// What the guard counted last, for the intakes: they end a capture that reaches a limit while the
+/// engine is busy with a command and does not look itself (ADR 0024).
+#[derive(Default)]
+pub(crate) struct Meter {
+    counts: Mutex<Counts>,
+}
+
+#[derive(Default)]
+struct Counts {
+    /// When the engine looked last.
+    looked: Option<Instant>,
+    /// Memory of everything but the stores of running captures.
+    rest: u64,
+    /// The stores of running captures, by capture, as their intakes count them.
+    stores: BTreeMap<String, u64>,
+}
+
+impl Meter {
+    fn lock(&self) -> MutexGuard<'_, Counts> {
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The engine looked: `rest` is what it counts besides running captures' stores.
+    pub fn looked(&self, now: Instant, rest: u64) {
+        let mut c = self.lock();
+        (c.looked, c.rest) = (Some(now), rest);
+    }
+
+    /// An intake's store takes `bytes`. Returns all memory counted when the engine has not looked
+    /// for `late`.
+    pub fn count(&self, capture: &str, bytes: u64, now: Instant, late: Duration) -> Option<u64> {
+        let mut c = self.lock();
+        c.stores.insert(capture.into(), bytes);
+        let looked = c.looked.is_some_and(|t| now.saturating_duration_since(t) < late);
+        (!looked).then(|| c.rest + c.stores.values().sum::<u64>())
+    }
+
+    pub fn forget(&self, capture: &str) {
+        self.lock().stores.remove(capture);
+    }
+}
+
+/// The memory a capture's store takes, in its cache and outside. A running one has up to two older
+/// copies of the chunks being written, in the views of it.
+pub(crate) fn store_bytes(store: &CaptureStore) -> u64 {
+    let copies = if store.is_finished() { 0 } else { 2 * store.open_bytes() };
+    store.resident_bytes() + store.cache_stats().used as u64 + copies
+}
+
 /// The stage `amount` has reached: memory in use rises towards its limits, free space falls.
 pub fn stage(resource: LimitResource, amount: u64, warn: u64, end: u64) -> Option<Stage> {
     let past = |limit: u64| match resource {
@@ -183,7 +233,7 @@ pub fn decoded_bytes(c: &Capture) -> u64 {
 /// The memory the engine counts for one capture: its store outside and inside the cache, and
 /// everything decoded.
 pub fn accounted_bytes(c: &Capture) -> u64 {
-    c.store.resident_bytes() + c.store.cache_stats().used as u64 + decoded_bytes(c)
+    store_bytes(&c.store) + decoded_bytes(c)
 }
 
 /// What a decode of a capture may take of the memory for everything decoded.

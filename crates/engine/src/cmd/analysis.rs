@@ -421,6 +421,10 @@ pub struct SearchOut {
     pub hits: Vec<Hit>,
     /// More hits exist than were returned.
     pub truncated: bool,
+    /// Decoders or virtual analog channels of the capture have more to come, so a search in them
+    /// can find more later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decoding: bool,
 }
 
 /// Edges scanned at most by one producer, to keep a search bounded.
@@ -762,7 +766,7 @@ pub(crate) fn search(e: &mut Engine, _: &Ctx, i: SearchIn) -> Result<Done, Comma
     let mut hits = Searcher { c }.run(&i.query, limit)?;
     let truncated = hits.len() > limit;
     hits.truncate(limit);
-    Ok(Done::query(out(&SearchOut { hits, truncated })))
+    Ok(Done::query(out(&SearchOut { hits, truncated, decoding: c.is_decoding() })))
 }
 
 // ------------------------------------------------------------------ protocols

@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use logica_core::io::RandomAccess;
 
@@ -19,8 +19,10 @@ use crate::fs::StdFile;
 /// Bytes per segment unless chosen: 1 GiB.
 pub const SEGMENT: u64 = 1 << 30;
 
+/// Not locked while a file is read or written: a slow read must not hold up the capture's writer
+/// (issue #396). Whoever uses a file that is dropped meanwhile keeps it until it is done.
 struct Segments {
-    files: BTreeMap<u64, StdFile>,
+    files: BTreeMap<u64, Arc<StdFile>>,
     /// Bytes written to each segment and not released yet.
     live: BTreeMap<u64, u64>,
     len: u64,
@@ -70,7 +72,7 @@ impl SegmentedFile {
             base: base.to_path_buf(),
             segment: segment.max(1),
             state: Mutex::new(Segments {
-                files: BTreeMap::from([(0, first)]),
+                files: BTreeMap::from([(0, Arc::new(first))]),
                 live: BTreeMap::new(),
                 len: 0,
             }),
@@ -109,12 +111,11 @@ impl RandomAccess for SegmentedFile {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-        let st = self.lock();
-        if offset.saturating_add(buf.len() as u64) > st.len {
+        if offset.saturating_add(buf.len() as u64) > self.lock().len {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "read past the end of the file"));
         }
         for (i, at, from, n) in self.parts(offset, buf.len() as u64) {
-            let f = st.files.get(&i).ok_or_else(|| {
+            let f = self.lock().files.get(&i).cloned().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     "that part of the capture was dropped and its file deleted",
@@ -127,16 +128,16 @@ impl RandomAccess for SegmentedFile {
     }
 
     fn write_all_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
-        let mut st = self.lock();
         for (i, at, from, n) in self.parts(offset, data.len() as u64) {
-            let f = match st.files.entry(i) {
-                std::collections::btree_map::Entry::Occupied(f) => f.into_mut(),
+            let f = match self.lock().files.entry(i) {
+                std::collections::btree_map::Entry::Occupied(f) => f.get().clone(),
                 std::collections::btree_map::Entry::Vacant(v) => {
-                    v.insert(StdFile::create(&segment_path(&self.base, i))?)
+                    v.insert(Arc::new(StdFile::create(&segment_path(&self.base, i))?)).clone()
                 }
             };
             let to = from + usize::try_from(n).unwrap_or(usize::MAX);
             f.write_all_at(at, &data[from..to])?;
+            let mut st = self.lock();
             *st.live.entry(i).or_default() += n;
             st.len = st.len.max(i * self.segment + at + n);
         }
@@ -159,7 +160,8 @@ impl RandomAccess for SegmentedFile {
     }
 
     fn sync(&self) -> io::Result<()> {
-        self.lock().files.values().try_for_each(StdFile::sync)
+        let files: Vec<_> = self.lock().files.values().cloned().collect();
+        files.iter().try_for_each(|f| f.sync())
     }
 
     fn release(&self, offset: u64, len: u64) {
