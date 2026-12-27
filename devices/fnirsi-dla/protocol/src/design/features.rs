@@ -3,8 +3,8 @@
 //! The fields a report says its settings frames with (tags 9 to 12, `docs/packed-stream.md`,
 //! "The design reports itself"): the trigger, the threshold in volts, the outputs and the
 //! settings protocol. A design without a field does not have the feature; a reader that does not
-//! know the tag skips it. Added 2026-12-23 (#241). And tag 15, for test designs only: the
-//! blocks it sends (#250).
+//! know the tag skips it. Added 2026-12-23 (#241). And tag 14, the interface number, and tag 15,
+//! for test designs only: the blocks it sends (#250).
 
 // the fields are bit fields of a word, cut to their width on purpose
 #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
@@ -140,6 +140,8 @@ pub struct Features {
     pub threshold: Option<ThresholdCaps>,
     pub outputs: Option<OutputCaps>,
     pub settings: Option<SettingsCaps>,
+    /// Its interface number ([`super::TAG_INTERFACE`]); `None` when it does not say, which is 1.
+    pub interface: Option<u32>,
     /// It sends blocks of changes ([`BLOCKS_CHANGES`]): a test design.
     pub sends_changes: bool,
 }
@@ -175,6 +177,9 @@ impl Features {
             let flags = if settings.lanes_in_use { SETTINGS_LANES } else { 0 };
             let body = [u32::from(settings.version), u32::from(settings.status_words), flags];
             fields.extend(field(TAG_SETTINGS, &body));
+        }
+        if let Some(interface) = self.interface {
+            fields.extend(field(super::TAG_INTERFACE, &[interface]));
         }
         if self.sends_changes {
             fields.extend(field(TAG_BLOCKS, &[BLOCKS_CHANGES]));
@@ -223,6 +228,10 @@ impl Features {
                     status_words: u8::try_from(status_words).unwrap_or(u8::MAX),
                     lanes_in_use: flags & SETTINGS_LANES != 0,
                 });
+            }
+            super::TAG_INTERFACE => {
+                let [interface, ..] = *body else { return Err(short) };
+                self.interface = Some(interface);
             }
             TAG_BLOCKS => {
                 let [flags, ..] = *body else { return Err(short) };

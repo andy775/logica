@@ -379,7 +379,8 @@ with words that say what is wrong.
 - **Tag 14 (interface number)**, one word, added 2026-12-24 (#240): changes when an older
   firmware or host could not use the design. A report without it is of interface 1, the only one
   there is, so no design sends it yet. Our firmware says in its description when the number is not
-  its own.
+  its own; the driver then asks the design itself, and says to update Logica when the number is
+  later than the one it knows (#250).
 - **Tag 15 (blocks)**, added 2026-12-24 (#250), for test designs: with bit 0 set the host reads
   blocks of changes ("Blocks of changes"). Without the field, or with other bits only, it refuses
   them. It is a field of its own and not a new settings version (tag 12), because the settings
