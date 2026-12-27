@@ -50,6 +50,28 @@ fn check(sink: &Recorder, lines: &[u32], truth: &[u32], what: &str) {
 }
 
 #[test]
+fn an_empty_plain_block_after_a_gap_does_not_move_the_end() {
+    for (width, lines) in [(Width::W8, [0, 1]), (Width::W16, [0, 9]), (Width::W32, [0, 20])] {
+        let mut sink = Recorder::default();
+        let mut feeder = feeder(&lines, 1, 1 << 40, 0, &mut sink);
+        feeder.block(0, &[(0, 9)], &mut sink).unwrap();
+        let taken = Taken {
+            sequence: 2,
+            first: 1_000,
+            samples: 0,
+            gap: None,
+            last: false,
+            trigger: false,
+            start: Start::Known(0),
+        };
+        feeder.words(width, &taken, &[], &mut sink).unwrap();
+        assert_eq!(feeder.samples(), 10, "{width:?}");
+        feeder.send(&mut sink).unwrap();
+        assert_eq!(sink.end, 10, "{width:?}");
+    }
+}
+
+#[test]
 fn a_change_right_after_a_full_buffer_is_kept() {
     // the sample that begins the capture, a buffer of samples that change each time, and then
     // the level the buffer did not end on, for long
@@ -172,6 +194,23 @@ fn the_sink_gets_the_samples_wherever_the_buffer_fills_for_every_width_and_fold(
             assert_eq!(feeder.samples(), kept.len() as u64, "{what}");
             assert_eq!(sink.end, kept.len() as u64, "{what}");
             check(&sink, &lines, &kept, &what);
+        }
+    }
+}
+
+#[test]
+fn words_become_a_byte_for_each_sample() {
+    let words = [0x0000_0000, 0xFFFF_FFFF, 0x1234_5678, 0x8000_0001, 0xDEAD_BEEF];
+    for lines in [1u32, 2, 4, 8, 16, 32] {
+        for enabled in [0xFFu8, 0x01, 0xA5] {
+            let per_word = 32 / lines as usize;
+            let mut bytes = vec![0x55; words.len() * per_word];
+            bytes_of(&words, lines, enabled, &mut bytes);
+            for (at, &byte) in bytes.iter().enumerate() {
+                let sample = u64::from(words[at / per_word]) >> (at % per_word * lines as usize);
+                let sample = sample & ((1 << lines) - 1);
+                assert_eq!(u64::from(byte), sample & u64::from(enabled), "{lines} lines, sample {at}");
+            }
         }
     }
 }
