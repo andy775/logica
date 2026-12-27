@@ -4,7 +4,7 @@
 // sample indices in these tests are far below any integer's limit
 #![allow(clippy::cast_possible_truncation)]
 
-use logica_fnirsi_dla_protocol::design::{INTERFACE_CHANGES, Report, Status, fast_needed, fast_release};
+use logica_fnirsi_dla_protocol::design::{Report, Status, fast_needed, fast_release};
 use logica_fnirsi_dla_protocol::fpga::LinkLevels;
 use logica_fnirsi_dla_protocol::packed::{ChangesEncoder, FLAG_CHANGES, PLAIN_FROM};
 
@@ -142,16 +142,6 @@ fn a_design_that_does_not_say_so_has_its_blocks_of_changes_refused() {
     device.run(&mut sink, &StopSignal::new()).unwrap();
     let said = sink.notes.join(" ");
     assert!(said.contains("0x40") && said.contains("Update Logica"), "{said}");
-}
-
-#[test]
-fn a_design_of_a_later_interface_is_refused_before_a_capture() {
-    let mut later = report(true);
-    later.features.interface = Some(INTERFACE_CHANGES + 1);
-    let mut bench = Bench::new(MODEL_DLA32, &[]);
-    let mut device = analyser(&mut bench).with_report(later);
-    let refused = device.configure(&stream_config(vec![0], 1e6, 1_000)).unwrap_err();
-    assert!(refused.0.contains("Update Logica"), "{}", refused.0);
 }
 
 #[test]

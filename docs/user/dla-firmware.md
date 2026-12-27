@@ -141,6 +141,7 @@ Most of this has not happened or been tried on a device.
 | "The update stopped" | The bootloader starts only firmware that was written whole and checked. If the analyser is listed as waiting for firmware now, plug it in again if it was unplugged and run the update again. If the button **Try again** is greyed out, close the dialog and choose **Update firmware…** once it is listed |
 | The analyser is not listed | Wait half a minute, then unplug it and plug it in. Close other programs that use it. On Windows, check the WinUSB driver |
 | "Waits for firmware" | It is in the bootloader. Choose **Update firmware…** |
+| "Cannot capture yet", and it says to update Logica | The analyser's firmware is from after this version of Logica. Install the newest Logica; the analyser stays as it is |
 | "Needs a firmware update" | The FPGA design is silent or does not fit the firmware. Unplug and plug in first; if it stays, update the firmware |
 | "Cannot capture yet", on USB 2 | Use a USB 3 port and cable, then plug the analyser in again |
 | It does not answer after the computer slept | Unplug it and plug it in |

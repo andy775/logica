@@ -283,3 +283,13 @@ fn the_rates_that_pack_capture_every_sample_and_say_why_when_the_design_dropped(
         );
     }
 }
+
+#[test]
+fn a_design_of_a_later_interface_is_refused_before_a_capture() {
+    let mut later = report();
+    later.features.interface = Some(logica_fnirsi_dla_protocol::design::INTERFACE_CHANGES + 1);
+    let mut bench = Bench::new(MODEL_DLA32, &[]);
+    let mut device = analyser(&mut bench).with_report(later);
+    let refused = device.configure(&stream_config(vec![0], 1e6, 1_000)).unwrap_err();
+    assert!(refused.0.contains("Update Logica"), "{}", refused.0);
+}

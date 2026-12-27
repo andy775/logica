@@ -141,7 +141,8 @@ keeps screenshots), `npm run package` (installers for this OS), `npm run package
 apps/desktop` then `npm run smoke -w apps/desktop` (the packaged app starts and reaches the
 engine). The window is being rebuilt: `docs/development/ui.md` says what it has.
 
-`bash .github/scripts/test-checks.sh` tests the PR and release checks;
+`bash .github/scripts/test-checks.sh` tests the PR and release checks and the scripts in
+`scripts/tests/` (a made-up build server on localhost);
 `node .github/repo-settings.mjs` shows how the GitHub settings differ from CONTRIBUTING.md (the
 maintainer applies them).
 

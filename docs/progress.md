@@ -115,7 +115,10 @@ Logica
     │   ├── [~] An analyser with our firmware can be updated from the app, and says when it
     │   │       needs it (#315): tested on the computer; the update ran on a device once
     │   ├── [x] A page for owners (docs/user/dla-firmware.md): in the repository
-    │   └── [ ] A release carries it
+    │   └── [~] A release carries it: the script that has the FPGA design built for it and
+    │           checks the result, and the one that says whether an approved package is
+    │           unchanged, are tested against a made-up build server. The real server was
+    │           not asked yet, and no release workflow runs them
     │
     ├── [~] MCU firmware (firmware/application)
     │   ├── [x] Starts under the bootloader; clock; USB 2; identity; the way back to the

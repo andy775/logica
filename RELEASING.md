@@ -14,6 +14,8 @@ The first release is v0.1.0.
 - [Release process](#release-process)
 - [Patch releases](#patch-releases)
 - [The DLA's firmware version](#the-dlas-firmware-version)
+- [The DLA's FPGA design](#the-dlas-fpga-design)
+- [Carrying an approved package](#carrying-an-approved-package)
 - [Bootloader releases](#bootloader-releases)
 - [Maintenance branches](#maintenance-branches)
 - [Supported versions](#supported-versions)
@@ -242,6 +244,52 @@ carry one version of their own (ADR 0022), 0.1.0 at the first release.
   nothing is tagged.
 - **Updates:** an analyser is compared with the package by what it holds, never by which number
   is higher: analysers from the bench say 0.2.0.
+
+## The DLA's FPGA design
+
+The bitstream in the firmware package is built from source by the maintainer's build server and
+ships as a release file; it is never committed (ADR 0019). **No workflow does this yet, and the real
+server has not been asked by the script** (#240): what is here is run by hand.
+
+```sh
+node scripts/gateware-build.mjs --commit <40 hex digits> --out target/dla-release
+```
+
+- **Before the first run** the server needs an account for this, with the role builder in a team
+  that holds only this project, and a token of that account with an expiry date and without
+  administrator rights.
+- `LOGICA_BUILD_SERVER_URL` and `LOGICA_BUILD_SERVER_TOKEN` in the environment hold the server's
+  address (`https://`) and the token. They are taken from nowhere else and never printed or written;
+  a person sets them, not an assistant.
+- The commit has to be pushed, and on `main` or a release branch. The script does not check the
+  second: GitHub also serves commits of forks under this repository's address.
+- [What the result must be like](gateware/README.md#the-build-for-a-release) is in
+  `gateware/release.json`. A run that fails keeps nothing and says what to do.
+- **Limits:** a build that waits for 10 minutes, or is not done after 30, is cancelled. A run that is
+  itself stopped, with Ctrl+C for example, leaves its build running on the server.
+
+## Carrying an approved package
+
+A release may carry a DLA package that was approved before, under its old version, **only when it is
+unchanged** (decided 2026-12-26). Any change needs a release candidate with a new package, tested on
+a device and approved by the maintainer.
+
+After the test, `node scripts/dla-package.mjs record` makes the record of the package from
+`design.json`, the candidate's tag and the three files. The maintainer approves it by merging it as
+`firmware/release/dla32.json`, which does not exist yet.
+
+`node scripts/dla-package.mjs unchanged` then compares it with the commit to be released:
+
+| Compared | With what the record says |
+|---|---|
+| `gateware/release.json`, the build script, every source and constraint it names, as the commit has them | The same files, each with the same SHA-256. A changed comment counts too |
+| Design, interface number, suite version, seeds | The same |
+| The MCU image, built from the commit | The same SHA-256 |
+| The bitstream and the package to be carried | The same SHA-256, and the package holds both images |
+| A package made now by the commit's own tool from those images and the record's commit | The same SHA-256, so that a new format, version or field does not go unnoticed |
+
+It fails when any of them differs or is missing. A new version of Logica alone changes none of them
+(checked for the MCU image on 2026-12-26, with one computer and one folder).
 
 ## Bootloader releases
 

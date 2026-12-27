@@ -151,6 +151,10 @@ impl CaptureStore {
             if off.is_multiple_of(1 << COARSE_SHIFT) {
                 return Ok(self.coarse(slot, k)?.start_level(idx(off >> COARSE_SHIFT)));
             }
+            // and a fine one 136 KiB
+            if sum.has_fine && off.is_multiple_of(1 << FINE_SHIFT) {
+                return Ok(self.fine_lod(slot, k)?.start_level(idx(off >> FINE_SHIFT)));
+            }
         }
         Ok(self.view(slot, k)?.level_at(off))
     }
