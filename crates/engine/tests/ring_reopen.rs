@@ -59,6 +59,10 @@ struct Player {
 }
 
 impl Device for Player {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }

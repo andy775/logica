@@ -151,6 +151,10 @@ pub(crate) mod tests {
     }
 
     impl Transport for Stuck {
+        fn gone(&mut self) -> bool {
+            false
+        }
+
         fn control_in(&mut self, _: ControlRequest, len: usize, _: Duration) -> Result<Vec<u8>, DeviceError> {
             if self.deaf { Err(DeviceError::new("No answer.")) } else { Ok(vec![0; len]) }
         }

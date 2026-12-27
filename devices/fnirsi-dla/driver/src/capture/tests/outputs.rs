@@ -53,6 +53,10 @@ impl Shared {
 }
 
 impl Link for Shared {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
         (&mut *self.bench()).send(command)
     }

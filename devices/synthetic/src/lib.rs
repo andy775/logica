@@ -185,6 +185,11 @@ impl SyntheticDevice {
 }
 
 impl Device for SyntheticDevice {
+    /// It is part of the program.
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }

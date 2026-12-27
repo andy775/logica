@@ -73,6 +73,11 @@ There is one engine per desktop (ADR 0007). When the app is not running, `logica
   and keeps why until it is connected again (`disconnectedWhy` in the device list): its outputs
   are then not known to be off, and nothing reports them so. The lease stays, as after any failed
   capture.
+- A device that was unplugged comes back under the same id, but the open handle is dead for good. The
+  driver says so (`Device::gone`; over USB by the computer's own list, as the error does not always tell).
+  The engine asks after a failure, before `device.connect` and `device.configure` use the handle, and at
+  `device.list`. It then closes the handle, frees the lease and sends `device.disconnected`, and the next
+  connect opens the device anew.
 
 ## Repository layout
 
