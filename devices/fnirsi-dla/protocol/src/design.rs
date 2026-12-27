@@ -32,8 +32,8 @@ pub mod features;
 pub mod status;
 
 pub use features::{
-    Features, OutputCaps, SETTINGS_VERSION, SettingsCaps, TAG_OUTPUTS, TAG_SETTINGS, TAG_THRESHOLD,
-    TAG_TRIGGER, THRESHOLD_STEPS, ThresholdCaps, ThresholdLine, ThresholdSetting, TriggerCaps,
+    Features, OutputCaps, SETTINGS_VERSION, SettingsCaps, TAG_BLOCKS, TAG_OUTPUTS, TAG_SETTINGS,
+    TAG_THRESHOLD, TAG_TRIGGER, THRESHOLD_STEPS, ThresholdCaps, ThresholdLine, ThresholdSetting, TriggerCaps,
 };
 pub use status::{Status, StatusError, TriggerState};
 
@@ -86,6 +86,10 @@ pub const TAG_OFFERED: u16 = 13;
 pub const TAG_INTERFACE: u16 = 14;
 /// The interface this version of Logica and of its firmware are made for.
 pub const INTERFACE: u32 = 1;
+/// The interface of a design that sends blocks of changes (ADR 0021): nothing else differs, but a
+/// host from before cannot read its stream. Our firmware says of every number but its own that the
+/// design does not fit, and a host from before then refuses the analyser when it is opened.
+pub const INTERFACE_CHANGES: u32 = 2;
 /// The stock analyser's sample rates in Hz, in the order of their index (`PROTOCOL.md`, "Rate
 /// index"): what the bits of tag 13 stand for.
 pub const STOCK_RATES_HZ: [u32; 15] = [
@@ -210,7 +214,7 @@ pub struct Report {
     /// The rates offered, as tag 13 has them ([`Report::offers_rate`]); `None` when the design
     /// does not say.
     pub rates_offered: Option<u32>,
-    /// What the settings frames can set (tags 9 to 12), and the interface number (tag 14).
+    /// What the settings frames can set (tags 9 to 12), and the blocks it sends (tags 14 and 15).
     pub features: Features,
 }
 
@@ -331,6 +335,26 @@ pub fn fast_release(pattern: bool, calibrated: bool) -> Report {
     report
 }
 
+/// What the fast design's builds that send blocks of changes wherever they save something report
+/// (gateware/fast, "Blocks of changes"; issue #250): [`fast_release`] under another name, with the fields
+/// that say it sends them and that an older host cannot read it.
+pub fn fast_changes(pattern: bool, calibrated: bool) -> Report {
+    let mut report = fast_release(pattern, calibrated);
+    report.name = if pattern { "fast changes pattern" } else { "fast changes test" }.to_string();
+    report.features.sends_changes = true;
+    report.features.interface = Some(INTERFACE_CHANGES);
+    report
+}
+
+/// The same of the builds that send blocks of changes only when needed (gateware/fast, "Changes when
+/// needed"): [`fast_changes`] under another name, which says that a start can name the levels.
+pub fn fast_needed(pattern: bool, calibrated: bool) -> Report {
+    let mut report = fast_changes(pattern, calibrated);
+    report.name = if pattern { "fast needed pattern" } else { "fast needed" }.to_string();
+    report.features.takes_levels = true;
+    report
+}
+
 /// A report from the checksummed words of its fields: for tests, and for the design's simulation
 /// to be compared with. `fields` are whole fields (a header word and its body, one after the
 /// other).
@@ -349,12 +373,12 @@ fn field(tag: u16, body: &[u32]) -> Vec<u32> {
 
 impl Report {
     /// Why this version of Logica cannot use the design, in words for the person: it is of a later
-    /// interface than [`INTERFACE`]. `None` when it can.
+    /// interface than [`INTERFACE_CHANGES`]. `None` when it can.
     pub fn too_new(&self) -> Option<String> {
         let interface = self.features.interface.unwrap_or(INTERFACE);
-        (interface > INTERFACE).then(|| {
+        (interface > INTERFACE_CHANGES).then(|| {
             format!(
-                "The analyser's FPGA design has interface {interface}, and this version of Logica knows them up to {INTERFACE}, so it cannot capture with it. Update Logica."
+                "The analyser's FPGA design has interface {interface}, and this version of Logica knows them up to {INTERFACE_CHANGES}, so it cannot capture with it. Update Logica."
             )
         })
     }
@@ -518,7 +542,7 @@ impl Report {
             }
             let body = &words[at + 1..at + 1 + length];
             at += 1 + length;
-            if (1..=TAG_INTERFACE).contains(&tag) {
+            if (1..=TAG_BLOCKS).contains(&tag) {
                 // a tag that is known twice is a design that is wrong, not one that is newer
                 if seen & (1 << tag) != 0 {
                     return Err(ReportError::Malformed("a field is there twice"));

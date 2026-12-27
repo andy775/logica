@@ -1,7 +1,8 @@
 //! The reference for blocks of changes, a denser kind of block than runs (issue #250, ADR 0021,
-//! `devices/fnirsi-dla/docs/packed-stream.md`, "Blocks of changes"). **No design sends them and
-//! the [`super::Decoder`] refuses them** (flag bit 6): this encoder is what the trial encoder on
-//! the chip is simulated against.
+//! `devices/fnirsi-dla/docs/packed-stream.md`, "Blocks of changes"). The [`super::Decoder`] refuses
+//! them (flag bit 6) unless it is told that the design sends them
+//! ([`super::Decoder::reading_changes`]). This encoder is what the encoder on the chip is simulated
+//! against and what the reader (`changes/read.rs`) is tested with.
 //!
 //! It takes whole words of K = 32 / bits samples, the first in the lowest bits, as
 //! [`super::WordEncoder`] does. A word is compared with the samples one before each of its own;
@@ -18,6 +19,9 @@
 //! - **Plain beside it.** The first 250 words are kept as they are too. If their changes take
 //!   [`SAVES_LITTLE`] groups or more of the 2,000 a block has, the block goes out plain: under 4 %
 //!   would be saved, and a plain block is the easier one to read.
+//! - **Plain sooner while the link keeps up**, if asked for ([`ChangesEncoder::plain_when_easy`]): a
+//!   block whose first word came while the link kept up ([`ChangesEncoder::link_keeps_up`]) goes out
+//!   plain from [`PLAIN_FROM`] groups. The computer reads a plain block with less work.
 //! - **Full by what is there, not by what comes.** After 250 words, a word with a change goes in
 //!   while fewer than [`FULL`] groups are used; the most one word can take always fits then. A
 //!   word without a change always goes in.
@@ -30,13 +34,18 @@ use super::{
     PAYLOAD_WORDS, SEQUENCE, USED, VERSION, Width, crc32,
 };
 
-/// The flag bit of a block of changes. Not in `FLAGS_KNOWN`: the reader refuses such a block.
+/// The flag bit of a block of changes. Not in `FLAGS_KNOWN`: only a reader that is told of them
+/// takes such a block.
 pub const FLAG_CHANGES: u32 = 1 << 6;
 /// Groups of 4 bits used, the first word's 8 among them, from which a block takes no more changes.
 /// The most a word takes is 16: a gap of 5, the mask's 3 and 8 changed groups.
 pub const FULL: usize = 1984;
 /// Groups that the changes of a block's first 250 words may not reach, or it goes out plain.
 pub const SAVES_LITTLE: usize = 1920;
+/// The same for a block that began while the link kept up, in the design that chooses by how full its
+/// memory is: about half of the 2,000. Changes that shrink a block less than that cost the computer more
+/// work than the bytes they save are worth (issue #250).
+pub const PLAIN_FROM: usize = 1024;
 /// The most words a block of changes holds, whatever its flush: the longest gap there is a code for
 /// is 131,355 words.
 pub const MOST_WORDS: usize = 1 << 17;
@@ -66,6 +75,12 @@ pub struct ChangesEncoder {
     dropped: bool,
     /// The word that begins the block is the trigger's.
     trigger: bool,
+    /// Groups from which a block that began while the link kept up goes out plain.
+    easy_from: usize,
+    /// The link keeps up, as last told.
+    easy: bool,
+    /// Groups from which the block in work goes out plain: one of the two.
+    plain_from: usize,
     /// The block's first 250 words.
     plain: [u32; PAYLOAD_WORDS],
     /// The first word and the changes after it, `used` groups of 4 bits, the first lowest.
@@ -93,6 +108,9 @@ impl ChangesEncoder {
             began: 0,
             dropped: false,
             trigger: false,
+            easy_from: SAVES_LITTLE,
+            easy: false,
+            plain_from: SAVES_LITTLE,
             plain: [0; PAYLOAD_WORDS],
             changes: [0; PAYLOAD_WORDS],
             used: 0,
@@ -113,6 +131,20 @@ impl ChangesEncoder {
         encoder
     }
 
+    /// A packer whose blocks go out plain from `groups` groups (at most [`SAVES_LITTLE`]) when they
+    /// begin while the link keeps up.
+    #[must_use]
+    pub const fn plain_when_easy(mut self, groups: usize) -> Self {
+        self.easy_from = if groups < SAVES_LITTLE { groups } else { SAVES_LITTLE };
+        self
+    }
+
+    /// Whether the link keeps up with what is sent, from the next word on. It counts for a block at
+    /// its first word and holds for all of it. Until told otherwise the link does not.
+    pub const fn link_keeps_up(&mut self, yes: bool) {
+        self.easy = yes;
+    }
+
     /// Samples in a word, as the block's index counts them.
     pub const fn samples_a_word(&self) -> usize {
         32 / self.width.bits() as usize
@@ -126,6 +158,7 @@ impl ChangesEncoder {
         }
         if self.words == 0 {
             self.began = clock;
+            self.plain_from = if self.easy { self.easy_from } else { SAVES_LITTLE };
             self.changes[0] = word;
             self.used = 8;
         } else if change == 0 {
@@ -197,7 +230,7 @@ impl ChangesEncoder {
 
     /// Whether the block in work goes out plain, if it goes now.
     const fn goes_plain(&self) -> bool {
-        self.words <= PAYLOAD_WORDS && self.used >= SAVES_LITTLE
+        self.words <= PAYLOAD_WORDS && self.used >= self.plain_from
     }
 
     /// Writes a word's change after the others: the gap, what changed, the changed groups.
@@ -285,6 +318,9 @@ impl ChangesEncoder {
         self.last = [0; 2];
     }
 }
+
+mod read;
+pub(super) use read::Changes;
 
 #[cfg(test)]
 mod tests;

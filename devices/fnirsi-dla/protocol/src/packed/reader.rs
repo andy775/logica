@@ -174,6 +174,13 @@ impl Sequencer {
         }
     }
 
+    /// Whether blocks of changes are taken: [`Decoder::reading_changes`].
+    #[must_use]
+    pub fn reading_changes(mut self, reads: bool) -> Self {
+        self.decoder = self.decoder.reading_changes(reads);
+        self
+    }
+
     /// The samples of plain blocks are not handed on as runs: only the block's [`Item::Block`]
     /// comes, and whoever has the frame takes them from it as they are ([`super::plain_words`]).
     /// A busy stream is all plain blocks, and a run for each change of it costs more than the
@@ -182,6 +189,11 @@ impl Sequencer {
     pub const fn leaving_plain(mut self) -> Self {
         self.decoder.leaves_plain = true;
         self
+    }
+
+    /// The width of the samples it reads.
+    pub const fn width(&self) -> Width {
+        self.decoder.width
     }
 
     /// The decoder behind it, for the numbers it keeps.
@@ -262,6 +274,13 @@ impl Reader {
     /// A reader whose decoder works out the capture's start by `rule` when block 0 is lost.
     pub const fn with_start(width: Width, rule: StartRule) -> Self {
         Self { framer: Framer::new(), sequencer: Sequencer::with_start(width, rule), failed: None }
+    }
+
+    /// Whether blocks of changes are taken: [`Decoder::reading_changes`].
+    #[must_use]
+    pub fn reading_changes(mut self, reads: bool) -> Self {
+        self.sequencer = self.sequencer.reading_changes(reads);
+        self
     }
 
     /// The decoder behind it, for the numbers it keeps.

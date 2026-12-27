@@ -6,6 +6,10 @@
 //! memory calibrated and not.
 //! `design_report verilog release`: gateware/fast/rtl/fast_release_report.v, the same of the
 //! first release's builds (`design::fast_release`).
+//! `design_report verilog changes`: gateware/fast/rtl/fast_changes_report.v, the same of the test
+//! builds with blocks of changes (`design::fast_changes`; issue #250).
+//! `design_report verilog needed`: gateware/fast/rtl/fast_needed_report.v, the same of the builds
+//! that send them only when needed (`design::fast_needed`).
 //! `design_report check <file> <pattern 0|1> <calibrated 0|1>`: reads the words a simulation
 //! wrote (one hexadecimal word a line, the frame's words in order) with the reader the driver
 //! uses, says what it found and whether it is the report expected.
@@ -41,6 +45,29 @@ const RELEASE: Module = Module {
         "// divide 20 (50 MS/s) at the least, no rates that pack (tag 8) and the stock analyser's rates",
         "// (tag 13). This is the only place that holds the release to those rates: the design takes",
         "// every rate it can (rtl/fast_modes.v).",
+    ],
+};
+
+const CHANGES: Module = Module {
+    name: "fast_changes_report",
+    report: design::fast_changes,
+    about: &[
+        "// The report of the builds with blocks of changes (devices/fnirsi-dla/protocol,",
+        "// design::fast_changes; issue #250), written by",
+        "// `cargo run -p logica-fnirsi-dla-protocol --example design_report verilog changes`: do not",
+        "// edit. As fast_release_report.v but for the name, the blocks it sends (tag 15), by which Logica",
+        "// knows how to read it, and the interface (tag 14), by which an older one refuses it.",
+    ],
+};
+
+const NEEDED: Module = Module {
+    name: "fast_needed_report",
+    report: design::fast_needed,
+    about: &[
+        "// The report of the builds that send blocks of changes when needed (devices/fnirsi-dla/protocol,",
+        "// design::fast_needed; issue #250), written by",
+        "// `cargo run -p logica-fnirsi-dla-protocol --example design_report verilog needed`: do not",
+        "// edit. As fast_changes_report.v but for the name.",
     ],
 };
 
@@ -155,7 +182,12 @@ fn main() -> ExitCode {
     let flag = |at: usize| args.get(at).is_some_and(|arg| arg == "1");
     match args.first().map(String::as_str) {
         Some("verilog") => {
-            verilog(if args.get(1).is_some_and(|arg| arg == "release") { &RELEASE } else { &FAST });
+            verilog(match args.get(1).map(String::as_str) {
+                Some("release") => &RELEASE,
+                Some("changes") => &CHANGES,
+                Some("needed") => &NEEDED,
+                _ => &FAST,
+            });
             ExitCode::SUCCESS
         }
         Some("check") if args.len() == 4 => match check(&args[1], flag(2), flag(3)) {
@@ -170,7 +202,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "usage: design_report verilog [release] | design_report check <file> <pattern 0|1> <calibrated 0|1>"
+                "usage: design_report verilog [release|changes|needed] | design_report check <file> <pattern 0|1> <calibrated 0|1>"
             );
             ExitCode::FAILURE
         }
