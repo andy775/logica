@@ -290,6 +290,25 @@ expect_output 'the bootloader manifest holds another version' "holds version '0\
 git -C "$r" tag dla-bootloader-v0.3.1
 expect fail 'lightweight bootloader tag' "$release" dla-bootloader-v0.3.1 origin/main "$r"
 
+# --- dla-package-state.sh ---
+package="$repo/.github/scripts/dla-package-state.sh"
+r="$tmp/package"
+mkdir -p "$r/firmware/release"
+record() { printf '%s\n' "$1" >"$r/firmware/release/dla32.json"; }
+expect_output 'no record, no package' '^none$' "$package" v0.3.0 "$r"
+record '{ "state": "candidate" }'
+expect_output 'a release candidate makes a package' '^candidate$' "$package" v0.3.0-rc.1 "$r"
+expect fail 'a final release makes no package' "$package" v0.3.0 "$r"
+record '{ "state": "approved" }'
+expect_output 'a final release carries the approved package' '^approved$' "$package" v0.3.0 "$r"
+expect_output 'a release candidate may carry it too' '^approved$' "$package" v0.3.0-rc.2 "$r"
+record '{ "state": "tested" }'
+expect fail 'an unknown state' "$package" v0.3.0-rc.1 "$r"
+record '{}'
+expect fail 'a record without a state' "$package" v0.3.0-rc.1 "$r"
+record 'state: approved'
+expect fail 'a record that is not JSON' "$package" v0.3.0-rc.1 "$r"
+
 # --- gateware-build.mjs and dla-package.mjs, against a made-up build server on this computer ---
 if tests=$(node --test --test-concurrency=2 "$repo"/scripts/tests/*.test.mjs 2>&1); then
   passed=$((passed + 1))

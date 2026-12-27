@@ -117,8 +117,9 @@ Logica
     │   ├── [x] A page for owners (docs/user/dla-firmware.md): in the repository
     │   └── [~] A release carries it: the script that has the FPGA design built for it and
     │           checks the result, and the one that says whether an approved package is
-    │           unchanged, are tested against a made-up build server. The real server was
-    │           not asked yet, and no release workflow runs them
+    │           unchanged, are tested against a made-up build server. The release workflow
+    │           runs them; it has not run with a package, and the real server has not
+    │           built for it
     │
     ├── [~] MCU firmware (firmware/application)
     │   ├── [x] Starts under the bootloader; clock; USB 2; identity; the way back to the
