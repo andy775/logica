@@ -1,7 +1,9 @@
 # ADR 0025: The DLA's firmware has releases of its own, and Logica says when there is a newer one
 
-Status: proposed (December 2026). The design, the pull requests and the tests are in
-[#436](https://github.com/felix-homelab/logica/issues/436).
+Status: accepted (December 2026), with [the maintainer's answers](#the-maintainers-answers); nothing
+of it is built yet. The design, the pull requests and the tests are in
+[#436](https://github.com/felix-homelab/logica/issues/436), those for the bootloader in
+[#439](https://github.com/felix-homelab/logica/issues/439).
 
 ## Context
 
@@ -45,16 +47,33 @@ An installed Logica therefore has to judge releases that did not exist when it w
   one does not know, leads to "Update Logica first".
 - **Installing is unchanged** (ADR 0016): the dialog shows the plan, the person confirms each time,
   and MCP cannot do it. "Choose a file…" stays, and checks no signature.
-- **For the bootloader there is only a notice with a link.** Replacing it is not safe against a
-  power cut. The notice needs an analyser that waits in our bootloader with a checksum the driver
-  knows: a running analyser does not say which bootloader it has.
+
+**The bootloader**
+
+- **Logica also installs a newer bootloader of ours over an older one of ours**, once the tests of
+  #439 have passed on a device. Until then it only says that there is one, with a link. An analyser
+  with FNIRSI's bootloader still gets ours only with the case open, outside Logica.
+- **A warning screen of its own comes before anything is written**, apart from the firmware update
+  and never one click with it. This holds however safe the way becomes:
+  - it says what can happen when the power or the cable goes, what the way back needs, how long it
+    takes and what to do meanwhile, and no more danger than there is;
+  - the person ticks that they understand, then presses a button that names the action. The box
+    starts empty each time, Cancel is the default, and Enter does not confirm;
+  - Logica refuses while it sees a reason: a capture runs, the battery is low without a power
+    supply, the model or the bootloader is not known, or the image has no valid signature.
+- **Never through MCP and never by an assistant**, as for all firmware (ADR 0016).
+- **Today's bootloader cannot be replaced without a dangerous moment**: there is one, and its
+  sector is erased first. #439 proposes a small part that is never replaced and a part that is.
+  That layout is a decision of its own.
+- A running analyser does not say which bootloader it has. It is known in the bootloader, by
+  checksum, and later from a firmware that answers for it.
 
 ## What this changes
 
 | Record | Change |
 |---|---|
-| 0016 | A firmware file can also be one that Logica downloaded |
-| 0017 | The bootloader is no longer the only part with releases of its own |
+| 0016 | A firmware file can also be one that Logica downloaded. A bootloader has a warning screen of its own, and its image needs a signature |
+| 0017 | The bootloader is no longer the only part with releases of its own. Its releases get a signed description too |
 | 0019 | The package does not come with the app; downloading it and checking a signature, both rejected there, are decided here. The build server, its gate and its approval stay |
 | 0022 | The tag's name is settled, and the package has its own changelog. A notice compares version numbers; an analyser with a higher number gets none, and the dialog still offers the release |
 
@@ -67,7 +86,8 @@ An installed Logica therefore has to judge releases that did not exist when it w
 | An index file on `main` | A pull request more per release, and it can disagree with the releases |
 | Only a SHA-256 in the release | Shows a broken download, not a swapped file |
 | Checking GitHub's attestation in the app | A Sigstore library and its trust roots in the app; the maintainer checks it before signing instead |
-| A download button for the bootloader | A power cut at the wrong moment means opening the case |
+| Only a link for a newer bootloader | Recommended first; the maintainer decided that Logica installs it, with the warning |
+| The bootloader together with the firmware in one step | The person would confirm the greater risk without seeing it |
 
 ## Consequences
 
@@ -82,3 +102,12 @@ An installed Logica therefore has to judge releases that did not exist when it w
   new `schema`, which older copies answer with "Update Logica first".
 - Marking a release as a pre-release withdraws it from every app at its next check.
 - The list holds the newest 100 releases. A firmware release older than that is no longer found.
+
+## The maintainer's answers
+
+All of 2026-12-27.
+
+1. Logica does not carry the package. It says when GitHub has a newer version, and may download it.
+2. Each firmware release is signed with the key that signs the tags.
+3. The tested draft is what is published; one that fails costs its number.
+4. Logica installs a newer bootloader too, with a big warning that has to be confirmed.
