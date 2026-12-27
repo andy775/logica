@@ -14,6 +14,11 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   else in Logica waited for up to a second again and again. A second analyser now also appears
   while the first is connected. (#437)
 
+- **App: macOS no longer calls a downloaded Logica damaged.** The app was not signed as a whole; now
+  it is, though without an Apple certificate, so macOS still asks once whether you trust it. For
+  0.3.0 and earlier, the [install guide](docs/user/install.md#macos-says-that-logica-is-damaged) has
+  a command that opens the app. (#435)
+
 ## [0.3.0] - 2026-12-27
 
 ### Added

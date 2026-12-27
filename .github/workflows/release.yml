@@ -199,7 +199,7 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     env:
-      # unsigned for now: no code-signing identity is looked for
+      # no certificate for now: none is looked for, and the macOS app gets an ad hoc signature
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -223,6 +223,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npm exec -w apps/desktop -- electron-builder --publish always
+      - name: The macOS app is signed whole, also in its disk image
+        if: runner.os == 'macOS'
+        run: npm run check:mac -w apps/desktop
       - name: Upload the command-line tool
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

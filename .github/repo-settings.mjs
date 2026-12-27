@@ -54,6 +54,7 @@ const requiredChecks = [
   'npm workspace - build, lint, test',
   'Desktop app - packaged smoke test and end-to-end tests (ubuntu-latest)',
   'Desktop app - packaged smoke test and end-to-end tests (windows-latest)',
+  'macOS app - packaged, signature and smoke test',
 ];
 const GITHUB_ACTIONS_APP = 15368;
 const REPOSITORY_ADMIN_ROLE = 5;
