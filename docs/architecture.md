@@ -520,7 +520,9 @@ on an SPI decoder, the memory of an I2C EEPROM on an I2C decoder (both built in)
   returns the found ones for the decoder it added (`looksLike`). SPI flash is found when at
   least four in five transfers (and at least two) start with a command it knows and have the
   bytes that command needs; an I2C EEPROM when a device from 0x50 to 0x57 answers, with the
-  memory size set from the length of the address written right before a read.
+  memory size set from the length of the address written right before a read. It looks at the
+  first and the newest 2,500 packets and at most 64 frames of each, so that the answer takes as
+  long for a long capture as for a short one; the reason says when that was not everything.
 
 | Stacked decoder | Reads | Gives |
 |---|---|---|

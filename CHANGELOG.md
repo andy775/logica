@@ -9,6 +9,12 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Changed
 
+- **Fast, busy signals on 16 and 32 channels of a DLA with Logica's firmware take the computer much less
+  work,** so that captures of them should no longer fall behind and lose samples. On the computer
+  alone Logica now takes in a random 32-channel signal 14 times faster, well above the analyser's 50 MS/s;
+  before it was below. Files are the same size. On a DLA-32 Plus, captures of 32 busy channels had every
+  edge right that was compared, also one that keeps only its newest part. (#410)
+
 - **An analyser whose FPGA design is newer than this version of Logica says so,** and asks for an
   update of Logica. Before, it asked for a firmware update, which would not have helped. No such
   design is released yet. Tested with a pretend analyser; not run on a device. (#401)
@@ -69,6 +75,12 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   select that is held active ended the engine too; its bytes now appear while the capture runs, as do those of a
   long JTAG shift, in parts of 4,096 bits. The title of an I2C transaction names its first 100 transfers. Zoomed out, the
   waveform over millions of decoded bytes is drawn in a fraction of the time. (#405)
+
+- **The window no longer waits for its own questions about a long decode.** While a capture ran it asked
+  again and again whether an SPI or I2C decoder's data is that of a memory chip, and every answer read all that
+  was decoded: up to 27 s with SPI at 10 MHz. The answer now comes from the first and the newest 2,500
+  transfers and says so, and a page of the decoded table no longer goes through all frames. The window asks one
+  question of a kind at a time, and less often while a capture runs. (#421)
 
 - **Samples a DLA dropped at the very end of a capture are reported.** A drop that reached the capture's
   end gave no warning, or was missing from the count, while the levels were held over it. A capture that

@@ -17,7 +17,7 @@ use crate::format::{self, char_of, hex, hex2};
 use crate::num;
 use crate::pieces::Pieces;
 use crate::protocol::{Protocol, ProtocolInfo, symptoms};
-use crate::stack::{Layer, Recognised, StackSetup, StackedDecoder, decoder, read_all};
+use crate::stack::{Layer, Recognised, StackSetup, StackedDecoder, decoder, look};
 use crate::stream::{NewFrame, Out};
 use crate::types::*;
 
@@ -500,18 +500,19 @@ impl Protocol for I2cEepromProtocol {
         )
     }
     fn recognise(&self, _: &StackSetup, below: &DecodeResult) -> Option<Recognised> {
-        let shape = read_all(Shape::default(), below);
+        let (shape, seen) = look(Shape::default(), below);
         let list =
             |set: &BTreeSet<u8>| set.iter().map(|&d| hex(u64::from(d), 2)).collect::<Vec<_>>().join(" and ");
         if shape.answered.is_empty() {
-            return Some(Recognised::not(if shape.silent.is_empty() {
+            let why = if shape.silent.is_empty() {
                 "No transfer is to an address from 0x50 to 0x57, where 24-series EEPROMs answer.".to_string()
             } else {
                 format!(
                     "Nothing answered at {}, so there is no EEPROM transfer to read.",
                     list(&shape.silent)
                 )
-            }));
+            };
+            return Some(Recognised::not(why).and(&seen));
         }
         let count = |n: u64, what: &str| format!("{} {what}{}", format::int(n as f64), format::s(n));
         let mut because = format!(
@@ -536,7 +537,7 @@ impl Protocol for I2cEepromProtocol {
                 because += " No read comes right after its address, so the memory size is a guess: check it."
             }
         }
-        Some(Recognised { found: true, because, settings })
+        Some(Recognised { found: true, because, settings }.and(&seen))
     }
 }
 
