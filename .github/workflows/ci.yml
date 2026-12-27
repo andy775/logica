@@ -90,7 +90,7 @@ jobs:
           # not a design: this checks the script, and no analyser gets this package
           head -c 763724 /dev/zero >"$RUNNER_TEMP/fpga.bin"
           for n in 1 2; do
-            .github/scripts/make-dla-package.sh "$RUNNER_TEMP/fpga.bin" 1 "$(git rev-parse HEAD)" "$RUNNER_TEMP/package$n"
+            .github/scripts/make-dla-package.sh "$RUNNER_TEMP/fpga.bin" "$(jq -r .interface gateware/release.json)" "$(git rev-parse HEAD)" "$RUNNER_TEMP/package$n"
           done
           diff -r "$RUNNER_TEMP/package1" "$RUNNER_TEMP/package2"
           cmp "$RUNNER_TEMP/firmware.bin" "$RUNNER_TEMP"/package1/logica-dla32-*-firmware.bin

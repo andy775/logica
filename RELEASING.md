@@ -256,9 +256,11 @@ ships as a release file; it is never committed (ADR 0019). The release workflow 
 node scripts/gateware-build.mjs --commit <40 hex digits> --out target/dla-release
 ```
 
-- **Before the first run** the server needs an account for this, with the role builder in a team
-  that holds only this project, and a token of that account with an expiry date and without
-  administrator rights.
+- **Before the first run** the server needs a project for the release build alone,
+  `felix-homelab/logica-ci` (`project` in `gateware/release.json`), an account with the role builder
+  in a team that holds only that project, and a token of that account with an expiry date and
+  without administrator rights. The script passes the repository's address, the build script, the
+  suite's version and the seeds with every build, so no setting of the project is relied on.
 - **For the workflow** the maintainer makes the GitHub environment `dla-build` before its first run
   (GitHub makes a missing one by itself, without protection): required reviewer the maintainer,
   deployments only from the branch `main` and tags `v*-rc.*`, and the two values below as its
