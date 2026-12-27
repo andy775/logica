@@ -23,6 +23,7 @@ use super::firmware::{DlaFirmware, RunsOurs, plan_unseen};
 use super::ours::Firmware;
 use super::{boot_wire, find, mcu, ours_wire, package_wire, why};
 use logica_device::usb::{NusbTransport, UsbDevice};
+use logica_fnirsi_dla_protocol::design::{INTERFACE, Report, ReportError};
 
 const COMMAND_OUT: u8 = 0x02;
 const MCU_IN: u8 = 0x82;
@@ -108,27 +109,48 @@ fn listed_with_its_design<L: Link>(
     link_speed: Option<String>,
 ) -> DeviceInfo {
     let mut description = *firmware.description();
-    let mut too_new = None;
-    if description.design == Some(ours_wire::DesignState::OtherInterface)
-        && let Ok(Some(Ok(report))) = firmware.design_report()
-    {
-        too_new = report.too_new();
-        // a number from before the firmware's is the firmware's word: the two go together
-        if report
-            .features
-            .interface
-            .is_none_or(|interface| interface >= logica_fnirsi_dla_protocol::design::INTERFACE)
-        {
-            description.design = Some(ours_wire::DesignState::Answered);
+    let mut why = None;
+    if description.design == Some(ours_wire::DesignState::OtherInterface) {
+        match design_answers(firmware) {
+            Some(Ok(report)) => {
+                why = report.too_new();
+                // a number from before the firmware's is the firmware's word: the two go together
+                if report.features.interface.is_none_or(|interface| interface >= INTERFACE) {
+                    description.design = Some(ours_wire::DesignState::Answered);
+                }
+            }
+            Some(Err(newer @ ReportError::Newer { .. })) => why = Some(newer.to_string()),
+            // the firmware read it before, so it is there: nothing says that it is the wrong one
+            Some(Err(_)) | None => why = Some(NO_ANSWER.into()),
         }
     }
     let mut info = our_firmware_listing(&description, serial, port, link_speed);
-    if too_new.is_some() {
-        // a newer Logica reads it; writing the firmware again would not help
-        (info.waiting, info.channels, info.needs_firmware) = (too_new, 0, false);
+    if why.is_some() {
+        // writing the firmware again would not help
+        (info.waiting, info.channels, info.needs_firmware) = (why, 0, false);
     }
     info
 }
+
+/// What the list says when the design is there and its report does not come.
+const NO_ANSWER: &str = "Its FPGA design did not answer when Logica asked what it can capture. Unplug the analyser and plug it in again.";
+
+/// The design's report, asked for up to [`DESIGN_TRIES`] times while no readable one comes, or what
+/// came last instead.
+fn design_answers<L: Link>(firmware: &mut Firmware<L>) -> Option<Result<Report, ReportError>> {
+    let mut last = None;
+    for _ in 0..DESIGN_TRIES {
+        match firmware.design_report() {
+            Ok(Some(answer @ (Ok(_) | Err(ReportError::Newer { .. })))) => return Some(answer),
+            Ok(answer) => last = answer,
+            Err(_) => last = None,
+        }
+    }
+    last
+}
+
+/// Each of them is four asks of at most 30 ms.
+const DESIGN_TRIES: usize = 3;
 
 /// What the list says of an analyser with our firmware: one that captures on USB 3 with the
 /// capture design, or one that cannot and says why.
@@ -554,7 +576,7 @@ mod tests {
 
     #[test]
     fn a_design_with_blocks_of_changes_is_refused_by_the_firmwares_word_and_taken_by_its_report() {
-        use logica_fnirsi_dla_protocol::design::{INTERFACE, INTERFACE_CHANGES};
+        use logica_fnirsi_dla_protocol::design::INTERFACE_CHANGES;
         // a Logica from before goes by what the firmware says: it says why before any capture
         let (before, now) = lists_a_design_of(INTERFACE_CHANGES);
         assert!(before.waiting.unwrap().contains("does not fit this firmware"));
@@ -570,6 +592,37 @@ mod tests {
         let (_, now) = lists_a_design_of(INTERFACE - 1);
         assert!(now.waiting.unwrap().contains("updated together"));
         assert!(now.needs_firmware);
+    }
+
+    #[test]
+    fn a_design_that_does_not_answer_is_asked_again_and_never_blamed_on_the_firmware() {
+        use crate::ours::tests::Fake;
+        use logica_fnirsi_dla_protocol::design::fast_needed;
+        // the firmware read the report; then `junk` answers that are none, then the report or nothing
+        let listed = |junk: usize, then: bool| {
+            let mut fake = Fake::new(ours_wire::MODEL_DLA32);
+            fake.commands.set_link(logica_dla_firmware::commands::LINK_USB3);
+            fake.chip.report = Some(fast_needed(false, true).encode().unwrap());
+            let mut firmware = Firmware::identify(&mut fake).unwrap();
+            firmware.design_report().unwrap();
+            firmware.describe().unwrap();
+            drop(firmware);
+            fake.chip.old = std::iter::repeat_n(Some(vec![7]), junk).collect();
+            fake.chip.report = fake.chip.report.filter(|_| then);
+            let mut firmware = Firmware::identify(&mut fake).unwrap();
+            assert_eq!(firmware.description().design, Some(ours_wire::DesignState::OtherInterface));
+            listed_with_its_design(&mut firmware, None, Some("1-2".into()), None)
+        };
+        for junk in [0, 1, 5, 9] {
+            let info = listed(junk, true);
+            assert_eq!((info.waiting, info.channels, info.needs_firmware), (None, 32, false), "{junk}");
+        }
+        for (junk, then) in [(0, false), (100, true)] {
+            let info = listed(junk, then);
+            let why = info.waiting.unwrap();
+            assert!(why.contains("did not answer") && why.contains("plug it in again"), "{why}");
+            assert_eq!((info.channels, info.needs_firmware), (0, false));
+        }
     }
 
     fn described(link: u8) -> ours_wire::Description {
