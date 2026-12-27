@@ -150,10 +150,11 @@ fn a_ring_keeps_the_newest_seconds_with_its_decoders_and_saves_its_sample_number
         json!({ "device": "synthetic/mix", "wait": false, "keep": { "seconds": 0.5 } }),
     );
     let id = o["id"].as_str().unwrap().to_string();
-    // decoders, a stacked one and a marker from the start, while it runs
+    // decoders, a stacked one and a marker from the start, while it runs: once it has the marker's
+    // sample, as a capture is in the session before its first samples are
     let began = Instant::now();
-    while !run(&mut e, "session.get", json!({}))["captures"].as_array().unwrap().iter().any(|c| c["id"] == id)
-    {
+    let has_begun = |c: &Value| c["id"] == id && c["sampleCount"].as_u64().unwrap() > 1000;
+    while !run(&mut e, "session.get", json!({}))["captures"].as_array().unwrap().iter().any(has_begun) {
         assert!(began.elapsed() < Duration::from_secs(30));
         e.poll();
     }

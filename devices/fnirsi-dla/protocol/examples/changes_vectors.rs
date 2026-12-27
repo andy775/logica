@@ -3,15 +3,17 @@
 //!
 //! ```text
 //! cargo run -p logica-fnirsi-dla-protocol --example changes_vectors -- <4|8|16|32|2|1> <flush> <folder>
+//!     [plain from]
 //! ```
 //!
 //! The first argument is the channels, 2 and 1 folded into 4 lanes; a block goes out 2^`<flush>`
 //! clocks after its first word, 12 to 17. It writes `ops.hex` and `blocks.hex`, and prints how many
-//! captures, words, blocks and plain blocks they hold.
+//! captures, words, blocks and plain blocks they hold. With `[plain from]`, the packer's PLAIN_FROM,
+//! the words also say, in stretches, that the link keeps up.
 //!
 //! A line of `ops.hex` is 13 hexadecimal digits: a kind (1), clocks (4) and a word (8). Kinds: 0 a
 //! word, that many clocks without one before it; 1 the same, and the word begins a block (a cut);
-//! 2 a capture begins; 3 it ends; f the end of the file. A line of `blocks.hex` is a word.
+//! 8 and 9 are 0 and 1 while the link keeps up; 2 a capture begins; 3 it ends; f the end of the file. A line of `blocks.hex` is a word.
 //!
 //! The words come so that a packer with two blocks of memory, which writes a block out in at most
 //! [`BLOCK_CLOCKS`] clocks, never has to drop one.
@@ -19,7 +21,7 @@
 use std::fmt::Write as _;
 use std::process::ExitCode;
 
-use logica_fnirsi_dla_protocol::packed::{Block, ChangesEncoder, FLAG_CHANGES, Width};
+use logica_fnirsi_dla_protocol::packed::{Block, ChangesEncoder, FLAG_CHANGES, SAVES_LITTLE, Width};
 
 /// The clocks a packer may take from a block's end to its last word being out.
 const BLOCK_CLOCKS: u64 = 280;
@@ -27,6 +29,11 @@ const BLOCK_CLOCKS: u64 = 280;
 struct Vectors {
     lanes: u32,
     flush: u64,
+    /// [`ChangesEncoder::plain_when_easy`]; `None`: the words never say that the link keeps up.
+    easy_from: Option<usize>,
+    easy: bool,
+    /// Words until it changes.
+    turns: u32,
     encoder: ChangesEncoder,
     ops: String,
     out: String,
@@ -42,11 +49,12 @@ struct Vectors {
     state: u32,
 }
 
-fn encoder(lanes: u32, flush: u64) -> ChangesEncoder {
-    match Width::for_lanes(lanes) {
+fn encoder(lanes: u32, flush: u64, easy_from: Option<usize>) -> ChangesEncoder {
+    let encoder = match Width::for_lanes(lanes) {
         Some(width) if lanes >= 4 => ChangesEncoder::new(width, flush),
         _ => ChangesEncoder::folded(4 / lanes, flush),
-    }
+    };
+    encoder.plain_when_easy(easy_from.unwrap_or(SAVES_LITTLE))
 }
 
 impl Vectors {
@@ -84,10 +92,18 @@ impl Vectors {
         if cut || self.since >= 245 {
             clocks = clocks.max(self.sent.saturating_sub(self.clock));
         }
+        if self.easy_from.is_some() {
+            if self.turns == 0 {
+                self.easy = !self.easy;
+                self.turns = self.random() % 1500;
+            }
+            self.turns -= u32::from(self.turns != 0);
+        }
         self.clock += clocks;
-        self.op(u32::from(cut), clocks, word);
-        let clock = self.clock;
+        self.op(u32::from(cut) | u32::from(self.easy) << 3, clocks, word);
+        let (clock, easy) = (self.clock, self.easy);
         self.encode(|encoder, out| {
+            encoder.link_keeps_up(easy);
             if cut {
                 encoder.cut(out);
             }
@@ -100,7 +116,7 @@ impl Vectors {
 
     fn capture(&mut self, words: impl FnOnce(&mut Self)) {
         self.op(2, 0, 0);
-        self.encoder = encoder(self.lanes, self.flush);
+        self.encoder = encoder(self.lanes, self.flush, self.easy_from);
         (self.clock, self.sent, self.since) = (0, 0, 0);
         words(self);
         self.op(3, 0, 0);
@@ -120,7 +136,16 @@ impl Vectors {
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let [lanes, flush, folder] = arguments.as_slice() else { return usage() };
+    let (required, more) = arguments.split_at(arguments.len().min(3));
+    let [lanes, flush, folder] = required else { return usage() };
+    let easy_from = match more {
+        [] => None,
+        [groups] => match groups.parse() {
+            Ok(groups) => Some(groups),
+            Err(_) => return usage(),
+        },
+        _ => return usage(),
+    };
     let (Ok(lanes @ (1 | 2 | 4 | 8 | 16 | 32)), Ok(flush @ 12..=17)) = (lanes.parse(), flush.parse::<u32>())
     else {
         return usage();
@@ -128,7 +153,10 @@ fn main() -> ExitCode {
     let mut vectors = Vectors {
         lanes,
         flush: 1 << flush,
-        encoder: encoder(lanes, 1 << flush),
+        easy_from,
+        easy: false,
+        turns: 0,
+        encoder: encoder(lanes, 1 << flush, easy_from),
         ops: String::new(),
         out: String::new(),
         captures: 0,
@@ -271,6 +299,6 @@ fn signals(vectors: &mut Vectors) {
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: changes_vectors <4|8|16|32|2|1> <flush, 12 to 17> <folder>");
+    eprintln!("usage: changes_vectors <4|8|16|32|2|1> <flush, 12 to 17> <folder> [plain from]");
     ExitCode::FAILURE
 }

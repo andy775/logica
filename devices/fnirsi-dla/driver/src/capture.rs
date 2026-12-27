@@ -27,15 +27,16 @@ pub mod stages;
 use flow::Bench;
 
 use super::boot::Link;
-use super::design::{Report, capabilities_from, plan};
-use super::fpga_wire::{self, InputsSetting};
+use super::design::{Plan, Report, capabilities_from, plan};
+use super::fpga_wire::{self, InputsSetting, LinkLevels};
 use super::ours::{DESIGN_ANSWERS_WITHIN_MS, DESIGN_ASKS, Firmware, FirmwareError, HELD_UP};
 use super::ours_wire::{CAN_RELAY, CAN_SEND_TO_FPGA, HOST_SILENT_MS, HSPI_AUX_PLAIN, HSPI_CFG_TOGGLE};
 use super::outputs::{KEEP_EVERY, Keeper, Outputs, lock, of_design};
+use super::sent;
 use super::threshold::{Threshold, volts_of};
 use logica_fnirsi_dla_protocol::design::status::{Status, TriggerState};
 use logica_fnirsi_dla_protocol::packed::{
-    Gap, Item, PackedError, Reader, Run, Start, StartRule, Taken, Width, runs_of_words,
+    Gap, Item, PackedError, Reader, Run, Sequencer, Start, StartRule, Taken, Width, runs_of_words,
 };
 use logica_fnirsi_dla_protocol::settings::{self, StartSettings, TriggerTable};
 
@@ -1314,6 +1315,13 @@ impl Intake {
         }
     }
 
+    /// Whether blocks of changes are taken: `packed::Decoder::reading_changes`.
+    #[must_use]
+    pub fn reading_changes(mut self, reads: bool) -> Self {
+        self.reader = self.reader.reading_changes(reads);
+        self
+    }
+
     /// Whether the trigger's block came.
     pub fn fired(&self) -> bool {
         self.fired
@@ -1414,6 +1422,23 @@ pub struct OurAnalyser<L: Link + Send> {
     bench: Bench,
 }
 
+/// The most bytes the design's memory held since the start, as the designs with the memory show it on
+/// the data lines while nothing is sent (`gateware/fast/README.md`). `None` when the lines show
+/// something else: two readings must agree, with the word's mark and a memory that is calibrated.
+fn most_held<L: Link>(firmware: &mut Firmware<L>) -> Option<u64> {
+    let mut read = || {
+        let [a, b] = firmware.ports().ok()?.levels;
+        Some(sent::word(u64::from(a) | u64::from(b) << 32))
+    };
+    let word = read()?;
+    if read()? == word { held_at_most(word) } else { None }
+}
+
+/// What that word says: bit 31 a calibrated memory, bits 29:26 its mark, bits 25:0 words of 16 bytes.
+fn held_at_most(word: u32) -> Option<u64> {
+    (word >> 31 == 1 && word >> 26 & 0xF == 0b1010).then(|| u64::from(word & 0x03FF_FFFF) * 16)
+}
+
 impl<L: Link + Send> OurAnalyser<L> {
     /// An analyser whose design has not reported itself: the fixed capabilities of the designs
     /// from before the report ([`capabilities`]).
@@ -1438,6 +1463,27 @@ impl<L: Link + Send> OurAnalyser<L> {
             pause: std::thread::sleep,
             bench: Bench::default(),
         }
+    }
+
+    /// The levels for a capture at `rate_hz`, as bits of the start's word 1: those a bench program
+    /// asked for ([`Bench::watching`]), else those the rate needs ([`LinkLevels::for_rate`]). 0 for
+    /// a design that takes none.
+    fn levels(&self, plan: &Plan, rate_hz: f64) -> Result<u32, DeviceError> {
+        let asked = self.bench.levels;
+        if !self.report.as_ref().is_some_and(|report| report.features.takes_levels) {
+            return if asked == LinkLevels::default() {
+                Ok(0)
+            } else {
+                Err(DeviceError::new(
+                    "This capture design takes no levels: they are for one that sends blocks of changes only when needed.",
+                ))
+            };
+        }
+        // a folded sample has the bits of several sample times
+        let needed = LinkLevels::for_rate(rate_hz / f64::from(plan.times), plan.width.bits());
+        LinkLevels { plain_from: asked.plain_from.or(needed.plain_from), ..asked }
+            .bits()
+            .map_err(DeviceError::new)
     }
 
     /// The same, saying to `bench` how the stages of each capture did.
@@ -1658,7 +1704,7 @@ impl<L: Link + Send> OurAnalyser<L> {
         } else {
             fpga_wire::rate_word(divide, width)
         };
-        let top = setting.word();
+        let top = setting.word() | self.levels(&plan, config.sample_rate_hz)?;
         // words 10 and 11: the table to wait for, and the lanes in use for a design that takes them
         let settings = (nonce.is_some() || plan.in_use.is_some()).then(|| StartSettings {
             lanes: plan.in_use.unwrap_or(0),
@@ -1709,6 +1755,9 @@ impl<L: Link + Send> OurAnalyser<L> {
         } else {
             trigger.map_or(StartRule::FromZero, |trigger| StartRule::BeforeTrigger(u64::from(trigger.before)))
         };
+        // a design says that it sends blocks of changes (ADR 0021); from any other they are
+        // refused, as blocks with a flag that is not known
+        let changes = self.report.as_ref().is_some_and(|report| report.features.sends_changes);
         let mut wrong: Option<DeviceError> = None;
         let waits_for_trigger = config.trigger.is_some();
         let mut quiet = Duration::ZERO;
@@ -1720,7 +1769,8 @@ impl<L: Link + Send> OurAnalyser<L> {
         firmware.set_quiet_command(speak);
         // The stream goes through the intake's stages on threads of their own (`stages`); this
         // thread only reads the link and hands the pieces on.
-        let (read, outcome) = stages::run(width, rule, feeder, sink, |feed| {
+        let sequencer = Sequencer::with_start(width, rule).reading_changes(changes);
+        let (read, outcome) = stages::run_with(sequencer, feeder, sink, |feed| {
             firmware.relay_until(PACKETS, bursts, per_second, LOOK, &mut |piece| {
                 if feed.aborted() {
                     return false;
@@ -1746,7 +1796,7 @@ impl<L: Link + Send> OurAnalyser<L> {
                 feed.push(piece) && !feed.done() && !stop.is_stopped()
             })
         });
-        self.bench.ran(outcome.flow);
+        let mut flow = outcome.flow;
         let fired = outcome.fired;
         let feeder = outcome.feeder;
         if let Some(message) = self.unread_report.take() {
@@ -1763,6 +1813,8 @@ impl<L: Link + Send> OurAnalyser<L> {
                 .flatten()
         });
         let _ = firmware.hspi_stop();
+        flow.held = self.bench.watches.then(|| most_held(firmware)).flatten();
+        self.bench.ran(flow);
         let held_up = firmware.held_up();
         if let Some(error) = wrong {
             return Err(held_up.map_or(error, |held| lost_while_held_up(held, None)));
