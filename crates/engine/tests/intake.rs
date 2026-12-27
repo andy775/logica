@@ -425,6 +425,10 @@ fn a_decoder_added_to_a_running_capture_starts_empty_and_catches_up() {
     let at = added["decodedTo"].as_u64().unwrap();
     assert!(at > 0 && at < 20 * BLOCK, "read up to {at} before it answered");
     let late = added["id"].as_str().unwrap().to_string();
+    // new settings make it begin again: what it counts so far says nothing about what changed
+    let input = json!({ "capture": c, "decoder": late, "settings": { "baud": 5_000_000 } });
+    let updated = run(e, "decoder.update", input);
+    assert_eq!((&updated["decoder"]["decoding"], &updated["problemChanges"]), (&json!(true), &json!([])));
     // the first one is not held back by it
     seen.hold.store(0, Ordering::Release);
     let mut together = false;
@@ -448,6 +452,7 @@ fn a_decoder_added_to_a_running_capture_starts_empty_and_catches_up() {
         run(e, "decoder.remove", json!({ "capture": c, "decoder": d }));
         all
     };
+    let busy = json!({ "capture": c, "protocol": "uart", "roles": { "data": 0 }, "settings": { "baud": 5_000_000 } });
     let live = [read(e, &first), read(e, &late)];
     for (live, input) in live.into_iter().zip([slow, busy]) {
         let after = run(e, "decoder.add", input)["decoder"]["id"].as_str().unwrap().to_string();

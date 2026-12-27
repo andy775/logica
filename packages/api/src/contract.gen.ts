@@ -1941,7 +1941,8 @@ stacks: StackOption[]
 export interface DecoderUpdateOut {
 decoder: DecoderSummary
 /**
- * How the problem counts changed.
+ * How the problem counts changed. Empty while the decoder is still `decoding`: its problems are
+ * not all counted yet.
  */
 problemChanges: ProblemChange[]
 }

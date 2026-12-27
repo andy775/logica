@@ -2651,7 +2651,7 @@
           "$ref": "#/$defs/DecoderSummary"
         },
         "problemChanges": {
-          "description": "How the problem counts changed.",
+          "description": "How the problem counts changed. Empty while the decoder is still `decoding`: its problems are\nnot all counted yet.",
           "items": {
             "$ref": "#/$defs/ProblemChange"
           },

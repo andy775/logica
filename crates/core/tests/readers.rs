@@ -6,8 +6,9 @@
 
 mod common;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::*;
 use logica_core::io::MemFile;
@@ -139,6 +140,55 @@ fn readers_on_other_threads_see_a_growing_capture_right() {
     assert!(s.write_failure().is_none() && s.cache_stats().evictions > 0);
     s.finish(CHUNKS * C).unwrap();
     assert_eq!(s.edges_in(0, 0, CHUNKS * C).unwrap(), ms[0].edges);
+}
+
+/// Small deliveries, as a device makes them, while four readers use the cache without a pause. The
+/// longest one is allowed far more than it takes, so that a busy computer passes; a writer that is
+/// shut out by the readers does not.
+#[test]
+fn readers_without_a_pause_do_not_shut_out_the_writer() {
+    let ms = models(41);
+    let levels: Vec<Level> = ms.iter().map(|m| m.initial).collect();
+    let mut s = CaptureStore::new(&levels, Arc::new(MemFile::new()), 16, 1 << 30);
+    let deliver = |s: &mut CaptureStore, from: Sample, to: Sample, step: u64| {
+        let mut longest = Duration::ZERO;
+        for at in (from..to).step_by(step as usize) {
+            let blocks: Vec<_> = ms.iter().map(|m| m.bits(at, step)).collect();
+            let since = Instant::now();
+            for (slot, words) in blocks.iter().enumerate() {
+                s.push_bits(slot, at, words, step).unwrap();
+            }
+            longest = longest.max(since.elapsed());
+        }
+        longest
+    };
+    deliver(&mut s, 0, C, C);
+    let done = AtomicBool::new(false);
+    let reads = AtomicU64::new(0);
+    let longest = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let (v, done, reads) = (s.reader(), &done, &reads);
+            scope.spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    v.lod(0, 0, C / 1000, 1000).unwrap();
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        while reads.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        // into the next chunk but one, so chunks are completed too
+        let longest = deliver(&mut s, C, 2 * C + C / 8, 1 << 14);
+        done.store(true, Ordering::Release);
+        longest
+    });
+    assert!(longest < Duration::from_secs(1), "a delivery took {longest:?}");
+    let end = 2 * C + C / 8;
+    s.finish(end).unwrap();
+    for (slot, m) in ms.iter().enumerate() {
+        assert_eq!(s.edges_in(slot, 0, end).unwrap(), m.edges_in(0, end));
+    }
 }
 
 #[test]
