@@ -161,6 +161,9 @@ function DecoderView({ capture, decoder: d }: { capture: CaptureInfo; decoder: D
             {!d.start.certain && <Icon name="warn" size={13} />} {d.start.because}
           </p>
         )}
+        {d.decoding && capture.state !== 'capturing' && (
+          <p className="note">Still decoding: the capture has ended, and more follows until all of it is read.</p>
+        )}
         {d.notes.map((n) => (
           <p key={n} className="note">
             {n}

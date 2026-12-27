@@ -185,6 +185,19 @@ pub struct OpenDevice {
     pub output_queue: Option<OutputQueue>,
 }
 
+/// How long the end of a capture waits for its decoders. Those that need longer go on with every
+/// poll, while the capture is there already.
+pub(crate) const END_WAIT: Duration = Duration::from_millis(100);
+
+/// What the decoders of an ended capture have yet to read.
+struct Rest {
+    capture: String,
+    /// They have read everything before this sample.
+    decoded: Sample,
+    /// How much they take in at once ([`DECODE_SLICE`]).
+    slice: Sample,
+}
+
 /// How much of a running capture its decoders take in at once, to begin with: 4 M samples. It
 /// follows how long that takes.
 pub(crate) const DECODE_SLICE: Sample = 1 << 22;
@@ -240,6 +253,8 @@ pub struct Engine {
     pub(crate) devices: BTreeMap<String, OpenDevice>,
     pub(crate) leases: BTreeMap<String, Actor>,
     pub(crate) running: Vec<Running>,
+    /// Captures that ended before their decoders had read them; every poll goes on with them.
+    rests: Vec<Rest>,
     away: Away,
     /// Devices disconnected because their driver panicked, with why; until connected again.
     pub(crate) lost: BTreeMap<String, String>,
@@ -299,6 +314,7 @@ impl Engine {
             devices: BTreeMap::new(),
             leases: BTreeMap::new(),
             running: Vec::new(),
+            rests: Vec::new(),
             away: Away::default(),
             lost: BTreeMap::new(),
             agents_paused: false,
@@ -698,16 +714,15 @@ impl Engine {
             let left = budget.saturating_sub(began.elapsed()).max(POLL_BUDGET);
             r.intake.work(left);
             self.pump(&mut r, Duration::ZERO);
-            // decoders that are behind catch up first, a part with every poll
-            let count = self.captures.get(&r.capture).map_or(0, |c| c.store.sample_count());
-            if r.ended && r.handle.is_finished() && r.decoded >= count {
-                self.finish_running(r);
+            if r.ended && r.handle.is_finished() {
+                self.finish_running(r, Duration::ZERO);
             } else {
                 self.running.insert(i, r);
                 i += 1;
             }
         }
         self.away.polled(began.elapsed(), budget);
+        self.decode_rest(POLL_BUDGET.saturating_sub(began.elapsed()));
         if !self.running.is_empty() {
             self.guard();
         }
@@ -774,9 +789,15 @@ impl Engine {
         }
     }
 
-    /// Whether a capture is running (the host polls more often then).
+    /// Whether a capture is running.
     pub fn is_capturing(&self) -> bool {
         !self.running.is_empty()
+    }
+
+    /// Whether polls have something to do: a capture runs, or decoders still read one that ended.
+    /// The host polls more often then.
+    pub fn is_busy(&self) -> bool {
+        self.is_capturing() || !self.rests.is_empty()
     }
 
     /// Brings `r`'s capture up to what its intake has: the news, waiting up to `wait` for some,
@@ -934,20 +955,43 @@ impl Engine {
         stopped.into_iter().for_each(|e| self.emit(e));
     }
 
-    /// Advances the live decoders of `r`'s capture and reports its progress. Decoders slower than
-    /// the capture fall behind it: they take in a part at a time, so that commands get their turn.
+    /// Advances the live decoders of `r`'s capture and reports its progress.
     fn live_update(&mut self, r: &mut Running) {
-        let Some(mut allowance) = self.captures.get(&r.capture).map(|c| self.allowance(c)) else { return };
-        let Some(c) = self.captures.get_mut(&r.capture) else { return };
+        let Some(c) = self.captures.get(&r.capture) else { return };
         let samples = c.store.sample_count();
-        let (mut updated, mut analog) = (BTreeSet::new(), Vec::new());
+        let (updated, analog) = self.catch_up(&r.capture, &mut r.decoded, &mut r.slice, POLL_BUDGET);
+        self.ring(r);
+        if samples != r.reported {
+            r.reported = samples;
+            let fraction = (r.samples > 0).then(|| (samples as f64 / r.samples as f64).min(1.0));
+            self.emit(Event::CaptureProgress { capture: r.capture.clone(), samples, fraction });
+        }
+        self.decoded_more(&r.capture, updated, analog);
+    }
+
+    /// Lets the decoders and channels that follow `capture` read on from `decoded`, for `budget` or
+    /// one part more. Those slower than the capture fall behind it: they take in a part at a time,
+    /// so that commands get their turn. Returns those that changed.
+    fn catch_up(
+        &mut self,
+        capture: &str,
+        decoded: &mut Sample,
+        slice: &mut Sample,
+        budget: Duration,
+    ) -> (BTreeSet<String>, BTreeSet<String>) {
+        let (mut updated, mut analog) = (BTreeSet::new(), BTreeSet::new());
+        let allowance = self.captures.get(capture).map(|c| self.allowance(c));
+        let (Some(c), Some(mut allowance)) = (self.captures.get_mut(capture), allowance) else {
+            return (updated, analog);
+        };
+        let samples = c.store.sample_count();
         let began = Instant::now();
-        while r.decoded < samples {
+        while *decoded < samples {
             let part = Instant::now();
             let idle =
                 c.decoders.values().all(|d| d.live.is_none()) && c.analog.values().all(|a| a.live.is_none());
-            r.decoded = if idle { samples } else { r.decoded.saturating_add(r.slice).min(samples) };
-            let store = c.store.reader_to(r.decoded);
+            *decoded = if idle { samples } else { decoded.saturating_add(*slice).min(samples) };
+            let store = c.store.reader_to(*decoded);
             // a stacked decoder after the one it reads
             for id in crate::stack::order(&c.decoders) {
                 let Some(mut d) = c.decoders.remove(&id) else { continue };
@@ -958,49 +1002,86 @@ impl Engine {
                 c.decoders.insert(id, d);
             }
             for (id, a) in &mut c.analog {
-                if a.advance_live(&store, &mut allowance) && !analog.contains(id) {
-                    analog.push(id.clone());
+                if a.advance_live(&store, &mut allowance) {
+                    analog.insert(id.clone());
                 }
             }
             if part.elapsed() < POLL_BUDGET / 4 {
-                r.slice = r.slice.saturating_mul(2);
+                *slice = slice.saturating_mul(2);
             } else if part.elapsed() > POLL_BUDGET {
-                r.slice = (r.slice / 2).max(1);
+                *slice = (*slice / 2).max(1);
             }
-            if began.elapsed() >= POLL_BUDGET {
+            if began.elapsed() >= budget {
                 break;
             }
         }
         // math channels follow their inputs
         if !analog.is_empty() {
-            for id in crate::math::refresh(c, &mut allowance) {
-                if !analog.contains(&id) {
-                    analog.push(id);
-                }
-            }
+            analog.extend(crate::math::refresh(c, &mut allowance));
         }
-        self.ring(r);
-        if samples != r.reported {
-            r.reported = samples;
-            let fraction = (r.samples > 0).then(|| (samples as f64 / r.samples as f64).min(1.0));
-            self.emit(Event::CaptureProgress { capture: r.capture.clone(), samples, fraction });
-        }
+        (updated, analog)
+    }
+
+    fn decoded_more(&mut self, capture: &str, updated: BTreeSet<String>, analog: BTreeSet<String>) {
         for decoder in updated {
-            self.emit(Event::DecoderUpdated { capture: r.capture.clone(), decoder });
+            self.emit(Event::DecoderUpdated { capture: capture.into(), decoder });
         }
         for analog in analog {
-            self.emit(Event::AnalogUpdated { capture: r.capture.clone(), analog });
+            self.emit(Event::AnalogUpdated { capture: capture.into(), analog });
         }
+    }
+
+    /// Goes on decoding the capture that ended last, for about `budget`. At its end the decoders emit
+    /// what is pending and stop following.
+    fn decode_rest(&mut self, budget: Duration) {
+        self.rests.retain(|r| self.captures.contains_key(&r.capture));
+        let Some(mut r) = self.rests.pop() else { return };
+        let (mut updated, mut analog) = self.catch_up(&r.capture, &mut r.decoded, &mut r.slice, budget);
+        let allowance = self.captures.get(&r.capture).map(|c| self.allowance(c));
+        let (Some(c), Some(mut allowance)) = (self.captures.get_mut(&r.capture), allowance) else { return };
+        let end = c.store.sample_count();
+        if r.decoded < end {
+            self.decoded_more(&r.capture, updated, analog);
+            self.rests.push(r);
+            return;
+        }
+        for id in crate::stack::order(&c.decoders) {
+            let Some(mut d) = c.decoders.remove(&id) else { continue };
+            let below = d.config.input.as_ref().and_then(|i| c.decoders.get(i)).map(|b| &b.result);
+            if d.finish_live(&c.store, end, below, &mut allowance) {
+                updated.insert(id.clone());
+            }
+            c.decoders.insert(id, d);
+        }
+        for (id, a) in &mut c.analog {
+            if a.finish_live(&c.store, end, &mut allowance) {
+                analog.insert(id.clone());
+            }
+        }
+        analog.extend(crate::math::refresh(c, &mut allowance));
+        self.decoded_more(&r.capture, updated, analog);
+        self.changed();
     }
 
     /// Waits for a capture's device to finish, taking in everything it still delivers, and ends
     /// the capture: complete, or aborted with the reason, keeping what arrived.
     ///
-    /// Returns the reason when the device never began, so no capture exists.
-    pub(crate) fn finish_running(&mut self, mut r: Running) -> Option<String> {
+    /// Its decoders get about `wait` to read what they have not yet, and go on with every poll after
+    /// that. Returns the reason when the device never began, so no capture exists.
+    pub(crate) fn finish_running(&mut self, mut r: Running, wait: Duration) -> Option<String> {
         while !r.ended {
             self.pump(&mut r, Duration::from_millis(5));
         }
+        let count = self.captures.get(&r.capture).map_or(0, |c| c.store.sample_count());
+        let began = Instant::now();
+        while r.decoded < count && began.elapsed() < wait {
+            self.live_update(&mut r);
+        }
+        let read = r.decoded;
+        // a ring capture ends with what it keeps, whatever its decoders have yet to read
+        r.decoded = count;
+        self.ring(&mut r);
+        let rest = Rest { capture: r.capture.clone(), decoded: read, slice: r.slice };
         // a panic took the devices with it: their handles never come back
         let (devices, result) = r.handle.join().unwrap_or_else(|_| {
             let outputs = r.devices.iter().filter_map(|id| self.devices.get(id));
@@ -1031,35 +1112,32 @@ impl Engine {
         match result {
             Ok(outcome) => {
                 let failed = r.failed.clone();
-                self.end_live(&r.capture, Some(outcome.samples), outcome.stopped, failed, r.limit.clone());
+                self.end_live(rest, wait, Some(outcome.samples), outcome.stopped, failed, r.limit.clone());
             }
             Err(e) => {
-                self.end_live(&r.capture, None, true, Some(r.failed.clone().unwrap_or(e)), r.limit.clone())
+                let failed = Some(r.failed.clone().unwrap_or(e));
+                self.end_live(rest, wait, None, true, failed, r.limit.clone())
             }
         }
         None
     }
 
-    /// Ends a capture that began: the store is finished at its end, live decoders emit what is
-    /// pending, and the state says whether it is complete. `limit`: the guard ended it.
+    /// Ends a capture that began: the store is finished at its end and the state says whether it is
+    /// complete. The live decoders read on for about `wait` and then with every poll; at the end they
+    /// emit what is pending. `limit`: the guard ended it.
     fn end_live(
         &mut self,
-        capture: &str,
+        mut rest: Rest,
+        wait: Duration,
         samples: Option<Sample>,
         stopped: bool,
         failed: Option<String>,
         limit: Option<LimitReached>,
     ) {
-        let allowance = self.captures.get(capture).map(|c| self.allowance(c));
-        let (Some(c), Some(mut allowance)) = (self.captures.get_mut(capture), allowance) else {
+        let capture = rest.capture.clone();
+        let Some(c) = self.captures.get_mut(&capture) else {
             // closed while capturing
-            self.emit(Event::CaptureDone {
-                capture: capture.into(),
-                samples: 0,
-                stopped: true,
-                failure: failed,
-                limit,
-            });
+            self.emit(Event::CaptureDone { capture, samples: 0, stopped: true, failure: failed, limit });
             self.changed();
             return;
         };
@@ -1111,45 +1189,17 @@ impl Engine {
         c.meta.failure = failed.clone();
         c.meta.limit = limit.clone();
         c.meta.segments = whole(end);
-        let (updated, analog) = if first > 0 {
-            crate::cmd::decoders::decode_kept(self, capture)
+        if first > 0 {
+            // decoded anew from the part kept
+            crate::cmd::decoders::decode_kept(self, &capture, rest.decoded);
+            rest.decoded = first;
         } else {
             // nothing was cut
             c.whole_packets = None;
-            let mut updated = Vec::new();
-            for id in crate::stack::order(&c.decoders) {
-                let Some(mut d) = c.decoders.remove(&id) else { continue };
-                let below = d.config.input.as_ref().and_then(|i| c.decoders.get(i)).map(|b| &b.result);
-                if d.finish_live(&c.store, end, below, &mut allowance) {
-                    updated.push(id.clone());
-                }
-                c.decoders.insert(id, d);
-            }
-            let mut analog: Vec<String> = c
-                .analog
-                .iter_mut()
-                .filter_map(|(id, a)| a.finish_live(&c.store, end, &mut allowance).then(|| id.clone()))
-                .collect();
-            for id in crate::math::refresh(c, &mut allowance) {
-                if !analog.contains(&id) {
-                    analog.push(id);
-                }
-            }
-            (updated, analog)
-        };
-        for decoder in updated {
-            self.emit(Event::DecoderUpdated { capture: capture.into(), decoder });
         }
-        for analog in analog {
-            self.emit(Event::AnalogUpdated { capture: capture.into(), analog });
-        }
-        self.emit(Event::CaptureDone {
-            capture: capture.into(),
-            samples: end,
-            stopped,
-            failure: failed,
-            limit,
-        });
+        self.rests.push(rest);
+        self.decode_rest(wait);
+        self.emit(Event::CaptureDone { capture, samples: end, stopped, failure: failed, limit });
         self.changed();
     }
 
@@ -1158,7 +1208,7 @@ impl Engine {
         if let Some(k) = self.running.iter().position(|r| r.capture == capture) {
             let r = self.running.remove(k);
             r.stop.stop();
-            self.finish_running(r);
+            self.finish_running(r, Duration::ZERO);
         }
     }
 

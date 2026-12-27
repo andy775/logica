@@ -358,11 +358,16 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   runs. The capture is in the session from its first block, in the state `capturing`, so it can be
   drawn, measured and decoded while it grows. A command sees the capture as it was when it began.
 - **Live decoders run in the poll**, 25 ms at a time so that commands get their turn. Decoders slower than
-  the capture fall behind it without costing samples, read what they missed back from the store, and
-  catch up after the last sample; until then the capture stays `capturing`. In a ring capture they hold back the
-  part they have yet to read, up to as much again as is kept. Further behind they stop with a note, and
+  the capture fall behind it without costing samples and read what they missed back from the store.
+  In a ring capture they hold back the part they have yet to read, up to as much again as is kept. Further behind they stop with a note, and
   the part kept is decoded when the capture ends.
-- When the capture ends the engine gets the store back and finishes it. If the intake itself fails
+- When the capture ends the engine gets the store back and finishes it. `capture.stop` gives the decoders
+  a tenth of a second for the rest. After that it answers: the capture has ended and can be saved, closed and
+  changed, and its decoders read on with every poll. `decoding` on a decoder, on `decoder.frames` and on
+  `search.run` says that more is to come, and `analog.export` waits for it. A file holds the decoders' settings, not
+  what they decoded, so one saved meanwhile is decoded whole when it is opened. A ring capture is cut
+  to what it keeps first; its decoders then begin again there.
+- If the intake itself fails
   (an error of ours), the last view becomes the store, at most about half a second older, and the capture ends
   `aborted` with the reason.
 - `LOGICA_INTAKE=poll` takes data in between commands instead, as up to Logica 0.2: then a command longer than

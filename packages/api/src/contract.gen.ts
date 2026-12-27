@@ -1665,6 +1665,10 @@ export interface DecoderSummary {
  */
 channels: number[]
 config: DecoderConfig
+/**
+ * More is still to come: the capture runs, or it ended and is still being decoded.
+ */
+decoding?: boolean
 frames: number
 id: string
 /**
@@ -1827,6 +1831,10 @@ settings: {
 }
 }
 export interface DecoderFramesOut {
+/**
+ * More is still to come: the capture runs, or it ended and is still being decoded.
+ */
+decoding?: boolean
 explanation?: (Explanation | null)
 frames: Frame[]
 nextCursor?: (number | null)
@@ -2263,6 +2271,11 @@ to: number
 width: number
 }
 export interface SearchOut {
+/**
+ * Decoders or virtual analog channels of the capture have more to come, so a search in them
+ * can find more later.
+ */
+decoding?: boolean
 hits: Hit[]
 /**
  * More hits exist than were returned.

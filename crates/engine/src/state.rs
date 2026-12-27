@@ -278,6 +278,12 @@ impl Capture {
         s as f64 / self.meta.sample_rate_hz
     }
 
+    /// Whether decoders or virtual analog channels have more to come: the capture runs, or they
+    /// still read one that ended.
+    pub fn is_decoding(&self) -> bool {
+        self.decoders.values().any(|d| d.live.is_some()) || self.analog.values().any(|a| a.live.is_some())
+    }
+
     /// Shows a newer state of a running capture, without what a ring capture dropped already.
     pub(crate) fn show(&mut self, store: CaptureStore) {
         let first = self.store.first_sample();
@@ -316,6 +322,9 @@ pub struct DecoderSummary {
     /// (`wholePackets`); absent when it begins where the kept part does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<DecoderStart>,
+    /// More is still to come: the capture runs, or it ended and is still being decoded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub decoding: bool,
 }
 
 impl DecoderSummary {
@@ -330,6 +339,7 @@ impl DecoderSummary {
             problem_counts: d.result.problem_counts.clone(),
             notes: d.result.notes.clone(),
             start: d.start.clone(),
+            decoding: d.live.is_some(),
         }
     }
 }

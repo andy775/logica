@@ -31,6 +31,8 @@ const BLOCK: u64 = 1 << 23;
 struct Seen {
     blocks: AtomicU64,
     done: AtomicBool,
+    /// After this many blocks it sends nothing more until it is stopped.
+    hold: AtomicU64,
 }
 
 /// One busy channel and a UART line, as fast as they are taken.
@@ -100,6 +102,9 @@ impl Device for Fast {
             n += 1;
             sink.block(Block::Advance { end: n * BLOCK })?;
             self.seen.blocks.store(n, Ordering::Release);
+            while n == self.seen.hold.load(Ordering::Acquire) && !stop.is_stopped() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         Ok(RunOutcome { samples: n * BLOCK, stopped: stop.is_stopped() })
     }
@@ -173,14 +178,18 @@ fn until(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
 fn poll_to_the_end(e: &mut Engine) {
     let ended = until(SOON, || {
         e.poll();
-        !e.is_capturing()
+        !e.is_busy()
     });
     assert!(ended, "the capture does not end");
 }
 
 fn state(e: &mut Engine, capture: &str) -> Value {
+    state_of(e, capture).expect("the capture is there")
+}
+
+fn state_of(e: &mut Engine, capture: &str) -> Option<Value> {
     let s = run(e, "session.get", json!({}));
-    s["captures"].as_array().unwrap().iter().find(|c| c["id"] == capture).unwrap().clone()
+    s["captures"].as_array().unwrap().iter().find(|c| c["id"] == capture).cloned()
 }
 
 /// Checks every sample of both channels, through the saved file.
@@ -284,10 +293,10 @@ fn a_decoder_slower_than_the_capture_costs_no_samples_and_catches_up() {
     let mut behind = false;
     let ended = until(5 * SOON, || {
         e.poll();
-        if seen.done.load(Ordering::Acquire) && e.is_capturing() {
+        if seen.done.load(Ordering::Acquire) && e.is_busy() {
             behind |= frames(e, &live)["total"] == 0;
         }
-        !e.is_capturing()
+        !e.is_busy()
     });
     assert!(ended, "the capture does not end");
     assert!(behind, "the decoder was not slower, so this shows nothing");
@@ -297,6 +306,88 @@ fn a_decoder_slower_than_the_capture_costs_no_samples_and_catches_up() {
     assert!(live["total"].as_u64().unwrap() > 1_000, "{live}");
     assert_eq!((&live["total"], &live["frames"]), (&after["total"], &after["frames"]));
     has_everything(e, &c, 30);
+}
+
+#[test]
+fn stopping_answers_before_a_slow_decoder_has_read_the_capture() {
+    let e = &mut Engine::new(EngineConfig { intake_thread: true, ..EngineConfig::default() });
+    let (c, seen) = start(e, "stopped", 10_000);
+    seen.hold.store(30, Ordering::Release);
+    let begun = until(SOON, || {
+        e.poll();
+        state_of(e, &c).is_some_and(|c| c["sampleCount"].as_u64().unwrap() > 0)
+    });
+    assert!(begun, "no data arrives");
+    let uart = |name: &str| {
+        json!({ "capture": c, "protocol": "uart", "name": name, "roles": { "data": 0 },
+                "settings": { "baud": 10_000_000 } })
+    };
+    let live = run(e, "decoder.add", uart("kept"))["decoder"]["id"].as_str().unwrap().to_string();
+    let gone = run(e, "decoder.add", uart("removed"))["decoder"]["id"].as_str().unwrap().to_string();
+    let long = until(5 * SOON, || state(e, &c)["sampleCount"].as_u64().unwrap() >= 30 * BLOCK);
+    assert!(long, "the device waits");
+    run(e, "capture.stop", json!({ "device": "fast/stopped" }));
+
+    let of = |e: &mut Engine, d: &str| {
+        run(e, "decoder.frames", json!({ "capture": c, "decoder": d, "limit": 1000 }))
+    };
+    let early = of(e, &live);
+    assert_eq!(early["decoding"], true, "the decoder was not slower, so this shows nothing");
+    assert_ne!(state(e, &c)["state"], "capturing");
+    // everything works meanwhile, and what is saved is the whole capture
+    has_everything(e, &c, 30);
+    let found = run(e, "search.run", json!({ "capture": c, "query": { "decoded": { "decoder": live } } }));
+    assert_eq!(found["decoding"], true);
+    run(e, "decoder.remove", json!({ "capture": c, "decoder": gone }));
+    run(e, "history.undo", json!({}));
+    let back = of(e, &gone);
+    assert!(back.get("decoding").is_none(), "what is added to an ended capture is decoded at once");
+
+    poll_to_the_end(e);
+    let done = of(e, &live);
+    assert!(done.get("decoding").is_none());
+    assert!(done["total"].as_u64() > early["total"].as_u64());
+    assert_eq!((&done["total"], &done["frames"]), (&back["total"], &back["frames"]));
+    let last = |e: &mut Engine, d: &str| {
+        run(e, "decoder.frames", json!({ "capture": c, "decoder": d, "limit": 1000, "from": 29 * BLOCK }))
+                ["frames"]
+                .clone()
+    };
+    assert_eq!(last(e, &live), last(e, &gone));
+}
+
+#[test]
+fn a_ring_capture_stopped_before_its_decoder_is_done_keeps_what_it_should() {
+    let e = &mut Engine::new(EngineConfig { intake_thread: true, ..EngineConfig::default() });
+    let keep = json!({ "wait": false, "keep": { "seconds": 0.3 } });
+    let (c, seen) = start_with(e, "ringstop", 10_000, keep);
+    seen.hold.store(40, Ordering::Release);
+    let begun = until(SOON, || {
+        e.poll();
+        state_of(e, &c).is_some_and(|c| c["sampleCount"].as_u64().unwrap() > 0)
+    });
+    assert!(begun, "no data arrives");
+    let uart = json!({ "capture": c, "protocol": "uart", "roles": { "data": 0 }, "settings": { "baud": 10_000_000 } });
+    let live = run(e, "decoder.add", uart.clone())["decoder"]["id"].as_str().unwrap().to_string();
+    let long = until(5 * SOON, || state(e, &c)["sampleCount"].as_u64().unwrap() >= 40 * BLOCK);
+    assert!(long, "the device waits");
+    run(e, "capture.stop", json!({ "device": "fast/ringstop" }));
+
+    let s = state(e, &c);
+    let (first, count) = (s["firstSample"].as_u64().unwrap(), s["sampleCount"].as_u64().unwrap());
+    let kept = count - first;
+    assert_eq!(count, 40 * BLOCK);
+    assert!(first > 0 && kept < (0.3 * RATE) as u64 + (2 << 24), "{kept} samples kept");
+    poll_to_the_end(e);
+    let after = run(e, "decoder.add", uart)["decoder"]["id"].as_str().unwrap().to_string();
+    let frames = |e: &mut Engine, d: &str, from: u64| {
+        run(e, "decoder.frames", json!({ "capture": c, "decoder": d, "limit": 1000, "from": from }))
+    };
+    for from in [first, count - BLOCK] {
+        let (live, after) = (frames(e, &live, from), frames(e, &after, from));
+        assert!(live["total"].as_u64().unwrap() > 0 && live.get("decoding").is_none(), "{}", live["total"]);
+        assert_eq!((&live["total"], &live["frames"]), (&after["total"], &after["frames"]));
+    }
 }
 
 #[test]

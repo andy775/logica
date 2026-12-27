@@ -625,7 +625,7 @@ pub(crate) fn start(e: &mut Engine, ctx: &Ctx, i: CaptureStartIn) -> Result<Done
     let wait = i.wait.unwrap_or(true);
     let mut capture = None;
     if wait {
-        if let Some(why) = e.finish_running(running) {
+        if let Some(why) = e.finish_running(running, crate::engine::END_WAIT) {
             return Err(err(
                 ErrorCode::Failed,
                 format!("The capture did not start on {}: {}", ids.join(" and "), why.trim()),
@@ -649,7 +649,7 @@ pub(crate) fn stop(e: &mut Engine, ctx: &Ctx, i: DeviceRef) -> Result<Done, Comm
         .ok_or_else(|| err(ErrorCode::InvalidInput, format!("No capture is running on {}.", i.device)))?;
     let r = e.running.remove(k);
     r.stop.stop();
-    e.finish_running(r);
+    e.finish_running(r, crate::engine::END_WAIT);
     Ok(Done::never(out(&Nothing {}), format!("stopped the capture on {}", i.device)))
 }
 

@@ -49,6 +49,10 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Fixed
 
+- **Stopping a capture answers at once, also when a decoder is far behind.** Before, the window waited until
+  everything was decoded. Now the capture can be saved, closed or changed right away, its decoders go on, and
+  they say so until they are done. (#414)
+
 - **A capture keeps running whatever you do in the window meanwhile.** Logica now takes in the analyser's
   data on its own, beside everything else. Before, a request that took longer than a fraction of a second,
   such as adding a decoder to a fast capture, could cost samples. A decoder slower than the bus falls behind and

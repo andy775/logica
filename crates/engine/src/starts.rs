@@ -43,6 +43,11 @@ pub struct KeptStart {
 }
 
 impl KeptStart {
+    /// The last sample of the kept part `first..end` a decoder may start at: a tenth into it.
+    pub fn last(first: Sample, end: Sample) -> Sample {
+        first + end.saturating_sub(first) / 10
+    }
+
     /// The first packet of `points` in the first tenth of the kept part `first..end`, else the
     /// first byte there.
     pub fn choose(
@@ -51,7 +56,7 @@ impl KeptStart {
         first: Sample,
         end: Sample,
     ) -> Self {
-        let last = first + end.saturating_sub(first) / 10;
+        let last = Self::last(first, end);
         let earliest = |whole: bool| {
             let fits = |p: &&StartPoint| p.whole == whole && (first..=last).contains(&p.sample);
             points.iter().filter(fits).map(|p| p.sample).min()
@@ -124,7 +129,7 @@ pub fn for_decoder(c: &Capture, cfg: &DecoderConfig, settings: &Settings) -> Opt
     let jtag = cfg.protocol == "jtag";
     let Some((s, alike)) = w.find(&cfg.protocol, &cfg.roles, settings) else {
         return Some(at_cut(
-            "Starts at the cut: this decoder did not follow the capture, so where a packet begins is \
+            "Starts at the cut: this decoder did not follow the capture up to there, so where a packet begins is \
              not known. Its first bytes can be wrong.",
         ));
     };
