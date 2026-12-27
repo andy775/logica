@@ -296,6 +296,11 @@ its lanes are every channel one of its frames is on.
 |---|---|
 | chunk payloads and fine levels of detail in a least-recently-used cache with a byte budget (default 512 MB, adjustable), and the coarse levels of a capture being written; summaries always resident | a **backing**: chunks leaving the cache are written there and read back by offset |
 
+Readers on other threads get a view (`CaptureStore::reader`, [ADR 0024](adr/0024-the-intake-owns-a-running-captures-store.md)):
+the store as it is at that moment, which stays so while the writer goes on. The chunk tables are
+kept in pages of 256 summaries that all views share, and the chunk being written is shared until the
+writer adds to it. A view takes no data and never writes to the backing.
+
 A payload is written to the backing only when it is pushed out of the cache (or at save), as a
 `.lacap` blob, and its place is recorded in the chunk summary. Until then it is set aside, where
 readers still find it. While data is being added the writer appends what was pushed out, also by a

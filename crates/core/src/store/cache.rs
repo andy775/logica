@@ -80,6 +80,9 @@ pub struct ChunkCache {
     /// Dirty items pushed out and not yet written, and the bytes they take.
     leaving: BTreeMap<CacheKey, Cached>,
     leaving_bytes: usize,
+    /// Counts how often chunks were completed anew under keys that were in use before
+    /// ([`ChunkCache::next_generation`]).
+    generation: u32,
     /// Dirty items stay: the backing can no longer be written.
     hold: bool,
 }
@@ -96,6 +99,7 @@ impl ChunkCache {
             order: BTreeMap::new(),
             leaving: BTreeMap::new(),
             leaving_bytes: 0,
+            generation: 0,
             hold: false,
         }
     }
@@ -123,6 +127,16 @@ impl ChunkCache {
             entries: self.entries.len(),
             evictions: self.evictions,
         }
+    }
+
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Says that some keys stand for other data from now on (a channel was cut back).
+    pub fn next_generation(&mut self) -> u32 {
+        self.generation += 1;
+        self.generation
     }
 
     fn next_tick(&mut self) -> u64 {
