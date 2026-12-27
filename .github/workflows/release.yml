@@ -20,7 +20,6 @@ permissions:
 
 env:
   TAG: ${{ github.ref_name }}
-  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 # One run per tag; a second push of the same tag cannot happen (tags are immutable), a re-run waits.
 concurrency:
@@ -63,6 +62,8 @@ jobs:
           state=$(.github/scripts/dla-package-state.sh "$TAG")
           echo "state=$state" >>"$GITHUB_OUTPUT"
       - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
             if [[ $state != true ]]; then
@@ -133,6 +134,8 @@ jobs:
           if-no-files-found: error
           overwrite: true
       - name: Add the files to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         if: github.event_name == 'push'
         run: gh release upload "$TAG" "$RUNNER_TEMP"/package/* --repo "$GITHUB_REPOSITORY" --clobber
 
@@ -154,6 +157,8 @@ jobs:
         with:
           node-version: 24
       - name: Take the package of the approved candidate and check that nothing in it changed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           record=firmware/release/dla32.json
           out="$RUNNER_TEMP/package"
@@ -179,6 +184,8 @@ jobs:
           if-no-files-found: error
           overwrite: true
       - name: Add the files to the draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$TAG" "$RUNNER_TEMP"/package/* --repo "$GITHUB_REPOSITORY" --clobber
 
   installers:
@@ -213,8 +220,12 @@ jobs:
       - run: npm run build
       # electron-builder finds the draft of the check job by its tag and uploads to it
       - name: Build and upload the installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npm exec -w apps/desktop -- electron-builder --publish always
       - name: Upload the command-line tool
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           os=$(tr '[:upper:]' '[:lower:]' <<<"$RUNNER_OS")
@@ -235,6 +246,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check the release files and add SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           dir="$RUNNER_TEMP/release"
           mkdir -p "$dir"
