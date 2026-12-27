@@ -174,7 +174,16 @@ fn start_on(bus: BusDriver, limit: u64, keep: Value) -> (Engine, BusDriver, Valu
 fn record(e: &mut Engine, bus: &BusDriver, transfers: u64) {
     let samples = transfers.next_multiple_of(BLOCK) * TRANSFER;
     bus.samples.store(samples, Ordering::SeqCst);
-    until(e, |c| c["sampleCount"].as_u64().unwrap_or(0) >= samples);
+    let mut c = until(e, |c| c["sampleCount"].as_u64().unwrap_or(0) >= samples);
+    // its decoders may be a few polls behind
+    loop {
+        (0..3).for_each(|_| e.poll());
+        let now = until(e, |_| true);
+        if now["decoders"] == c["decoders"] {
+            return;
+        }
+        c = now;
+    }
 }
 
 /// Ends the bus; the capture ends with it.
