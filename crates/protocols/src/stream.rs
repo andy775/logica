@@ -16,6 +16,7 @@ use logica_core::store::CHUNK_SHIFT;
 use logica_core::store::edges::EdgeBatch;
 use logica_core::{Level, Sample};
 
+use crate::pieces::{Held, Pieces};
 use crate::types::{DecodeResult, Frame, FrameKind, Packet, PacketStream, Problem, Settings};
 
 /// A read that needs data which has not arrived yet.
@@ -276,17 +277,20 @@ pub struct StartPoint {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Output {
-    pub frames: Vec<Frame>,
+    pub frames: Pieces<Frame>,
     /// Points of a virtual analog source (`docs/architecture.md`), in time order; empty for protocol decoders.
     #[serde(default)]
-    pub points: Vec<Point>,
+    pub points: Pieces<Point>,
     /// Packets that are complete (a later packet has started, or the stream ended).
-    pub packets: Vec<Packet>,
+    pub packets: Pieces<Packet>,
     pub notes: Vec<String>,
     /// The first start point of each kind in each chunk; the cut of a ring capture is always at a
     /// chunk's start, so later ones are never needed.
     #[serde(default)]
     pub starts: Vec<StartPoint>,
+    /// Where the memory allowed ([`Out::limit`]) was used up; nothing after it is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full: Option<Sample>,
 }
 
 /// A frame before it is attached to a packet.
@@ -344,24 +348,46 @@ impl NewFrame {
 #[serde(rename_all = "camelCase")]
 pub struct Out {
     keep: bool,
-    frames: Vec<Frame>,
-    done: Vec<Packet>,
+    frames: Pieces<Frame>,
+    done: Pieces<Packet>,
     current: Option<Packet>,
     /// Packets opened so far.
     opened: u64,
     notes: Vec<String>,
     #[serde(default)]
-    points: Vec<Point>,
+    points: Pieces<Point>,
     #[serde(default)]
     starts: Vec<StartPoint>,
     /// The chunk after the last one with a start point, for bytes and for whole packets.
     #[serde(default)]
     starts_from: [u64; 2],
+    /// Memory everything until the next drain may take; no limit when absent.
+    #[serde(skip)]
+    limit: Option<usize>,
+    /// Where that was used up. What comes after it is left out, so what is kept has no hole.
+    #[serde(skip)]
+    full: Option<Sample>,
 }
 
 impl Out {
     pub fn new(keep: bool) -> Self {
         Out { keep, ..Default::default() }
+    }
+
+    /// Lets everything until the next drain take `bytes` of memory.
+    pub fn limit(&mut self, bytes: usize) {
+        self.limit = Some(bytes);
+    }
+
+    /// Whether something at `sample` is kept: outputs are on and there is memory left for it.
+    fn takes(&mut self, sample: Sample) -> bool {
+        if let (None, Some(limit)) = (self.full, self.limit) {
+            let open = self.current.as_ref().map_or(0, Held::held);
+            if self.frames.bytes() + self.done.bytes() + self.points.bytes() + open >= limit {
+                self.full = Some(sample);
+            }
+        }
+        self.keep && self.full.is_none()
     }
 
     /// Index of the current packet, if one was opened.
@@ -377,7 +403,7 @@ impl Out {
     pub fn open_packet(&mut self, start: Sample, title: impl Into<String>) {
         let index = self.opened;
         self.opened += 1;
-        if !self.keep {
+        if !self.takes(start) {
             return;
         }
         if let Some(p) = self.current.take() {
@@ -387,14 +413,14 @@ impl Out {
     }
 
     pub fn set_title(&mut self, title: impl Into<String>) {
-        if let Some(p) = &mut self.current {
+        if let (Some(p), None) = (&mut self.current, self.full) {
             p.title = title.into();
         }
     }
 
     /// Adds a byte to a stream of the current packet.
     pub fn byte(&mut self, label: &str, lane: u32, value: u8, end: Sample) {
-        let Some(p) = &mut self.current else { return };
+        let (Some(p), None) = (&mut self.current, self.full) else { return };
         match p.streams.iter_mut().find(|s| s.label == label) {
             Some(s) => s.bytes.push(value),
             None => p.streams.push(PacketStream { label: label.into(), lane, bytes: vec![value] }),
@@ -404,13 +430,13 @@ impl Out {
 
     /// Extends the current packet to `end`.
     pub fn close_packet(&mut self, end: Sample) {
-        if let Some(p) = &mut self.current {
+        if let (Some(p), None) = (&mut self.current, self.full) {
             p.end = p.end.max(end);
         }
     }
 
     pub fn add(&mut self, f: NewFrame) {
-        if !self.keep {
+        if !self.takes(f.start) {
             return;
         }
         if let Some(p) = &mut self.current {
@@ -432,14 +458,14 @@ impl Out {
 
     /// A value of a virtual analog source from `sample` on.
     pub fn point(&mut self, sample: Sample, x: f64) {
-        if self.keep {
+        if self.takes(sample) {
             self.points.push(Point { sample, x: Some(x) });
         }
     }
 
     /// No value of a virtual analog source from `sample` on.
     pub fn gap(&mut self, sample: Sample) {
-        if self.keep {
+        if self.takes(sample) {
             self.points.push(Point { sample, x: None });
         }
     }
@@ -448,7 +474,7 @@ impl Out {
     pub fn start_point(&mut self, sample: Sample, whole: bool) {
         let chunk = sample >> CHUNK_SHIFT;
         let from = &mut self.starts_from[usize::from(whole)];
-        if chunk >= *from && self.keep {
+        if chunk >= *from && self.keep && self.full.is_none() {
             *from = chunk + 1;
             self.starts.push(StartPoint { sample, whole });
         }
@@ -474,6 +500,7 @@ impl Out {
             notes: std::mem::take(&mut self.notes),
             points: std::mem::take(&mut self.points),
             starts: std::mem::take(&mut self.starts),
+            full: self.full,
         }
     }
 }
@@ -488,6 +515,11 @@ pub trait StreamDecoder: Send {
     fn finish(&mut self, end: Sample);
     /// Frames, complete packets and notes since the last drain.
     fn drain(&mut self) -> Output;
+    /// Lets what it emits until the next drain take `bytes` of memory; it leaves out the rest and
+    /// says so in [`Output::full`].
+    fn limit(&mut self, bytes: usize);
+    /// Edges it keeps because it waits for more: the most of one channel, and all together.
+    fn waiting(&self) -> (usize, usize);
     /// The whole state as data, to resume later.
     fn snapshot(&self) -> serde_json::Value;
 }
@@ -539,6 +571,15 @@ impl<M: Machine> StreamDecoder for Driver<M> {
         self.out.drain()
     }
 
+    fn limit(&mut self, bytes: usize) {
+        self.out.limit(bytes);
+    }
+
+    fn waiting(&self) -> (usize, usize) {
+        let edges = self.edges.slots.iter().map(|c| c.edges.len());
+        (edges.max().unwrap_or(0), self.edges.buffered())
+    }
+
     fn snapshot(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
     }
@@ -582,10 +623,10 @@ pub fn collect_into(result: &mut DecodeResult, o: Output) {
             *result.problem_counts.entry(p.code).or_default() += 1;
         }
     }
-    result.frames.extend(o.frames);
-    result.packets.extend(o.packets);
+    result.frames.append(o.frames);
+    result.packets.append(o.packets);
     result.notes.extend(o.notes);
-    result.points.extend(o.points);
+    result.points.append(o.points);
     result.starts.extend(o.starts);
 }
 

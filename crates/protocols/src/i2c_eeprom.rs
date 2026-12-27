@@ -15,6 +15,7 @@ use logica_core::Sample;
 use crate::bytes::low_byte;
 use crate::format::{self, char_of, hex, hex2};
 use crate::num;
+use crate::pieces::Pieces;
 use crate::protocol::{Protocol, ProtocolInfo, symptoms};
 use crate::stack::{Layer, Recognised, StackSetup, StackedDecoder, decoder, read_all};
 use crate::stream::{NewFrame, Out};
@@ -77,7 +78,7 @@ struct Transfer<'a> {
     data: Vec<(&'a Frame, bool)>,
 }
 
-fn transfers(frames: &[Frame]) -> Vec<Transfer<'_>> {
+fn transfers(frames: &Pieces<Frame>) -> Vec<Transfer<'_>> {
     let mut all: Vec<Transfer<'_>> = Vec::new();
     // whether the next acknowledge bit belongs to the address
     let mut after_address = false;
@@ -315,7 +316,7 @@ struct Shape {
 }
 
 impl Layer for Shape {
-    fn transaction(&mut self, _: &Packet, frames: &[Frame], _: &mut Out) {
+    fn transaction(&mut self, _: &Packet, frames: &Pieces<Frame>, _: &mut Out) {
         let all = transfers(frames);
         for (i, t) in all.iter().enumerate() {
             if !(0x50..=0x57).contains(&t.device) {
@@ -339,7 +340,7 @@ impl Layer for Shape {
 }
 
 impl Layer for I2cEeprom {
-    fn transaction(&mut self, p: &Packet, frames: &[Frame], out: &mut Out) {
+    fn transaction(&mut self, p: &Packet, frames: &Pieces<Frame>, out: &mut Out) {
         let all = transfers(frames);
         if !all.iter().any(|t| self.chip(t.device).is_some()) {
             return;

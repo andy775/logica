@@ -280,7 +280,7 @@ fn kept_alone(g: &GenCapture, first: Sample, d: &Decode) -> DecodeResult {
     let mut r = DecodeResult::default();
     collect_into(&mut r, decoder.drain());
     // a JTAG state that ends where it began, at the cut, has no sample: `decoder.frames` lists none
-    r.frames.retain(|f| f.end > first);
+    r.frames.retain_from(0, |f| f.end > first);
     r
 }
 
@@ -380,10 +380,10 @@ fn check_start(g: &GenCapture, d: &Decode, first: Sample, start: &Value, frames:
         return;
     }
     *if certain { &mut n.whole } else { &mut n.unsure }.entry(d.protocol.clone()).or_default() += 1;
-    let list = |f: &[Frame]| -> Vec<_> {
-        f.iter().filter(|f| f.start > at).map(|f| (f.start, f.label.clone(), f.lane)).collect()
-    };
-    let (now, whole) = (list(frames), list(&all.frames));
+    let shown = |f: &&Frame| f.start > at;
+    let list = |f: &Frame| (f.start, f.label.clone(), f.lane);
+    let now: Vec<_> = frames.iter().filter(shown).map(list).collect();
+    let whole: Vec<_> = all.frames.iter().filter(shown).map(list).collect();
     let differs = (0..now.len().max(whole.len())).find(|&i| now.get(i) != whole.get(i));
     assert!(
         differs.is_none(),

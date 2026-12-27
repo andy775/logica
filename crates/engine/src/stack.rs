@@ -8,8 +8,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
-use logica_protocols::analyse::decoding_protocol;
-use logica_protocols::stack::{Below, StackSetup, StackedDecoder};
+use logica_protocols::analyse::{Halt, Room, decoding_protocol};
+use logica_protocols::stack::{Below, StackSetup, StackedDecoder, feed};
 use logica_protocols::stream::collect_into;
 use logica_protocols::types::{DecodeResult, SettingSpec, Settings};
 use logica_protocols::{Protocol, Registry};
@@ -124,8 +124,8 @@ pub fn options(
 /// A stacked decoder and how much of the decoder below it has read.
 pub struct LiveStack {
     decoder: Box<dyn StackedDecoder>,
-    frames: usize,
-    packets: usize,
+    /// Frames and packets read.
+    read: (usize, usize),
 }
 
 impl LiveStack {
@@ -150,37 +150,57 @@ impl LiveStack {
             ));
         }
         let setup = setup(p, &cfg.settings, b, below, sample_rate_hz);
-        Ok(LiveStack { decoder: p.stacked(&setup, None)?, frames: 0, packets: 0 })
+        Ok(LiveStack { decoder: p.stacked(&setup, None)?, read: (0, 0) })
     }
 
     /// The decoder below forgot `frames` and `packets` from its front (a ring capture).
     pub fn shift(&mut self, frames: usize, packets: usize) {
-        self.frames = self.frames.saturating_sub(frames);
-        self.packets = self.packets.saturating_sub(packets);
+        self.read = (self.read.0.saturating_sub(frames), self.read.1.saturating_sub(packets));
     }
 
-    /// Reads what `below` holds beyond what was read before and appends what the decoder
-    /// emitted to `into`. Returns whether anything was appended.
-    pub fn advance(&mut self, below: &DecodeResult, into: &mut DecodeResult) -> bool {
-        let frames = &below.frames[self.frames.min(below.frames.len())..];
-        let packets = &below.packets[self.packets.min(below.packets.len())..];
-        if frames.is_empty() && packets.is_empty() {
-            return false;
-        }
-        self.decoder.push(frames, packets);
-        self.frames = below.frames.len();
-        self.packets = below.packets.len();
+    /// Reads the packets `below` holds beyond what was read before and appends what the decoder
+    /// emitted to `into`, which takes no more memory than `room` allows. Returns whether anything
+    /// was appended.
+    pub fn advance(
+        &mut self,
+        below: &DecodeResult,
+        into: &mut DecodeResult,
+        room: Room,
+    ) -> Result<bool, Halt> {
         let before = (into.frames.len(), into.packets.len(), into.notes.len());
-        collect_into(into, self.decoder.drain());
-        (into.frames.len(), into.packets.len(), into.notes.len()) != before
+        let (decoder, mut full) = (&mut self.decoder, None);
+        feed(below, &mut self.read, |frames, packets| {
+            decoder.limit(room.bytes.saturating_sub(into.bytes()));
+            decoder.push(frames, packets);
+            let o = decoder.drain();
+            full = o.full;
+            collect_into(into, o);
+            full.is_none()
+        });
+        match full {
+            Some(at) => {
+                self.decoder.finish(at);
+                collect_into(into, self.decoder.drain());
+                Err(Halt::Full { at })
+            }
+            None => Ok((into.frames.len(), into.packets.len(), into.notes.len()) != before),
+        }
     }
 
     /// The decoder below is complete and the capture ends at `end`: reads the rest and lets the
     /// decoder emit what is pending.
-    pub fn finish(mut self, below: &DecodeResult, end: Sample, into: &mut DecodeResult) {
-        self.advance(below, into);
+    pub fn finish(
+        mut self,
+        below: &DecodeResult,
+        end: Sample,
+        into: &mut DecodeResult,
+        room: Room,
+    ) -> Result<(), Halt> {
+        self.advance(below, into, room)?;
+        self.decoder.limit(room.bytes.saturating_sub(into.bytes()));
         self.decoder.finish(end);
         collect_into(into, self.decoder.drain());
+        Ok(())
     }
 }
 

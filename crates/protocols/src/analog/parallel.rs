@@ -295,6 +295,7 @@ impl Source for ParallelSource {
 
 #[cfg(test)]
 mod tests {
+    use crate::pieces::Pieces;
     use logica_core::analog::Point;
 
     use super::*;
@@ -324,7 +325,7 @@ mod tests {
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    fn codes(points: &[Point], bits: u32) -> Vec<u64> {
+    fn codes(points: &Pieces<Point>, bits: u32) -> Vec<u64> {
         points.iter().map(|p| (p.x.unwrap() * f64::from(1u32 << bits)).round() as u64).collect()
     }
 

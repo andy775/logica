@@ -9,13 +9,12 @@
 //! ones, so the output is the same however the decoder below was fed, and for snapshot and restore
 //! in between: the batching rules of streaming decoders hold for a stack as a whole.
 
-use std::collections::VecDeque;
-
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use logica_core::Sample;
 
+use crate::pieces::Pieces;
 use crate::stream::{Out, Output};
 use crate::types::{DecodeResult, Frame, Packet, Settings};
 
@@ -63,15 +62,50 @@ impl Recognised {
     }
 }
 
+/// Packets handed over at once by [`feed`].
+const PACKETS: usize = 256;
+
+/// Hands what `below` holds from the frame and packet at `at` on to `push`, some packets at a time
+/// with their frames, and moves `at` on. `push` takes a copy of the frames, so they are never all
+/// copied at once; those whose packet is not complete yet stay where they are. Ends early when
+/// `push` returns `false`.
+pub fn feed(
+    below: &DecodeResult,
+    at: &mut (usize, usize),
+    mut push: impl FnMut(&mut dyn Iterator<Item = &Frame>, &mut dyn Iterator<Item = &Packet>) -> bool,
+) {
+    let mut frames = below.frames.iter_from(at.0).peekable();
+    let mut packets = below.packets.iter_from(at.1);
+    loop {
+        let some: Vec<&Packet> = packets.by_ref().take(PACKETS).collect();
+        let Some(last) = some.last().map(|p| p.index) else { return };
+        at.1 += some.len();
+        let read = &mut at.0;
+        let mut theirs = std::iter::from_fn(|| {
+            let f = frames.next_if(|f| f.packet <= last)?;
+            *read += 1;
+            Some(f)
+        });
+        let more = push(&mut theirs, &mut some.into_iter());
+        // whatever `push` did not look at is read all the same
+        theirs.for_each(drop);
+        if !more {
+            return;
+        }
+    }
+}
+
 /// A decoder fed by the output of another decoder.
 pub trait StackedDecoder: Send {
     /// What the decoder below emitted since the last push, in its order. A packet comes once it
     /// is complete, after all of its frames.
-    fn push(&mut self, frames: &[Frame], packets: &[Packet]);
+    fn push(&mut self, frames: &mut dyn Iterator<Item = &Frame>, packets: &mut dyn Iterator<Item = &Packet>);
     /// The decoder below has finished: the capture ends at `end`.
     fn finish(&mut self, end: Sample);
     /// Frames, complete packets and notes since the last drain.
     fn drain(&mut self) -> Output;
+    /// As [`crate::stream::StreamDecoder::limit`].
+    fn limit(&mut self, bytes: usize);
     /// The whole state as data, to resume later.
     fn snapshot(&self) -> serde_json::Value;
 }
@@ -79,7 +113,7 @@ pub trait StackedDecoder: Send {
 /// The protocol-specific part of a stacked decoder.
 pub trait Layer: Send + Serialize + DeserializeOwned + 'static {
     /// One complete packet of the decoder below with its frames, in order.
-    fn transaction(&mut self, packet: &Packet, frames: &[Frame], out: &mut Out);
+    fn transaction(&mut self, packet: &Packet, frames: &Pieces<Frame>, out: &mut Out);
     /// Called once, after the last packet.
     fn at_end(&mut self, _end: Sample, _out: &mut Out) {}
 }
@@ -89,20 +123,20 @@ pub trait Layer: Send + Serialize + DeserializeOwned + 'static {
 struct Driver<L: Layer> {
     layer: L,
     /// Frames whose packet is not complete yet.
-    waiting: VecDeque<Frame>,
+    waiting: Pieces<Frame>,
     out: Out,
     ended: bool,
 }
 
 impl<L: Layer> StackedDecoder for Driver<L> {
-    fn push(&mut self, frames: &[Frame], packets: &[Packet]) {
+    fn push(&mut self, frames: &mut dyn Iterator<Item = &Frame>, packets: &mut dyn Iterator<Item = &Packet>) {
         if self.ended {
             return;
         }
-        self.waiting.extend(frames.iter().cloned());
+        self.waiting.extend(frames.cloned());
         for p in packets {
-            let mut own = Vec::new();
-            while self.waiting.front().is_some_and(|f| f.packet <= p.index) {
+            let mut own = Pieces::default();
+            while self.waiting.first().is_some_and(|f| f.packet <= p.index) {
                 let Some(f) = self.waiting.pop_front() else { break };
                 // frames from before the first packet carry its index too
                 if f.packet == p.index && f.end > p.start {
@@ -118,13 +152,17 @@ impl<L: Layer> StackedDecoder for Driver<L> {
             return;
         }
         self.ended = true;
-        self.waiting.clear();
+        self.waiting = Pieces::default();
         self.layer.at_end(end, &mut self.out);
         self.out.finish();
     }
 
     fn drain(&mut self) -> Output {
         self.out.drain()
+    }
+
+    fn limit(&mut self, bytes: usize) {
+        self.out.limit(bytes);
     }
 
     fn snapshot(&self) -> serde_json::Value {
@@ -142,14 +180,18 @@ pub fn decoder<L: Layer>(
             .map_err(|e| format!("The saved decoder state cannot be read ({e})."))?;
         return Ok(Box::new(d));
     }
-    Ok(Box::new(Driver { layer, waiting: VecDeque::new(), out: Out::new(true), ended: false }))
+    Ok(Box::new(Driver { layer, waiting: Pieces::default(), out: Out::new(true), ended: false }))
 }
 
 /// Hands every packet of a finished decode to `layer` and returns the layer, for what it
 /// counted; what it emitted is dropped.
 pub fn read_all<L: Layer>(layer: L, below: &DecodeResult) -> L {
-    let mut d = Driver { layer, waiting: VecDeque::new(), out: Out::new(true), ended: false };
-    d.push(&below.frames, &below.packets);
+    let mut d = Driver { layer, waiting: Pieces::default(), out: Out::new(true), ended: false };
+    feed(below, &mut (0, 0), |frames, packets| {
+        d.push(frames, packets);
+        d.out.drain();
+        true
+    });
     d.layer
 }
 
@@ -166,7 +208,7 @@ mod tests {
     }
 
     impl Layer for Count {
-        fn transaction(&mut self, p: &Packet, frames: &[Frame], out: &mut Out) {
+        fn transaction(&mut self, p: &Packet, frames: &Pieces<Frame>, out: &mut Out) {
             self.packets += 1;
             out.open_packet(p.start, format!("{} frames", frames.len()));
             out.add(NewFrame::new(p.start, p.end, 0, FrameKind::Info, p.title.clone()));
@@ -208,15 +250,15 @@ mod tests {
             o.packets.into_iter().map(|p| p.title).collect()
         };
         let mut whole = decoder(Count::default(), None).unwrap();
-        whole.push(&frames, &packets);
+        whole.push(&mut frames.iter(), &mut packets.iter());
         assert_eq!(titles(&mut whole), ["2 frames", "1 frames"]);
 
         // frames first, each packet later, with a snapshot and restore in between
         let mut d = decoder(Count::default(), None).unwrap();
-        d.push(&frames[..3], &[]);
-        d.push(&frames[3..], &packets[..1]);
+        d.push(&mut frames[..3].iter(), &mut [].iter());
+        d.push(&mut frames[3..].iter(), &mut packets[..1].iter());
         let mut d = decoder(Count::default(), Some(d.snapshot())).unwrap();
-        d.push(&[], &packets[1..]);
+        d.push(&mut [].iter(), &mut packets[1..].iter());
         assert_eq!(titles(&mut d), ["2 frames", "1 frames"]);
     }
 
@@ -224,7 +266,7 @@ mod tests {
     fn nothing_is_taken_after_the_end() {
         let mut d = decoder(Count::default(), None).unwrap();
         d.finish(10);
-        d.push(&[frame(1, 0)], &[packet(0, 0)]);
+        d.push(&mut [frame(1, 0)].iter(), &mut [packet(0, 0)].iter());
         d.finish(20);
         let o = d.drain();
         assert_eq!((o.packets.len(), o.notes), (0, vec!["0 packets".to_string()]));

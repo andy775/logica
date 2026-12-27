@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use logica_core::io::MemFile;
 use logica_core::store::CaptureStore;
-use logica_protocols::analyse::{Batching, LiveDecode, analyse_capture, decode_store};
+use logica_protocols::analyse::{Batching, Halt, LiveDecode, Room, analyse_capture, decode_store};
 use logica_protocols::examples::EXAMPLES;
 use logica_protocols::synth::{Lane, UartOptions, uart_send};
-use logica_protocols::types::{DecodeResult, roles};
+use logica_protocols::types::{DecodeResult, Frame, Packet, roles};
 
 /// Feeds a generated capture into a new store in `steps` pieces, advancing the live decode after
 /// each, as the engine does while a device streams.
@@ -37,11 +37,11 @@ fn live(
             store.push_edges(slot, &new).unwrap();
         }
         store.advance_to(end).unwrap();
-        dec.advance(&store, &mut out).unwrap();
+        dec.advance(&store, &mut out, Room::default()).unwrap();
         done = end;
     }
     store.finish(n).unwrap();
-    dec.finish(&store, n, &mut out).unwrap();
+    dec.finish(&store, n, &mut out, Room::default()).unwrap();
     out
 }
 
@@ -71,6 +71,69 @@ fn every_example_decodes_live_exactly_as_a_whole() {
 }
 
 #[test]
+fn a_decode_out_of_memory_keeps_everything_up_to_there() {
+    let reg = logica_protocols::registry();
+    let mut checked = 0;
+    for ex in &EXAMPLES {
+        let g = (ex.build)();
+        let (store, meta) = (g.store().unwrap(), g.meta());
+        for d in analyse_capture(&store, &meta, &reg).unwrap().chosen() {
+            let (id, r, s) = (&d.protocol_id, &d.roles, &d.settings);
+            let Ok(whole) = decode_store(&reg, &store, &meta, id, r, s, Batching::Whole) else { continue };
+            for part in [0, 3, 9] {
+                let room = Room { bytes: whole.bytes() * part / 10, ..Room::default() };
+                let mut got = DecodeResult::default();
+                let dec = LiveDecode::new(&reg, &store, &meta, id, r, s).unwrap();
+                let end = dec.finish(&store, store.sample_count(), &mut got, room);
+                let Err(Halt::Full { at }) = end else { panic!("{} as {id}, {part}: {end:?}", ex.id) };
+                // one item may pass the limit, never more
+                let one = 2 * (size_of::<Frame>() + size_of::<Packet>()) + 4096;
+                assert!(got.bytes() <= room.bytes + one, "{} of {}", got.bytes(), room.bytes);
+                // what is kept has no hole: it is where the whole decode begins
+                assert!(got.frames.iter().eq(whole.frames.iter().take(got.frames.len())), "{} {id}", ex.id);
+                assert!(got.frames.len() < whole.frames.len() || got.packets.len() <= whole.packets.len());
+                if let Some(next) = whole.frames.get(got.frames.len()) {
+                    assert!(at <= next.start.max(next.end), "{} {id}: ends at {at}, before {next:?}", ex.id);
+                }
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 5, "only {checked} decodes checked");
+}
+
+#[test]
+fn a_decoder_that_waits_without_end_gives_up() {
+    let reg = logica_protocols::registry();
+    // a clock on channel 0; the chip select chosen never moves
+    let levels = [logica_core::Level::Low; 3];
+    let mut store = CaptureStore::new(&levels, Arc::new(MemFile::new()), 16, 64 << 20);
+    let edges: Vec<u64> = (1..=300_000).map(|i| i * 4).collect();
+    store.push_edges(0, &edges).unwrap();
+    store.finish(1_300_000).unwrap();
+    let meta = logica_protocols::synth::GenCapture { sample_count: 1_300_000, ..(EXAMPLES[0].build)() };
+    let mut meta = meta.meta();
+    meta.channels = (0u32..3)
+        .map(|index| logica_core::capture::ChannelInfo { index, ..meta.channels[0].clone() })
+        .collect();
+    let r = roles(&[("clk", Some(0)), ("cs", Some(1)), ("mosi", Some(2))]);
+    let decode = |room: Room| {
+        let mut got = DecodeResult::default();
+        let dec = LiveDecode::new(&reg, &store, &meta, "spi", &r, &Default::default()).unwrap();
+        (dec.finish(&store, 1_300_000, &mut got, room), got)
+    };
+    let (end, got) = decode(Room { edges: 100_000, ..Room::default() });
+    let Err(Halt::Endless { at }) = end else { panic!("{end:?}") };
+    assert!((400_000..800_000).contains(&at), "{at}");
+    // chip select is active all the time, so what came until then is one long packet
+    assert_eq!((got.packets.len(), got.frames.is_empty()), (1, false));
+    // the edges it keeps count towards its memory
+    let (end, _) = decode(Room { bytes: 1_000_000, ..Room::default() });
+    assert!(matches!(end, Err(Halt::Full { .. })), "{end:?}");
+    assert_eq!(decode(Room::default()).0, Ok(()));
+}
+
+#[test]
 fn a_live_decode_explains_wrong_roles_and_waits_for_data() {
     let reg = logica_protocols::registry();
     let g = (EXAMPLES[0].build)();
@@ -85,7 +148,7 @@ fn a_live_decode_explains_wrong_roles_and_waits_for_data() {
     // an empty store gives nothing yet, and says so
     let mut d = LiveDecode::new(&reg, &store, &meta, "uart", &roles(&[("data", Some(0))]), &none).unwrap();
     let mut out = DecodeResult::default();
-    assert!(!d.advance(&store, &mut out).unwrap());
+    assert!(!d.advance(&store, &mut out, Room::default()).unwrap());
     assert!(out.frames.is_empty());
 }
 
@@ -105,7 +168,7 @@ fn a_ring_that_dropped_all_it_had_still_sees_an_edge_at_its_first_sample() {
     store.advance_to(C).unwrap();
     let mut before = LiveDecode::new(&reg, &store, &g.meta(), "uart", &r, &s).unwrap();
     let mut out = DecodeResult::default();
-    before.advance(&store, &mut out).unwrap();
+    before.advance(&store, &mut out, Room::default()).unwrap();
 
     assert_eq!(store.drop_before(C), C, "nothing is left");
     let after = LiveDecode::new(&reg, &store, &g.meta(), "uart", &r, &s).unwrap();
@@ -118,8 +181,8 @@ fn a_ring_that_dropped_all_it_had_still_sees_an_edge_at_its_first_sample() {
     store.finish(C + 100_000).unwrap();
     let end = store.sample_count();
     let mut fresh = DecodeResult::default();
-    before.finish(&store, end, &mut out).unwrap();
-    after.finish(&store, end, &mut fresh).unwrap();
+    before.finish(&store, end, &mut out, Room::default()).unwrap();
+    after.finish(&store, end, &mut fresh, Room::default()).unwrap();
     let whole = decode_store(&reg, &store, &g.meta(), "uart", &r, &s, Batching::Whole).unwrap();
     for (d, what) in [(&out, "running on"), (&fresh, "added then"), (&whole, "added at the end")] {
         let kept: Vec<_> = d.frames.iter().filter(|f| f.start >= C).map(|f| (f.start, f.value)).collect();

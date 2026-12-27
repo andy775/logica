@@ -45,6 +45,12 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Fixed
 
+- **A decoder on a fast bus no longer ends the engine and loses the capture.** With SPI at 10 MHz on both data
+  lines that happened after some seconds, while capturing, on a finished capture and on opening a saved one.
+  Everything decoded together now takes at most a quarter of the computer's memory and at most 6 GB. A decoder
+  that reaches the limit stops and says so, what it decoded stays, and the capture goes on. Zoomed out, the
+  waveform over millions of decoded bytes is drawn in a fraction of the time. (#405)
+
 - **The window's minimap no longer costs samples of a fast capture.** While a capture ran, the
   minimap's overview read back more of it from the disk the longer it was, the window asked again before it
   had its answer, and Logica took in nothing meanwhile: with 8 busy

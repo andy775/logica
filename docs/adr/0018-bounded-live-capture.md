@@ -27,6 +27,7 @@ getting there.
 - **Thresholds**, constants in `crates/engine/src/guard.rs`, set per engine in `EngineConfig::guard`; a host may override them with `LOGICA_GUARD`:
   - warn when capture data takes half of the machine's memory, end at three quarters;
   - warn when the disk has less than 10 GB free, end below 5 GB, so the capture can still be saved.
+- **Decoded data has its own limit** below those (added with #403): a quarter of the machine's memory, at most 6 GB, for everything decoded together. What reaches it is the decoder, not the capture: the decoder stops with a note, and the capture goes on.
 - **A warning** comes once per capture and resource. It is a note on the capture, and a `capture.limit` event with `stage: "warning"`, the amounts, the sentence and the time left at the rate of the last ten seconds.
 - **The end** stops the capture as a stop does, keeping everything that arrived. It is a `capture.limit` event with `stage: "ended"`, then `capture.done`.
   - The capture is `aborted` and carries `limit: { resource, message }` in its summary, its saved file and `capture.done`.

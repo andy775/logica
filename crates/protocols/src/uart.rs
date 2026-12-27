@@ -10,6 +10,7 @@ use crate::bytes::modbus_crc;
 use crate::calc::{STANDARD_BAUDS, nearest_baud};
 use crate::format::{self, cap, char_of, hex2};
 use crate::num;
+use crate::pieces::Pieces;
 use crate::protocol::{DetectContext, DetectorOutput, Protocol, ProtocolInfo, symptoms};
 use crate::stream::{
     DecoderSetup, Edges, Machine, NewFrame, Out, Pending, Res, StreamDecoder, decoder, run_steps,
@@ -386,7 +387,7 @@ fn settings_for(baud: f64, f: &Format, invert: bool) -> Settings {
 }
 
 /// The smallest start-to-start spacing of back-to-back decoded bytes, in bit times.
-fn back_to_back_bits(frames: &[Frame], t: f64) -> Option<u32> {
+fn back_to_back_bits(frames: &Pieces<Frame>, t: f64) -> Option<u32> {
     let starts: Vec<Sample> = frames.iter().filter(|f| f.kind == FrameKind::Data).map(|f| f.start).collect();
     let mut counts = std::collections::BTreeMap::<u32, u32>::new();
     for w in starts.windows(2) {

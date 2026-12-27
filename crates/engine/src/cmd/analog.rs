@@ -14,6 +14,7 @@ use logica_protocols::types::{RoleSpec, Roles, SettingSpec, Settings};
 use crate::analog::{Analog, AnalogConfig, AnalogStyle, AnalogSummary};
 use crate::contract::{CommandError, ErrorCode, Event};
 use crate::engine::{Ctx, Done, Engine, err};
+use crate::guard::Allowance;
 use crate::math::{Expr, MATH};
 
 use super::{Nothing, inv, kept_range, out};
@@ -133,14 +134,15 @@ fn find<'a>(e: &'a Engine, i: &AnalogRef) -> Result<&'a Analog, CommandError> {
     })
 }
 
-fn compute(e: &Engine, capture: &str, cfg: AnalogConfig) -> Result<Analog, CommandError> {
+/// A new channel, `instead_of` one that holds this many bytes.
+fn compute(e: &Engine, capture: &str, cfg: AnalogConfig, instead_of: usize) -> Result<Analog, CommandError> {
     let c = e.capture(capture)?;
     let bad = |m: String| err(ErrorCode::InvalidInput, m);
     if cfg.source == MATH {
         // computed from its inputs once it is in the capture (`refresh_math`)
         return Analog::empty(cfg).map_err(bad);
     }
-    Analog::compute(cfg, c).map_err(bad)
+    Analog::compute(cfg, c, &e.allowance(c).without(instead_of)).map_err(bad)
 }
 
 /// Refuses a formula that reads an unknown channel, or the channel `id` itself, naming the chain.
@@ -181,8 +183,7 @@ fn no_cycle(
 /// Computes the capture's math channels again after a change; tells clients about every one
 /// except `but` (whose own command reports it).
 pub(crate) fn refresh_math(e: &mut Engine, capture: &str, but: Option<&str>) {
-    let Ok(c) = e.capture_mut(capture) else { return };
-    for id in crate::math::refresh(c) {
+    for id in e.refresh_math(capture) {
         if Some(id.as_str()) != but {
             e.emit(Event::AnalogUpdated { capture: capture.into(), analog: id });
         }
@@ -228,11 +229,15 @@ fn take_decoder(e: &Engine, cfg: &mut AnalogConfig, d: &crate::state::DecoderCon
 /// A channel over the whole of a finished capture whose decoders are there: from a file opened, or
 /// a ring capture that ended. A math channel is empty until the channels it reads are there too
 /// (`math::refresh`).
-pub(crate) fn computed(c: &crate::state::Capture, cfg: AnalogConfig) -> Result<Analog, String> {
+pub(crate) fn computed(
+    c: &crate::state::Capture,
+    cfg: AnalogConfig,
+    allowance: &Allowance,
+) -> Result<Analog, String> {
     if cfg.source == MATH {
         return Analog::empty(cfg);
     }
-    let mut a = Analog::compute(cfg, c)?;
+    let mut a = Analog::compute(cfg, c, allowance)?;
     // its decoder was removed: it says so, as it did
     if let Some(did) = a.config.decoder.as_deref().filter(|d| !c.decoders.contains_key(*d)) {
         a.result.notes.push(removed_note(did));
@@ -277,7 +282,7 @@ pub(crate) fn follow_decoder(e: &mut Engine, capture: &str, decoder: &str) {
                     }
                     continue;
                 }
-                Analog::compute(cfg, c)
+                Analog::compute(cfg, c, &e.allowance(c).without(a.bytes()))
                     .map_err(|m| format!("The change of decoder {decoder} could not be followed: {m}"))
             }
             None => Err(removed_note(decoder)),
@@ -364,7 +369,7 @@ pub(crate) fn add(e: &mut Engine, ctx: &Ctx, i: AnalogAddIn) -> Result<Done, Com
             }
         }
     }
-    let mut a = compute(e, &i.capture, cfg)?;
+    let mut a = compute(e, &i.capture, cfg, 0)?;
     if let Some(did) = &gone {
         a.result.notes.push(removed_note(did));
     }
@@ -472,7 +477,7 @@ pub(crate) fn update(e: &mut Engine, ctx: &Ctx, i: AnalogUpdateIn) -> Result<Don
         }
     }
     let mut new = if cfg.source == MATH || old.needs_recompute(&cfg) {
-        compute(e, &i.capture, cfg)?
+        compute(e, &i.capture, cfg, old.bytes())?
     } else {
         // Scaling, name, unit and style apply when the series is read: nothing to compute.
         crate::analog::check(&cfg).map_err(|m| err(ErrorCode::InvalidInput, m))?;

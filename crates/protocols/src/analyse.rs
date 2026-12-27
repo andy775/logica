@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use logica_core::capture::CaptureMeta;
 use logica_core::measure::{ChannelMeasurement, measure_channel};
-use logica_core::store::CaptureStore;
 use logica_core::store::edges::{Edge, EdgeBatch};
+use logica_core::store::{CaptureStore, StoreError};
 use logica_core::{Level, Sample};
 
 use crate::buses::{Bus, CHANCE_EVEN_LOOSE, bus_id, group_buses, quiet_while, select_of, tolerance};
@@ -412,6 +412,33 @@ pub fn decode_store_from(
     )
 }
 
+/// How much memory a decode may take.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    /// What it decoded and the edges it keeps, together.
+    pub bytes: usize,
+    /// Edges of one channel it keeps while it waits. They are one list, so this bounds the largest
+    /// piece of memory it asks for: 1 GB with the default.
+    pub edges: usize,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        Room { bytes: usize::MAX, edges: 1 << 27 }
+    }
+}
+
+/// Why a decode ended before the capture did. What it decoded before that is kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Halt {
+    /// Its memory was used up at this sample.
+    Full { at: Sample },
+    /// It kept [`Room::edges`] edges and still waited for the end of a packet at this sample.
+    Endless { at: Sample },
+    /// The capture could not be read.
+    Failed(String),
+}
+
 /// A decode that follows a capture while it grows (live capture, `docs/architecture.md`): every
 /// [`LiveDecode::advance`] pushes the edges that arrived since the last one into the same
 /// streaming decoder, so the work per update follows the new data, not the capture's length.
@@ -443,9 +470,21 @@ impl LiveDecode {
         roles: &Roles,
         settings: &Settings,
     ) -> Result<Self, String> {
+        Self::starting(protocol, store, meta, roles, settings, 0)
+    }
+
+    /// [`LiveDecode::with`] that starts at `from` if that is later, as [`decode_store_from`] does.
+    pub fn starting(
+        protocol: &dyn Decodes,
+        store: &CaptureStore,
+        meta: &CaptureMeta,
+        roles: &Roles,
+        settings: &Settings,
+        from: Sample,
+    ) -> Result<Self, String> {
         let bound = bind_role_specs(protocol.role_specs(), meta, roles)?;
         let slots: Vec<usize> = bound.iter().map(|(_, s)| *s).collect();
-        let start = analysis_start(store, meta).min(store.sample_count());
+        let start = analysis_start(store, meta).max(from).min(store.sample_count());
         let start_levels = slots
             .iter()
             .map(|&s| store.level_before(s, start))
@@ -462,17 +501,42 @@ impl LiveDecode {
     }
 
     /// Pushes the edges up to the store's current end and appends what the decoder emitted to
-    /// `into`. Returns whether anything was appended.
-    pub fn advance(&mut self, store: &CaptureStore, into: &mut DecodeResult) -> Result<bool, String> {
+    /// `into`, which takes no more memory than `room` allows. Returns whether anything was appended.
+    /// After an error the decode is over; what was decoded until then is in `into`.
+    pub fn advance(
+        &mut self,
+        store: &CaptureStore,
+        into: &mut DecodeResult,
+        room: Room,
+    ) -> Result<bool, Halt> {
         let count = store.sample_count();
         if count <= self.pos {
             return Ok(false);
         }
-        let mut merger = store.merger(&self.slots, self.pos, count).map_err(|e| e.to_string())?;
+        let failed = |e: StoreError| Halt::Failed(e.to_string());
+        let mut merger = store.merger(&self.slots, self.pos, count).map_err(failed)?;
         let before = (into.frames.len(), into.packets.len(), into.notes.len(), into.points.len());
-        while let Some(b) = merger.next_batch(1 << 16, Sample::MAX).map_err(|e| e.to_string())? {
+        while let Some(b) = merger.next_batch(1 << 16, Sample::MAX).map_err(failed)? {
+            self.decoder.limit(room.bytes.saturating_sub(into.bytes()));
             self.decoder.push(&b);
-            collect_into(into, self.decoder.drain());
+            let mut o = self.decoder.drain();
+            let (most, all) = self.decoder.waiting();
+            if o.full.is_none() && into.bytes() + all * size_of::<Sample>() >= room.bytes {
+                o.full = Some(b.end);
+            }
+            let halt = match o.full {
+                Some(at) => Some(Halt::Full { at }),
+                None if most >= room.edges => Some(Halt::Endless { at: b.end }),
+                None => None,
+            };
+            collect_into(into, o);
+            if let Some(halt) = halt {
+                // the packet it was in, as far as it got
+                self.decoder.limit(room.bytes.saturating_sub(into.bytes()));
+                self.decoder.finish(b.end);
+                collect_into(into, self.decoder.drain());
+                return Err(halt);
+            }
         }
         self.pos = count;
         Ok((into.frames.len(), into.packets.len(), into.notes.len(), into.points.len()) != before)
@@ -484,11 +548,20 @@ impl LiveDecode {
         store: &CaptureStore,
         end: Sample,
         into: &mut DecodeResult,
-    ) -> Result<(), String> {
-        self.advance(store, into)?;
+        room: Room,
+    ) -> Result<(), Halt> {
+        self.advance(store, into, room)?;
+        self.decoder.limit(room.bytes.saturating_sub(into.bytes()));
         self.decoder.finish(end);
-        collect_into(into, self.decoder.drain());
-        Ok(())
+        let o = self.decoder.drain();
+        let full = o.full;
+        collect_into(into, o);
+        full.map_or(Ok(()), |at| Err(Halt::Full { at }))
+    }
+
+    /// Memory the edges it keeps while it waits take.
+    pub fn bytes(&self) -> usize {
+        self.decoder.waiting().1 * size_of::<Sample>()
     }
 }
 
