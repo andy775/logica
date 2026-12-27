@@ -297,8 +297,11 @@ its lanes are every channel one of its frames is on.
 | chunk payloads and fine levels of detail in a least-recently-used cache with a byte budget (default 512 MB, adjustable), and the coarse levels of a capture being written; summaries always resident | a **backing**: chunks leaving the cache are written there and read back by offset |
 
 A payload is written to the backing only when it is pushed out of the cache (or at save), as a
-`.lacap` blob; whoever pushed it out appends it and records its place in the chunk summary. The
-item just inserted is never pushed out by its own insertion.
+`.lacap` blob, and its place is recorded in the chunk summary. Until then it is set aside, where
+readers still find it. While data is being added the writer appends what was pushed out, also by a
+reader; in a finished capture the reader does. The cache's lock is not held while the file is read
+or written, so a slow disk holds up only whoever needs it. The item just inserted is never pushed
+out by its own insertion.
 
 When the backing cannot be written (a full disk), nothing is lost: the items that could not be
 written go back into the cache, which from then on pushes out only items already in the backing,
