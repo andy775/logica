@@ -35,7 +35,7 @@ use super::outputs::{KEEP_EVERY, Keeper, Outputs, lock, of_design};
 use super::threshold::{Threshold, volts_of};
 use logica_fnirsi_dla_protocol::design::status::{Status, TriggerState};
 use logica_fnirsi_dla_protocol::packed::{
-    Gap, Item, PackedError, Reader, Run, Start, StartRule, Taken, Width, runs_of_words,
+    Gap, Item, PackedError, Reader, Run, Sequencer, Start, StartRule, Taken, Width, runs_of_words,
 };
 use logica_fnirsi_dla_protocol::settings::{self, StartSettings, TriggerTable};
 
@@ -1165,6 +1165,13 @@ impl Intake {
         }
     }
 
+    /// Whether blocks of changes are taken: `packed::Decoder::reading_changes`.
+    #[must_use]
+    pub fn reading_changes(mut self, reads: bool) -> Self {
+        self.reader = self.reader.reading_changes(reads);
+        self
+    }
+
     /// Whether the trigger's block came.
     pub fn fired(&self) -> bool {
         self.fired
@@ -1560,6 +1567,9 @@ impl<L: Link + Send> OurAnalyser<L> {
         } else {
             trigger.map_or(StartRule::FromZero, |trigger| StartRule::BeforeTrigger(u64::from(trigger.before)))
         };
+        // only a test design says that it sends blocks of changes (#250); from any other they are
+        // refused, as blocks with a flag that is not known
+        let changes = self.report.as_ref().is_some_and(|report| report.features.sends_changes);
         let mut wrong: Option<DeviceError> = None;
         let waits_for_trigger = config.trigger.is_some();
         let mut quiet = Duration::ZERO;
@@ -1571,7 +1581,8 @@ impl<L: Link + Send> OurAnalyser<L> {
         firmware.set_quiet_command(speak);
         // The stream goes through the intake's stages on threads of their own (`stages`); this
         // thread only reads the link and hands the pieces on.
-        let (read, outcome) = stages::run(width, rule, feeder, sink, |feed| {
+        let sequencer = Sequencer::with_start(width, rule).reading_changes(changes);
+        let (read, outcome) = stages::run_with(sequencer, feeder, sink, |feed| {
             firmware.relay_until(PACKETS, bursts, per_second, LOOK, &mut |piece| {
                 if feed.aborted() {
                     return false;
