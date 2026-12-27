@@ -3,6 +3,7 @@
 //! view of it. The engine learns of everything else as [`News`], in order, and gets the store back
 //! at the end. The intake never needs the engine, so no command can hold it up.
 
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -11,9 +12,11 @@ use std::time::{Duration, Instant};
 
 use logica_core::Sample;
 use logica_core::capture::{ChannelInfo, LimitReached, LimitResource, Note};
+use logica_core::io::RandomAccess;
 use logica_core::lacap::StoreTarget;
 use logica_core::store::CaptureStore;
 use logica_device::StopSignal;
+use logica_device::realtime::step_aside;
 
 use crate::guard::{GuardConfig, Meter, Stage, message, stage, store_bytes};
 use crate::live::{Delivery, Feed};
@@ -111,6 +114,30 @@ enum Step {
     Took,
     Nothing,
     Done,
+}
+
+/// The capture file of an intake in real time, which waits for the disk with the standard policy.
+struct Aside(Arc<dyn RandomAccess>);
+
+impl RandomAccess for Aside {
+    fn size(&self) -> io::Result<u64> {
+        step_aside(|| self.0.size())
+    }
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        step_aside(|| self.0.read_exact_at(offset, buf))
+    }
+    fn write_all_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+        step_aside(|| self.0.write_all_at(offset, data))
+    }
+    fn set_len(&self, len: u64) -> io::Result<()> {
+        step_aside(|| self.0.set_len(len))
+    }
+    fn sync(&self) -> io::Result<()> {
+        step_aside(|| self.0.sync())
+    }
+    fn release(&self, offset: u64, len: u64) {
+        step_aside(|| self.0.release(offset, len));
+    }
 }
 
 /// The side that takes in data.
@@ -243,8 +270,11 @@ impl Handle {
     /// thread panics, its store, its feed (so the device ends) and its news go in that order, and
     /// the engine reads [`News::Lost`].
     pub fn on_a_thread(feed: Feed, target: StoreTarget, stop: StopSignal, guard: Guard) -> Handle {
+        let target = StoreTarget { backing: Arc::new(Aside(target.backing)), ..target };
         let (news, slot, mut intake) = intake(feed, target, stop, guard);
         std::thread::spawn(move || {
+            // off again when the thread ends, however it does
+            let _keep_up = logica_device::realtime::keep_up();
             while intake.step(TICK) != Step::Done {}
             intake.end();
         });

@@ -14,13 +14,15 @@
 //! A thread in real time that computes without a pause does not take a core for good: the system
 //! takes the policy from one that runs far longer than it said.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Wake, Waker};
 use std::thread::Thread;
 
 thread_local!(static STREAM: RefCell<Option<Arc<Reading>>> = const { RefCell::new(None) });
+// whether the thread has the policy from `keep_up`
+thread_local!(static KEEPS_UP: Cell<bool> = const { Cell::new(false) });
 
 /// The threads of one stream that have the policy.
 struct Reading {
@@ -82,6 +84,46 @@ impl Drop for Stream {
             imp::standard(thread);
         }
     }
+}
+
+/// The calling thread is scheduled in real time until this is dropped.
+#[must_use = "the thread has the policy only as long as this is kept"]
+pub struct KeepUp {
+    /// It belongs to the thread that made it.
+    own_thread: PhantomData<*const ()>,
+}
+
+/// Starts it for a thread that takes in a stream another one reads. It must not wait for a disk in
+/// real time ([`step_aside`]).
+pub fn keep_up() -> KeepUp {
+    KEEPS_UP.set(imp::time_constraint(imp::this_thread()));
+    KeepUp { own_thread: PhantomData }
+}
+
+impl Drop for KeepUp {
+    fn drop(&mut self) {
+        if KEEPS_UP.take() {
+            imp::standard(imp::this_thread());
+        }
+    }
+}
+
+/// Does `work`, which can wait for a disk, with the standard policy, when the thread is one that
+/// keeps up with a stream.
+pub fn step_aside<T>(work: impl FnOnce() -> T) -> T {
+    /// Back in real time, also after a panic.
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            KEEPS_UP.set(imp::time_constraint(imp::this_thread()));
+        }
+    }
+    if !KEEPS_UP.take() {
+        return work();
+    }
+    imp::standard(imp::this_thread());
+    let _back = Back;
+    work()
 }
 
 /// Whether the calling thread reads a stream in real time now.
@@ -287,5 +329,22 @@ mod tests {
             drop(ask);
             events.join().unwrap();
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_thread_that_keeps_up_steps_aside_for_the_disk_and_leaves_at_the_end() {
+        let now = || imp::in_real_time(imp::this_thread());
+        std::thread::spawn(move || {
+            assert!(!step_aside(now));
+            let keeps = keep_up();
+            assert!(now() && !step_aside(now) && now());
+            let panicked = std::panic::catch_unwind(|| step_aside(|| panic!("on purpose")));
+            assert!(panicked.is_err() && now());
+            drop(keeps);
+            assert!(!now() && !step_aside(now) && !now());
+        })
+        .join()
+        .unwrap();
     }
 }
