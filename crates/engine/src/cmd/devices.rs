@@ -592,6 +592,7 @@ pub(crate) fn start(e: &mut Engine, ctx: &Ctx, i: CaptureStartIn) -> Result<Done
             r
         })
     };
+    let intake = crate::intake::Handle::polled(feed, target, stop.clone());
     let running = Running {
         devices: ids.clone(),
         capture: id.clone(),
@@ -599,10 +600,12 @@ pub(crate) fn start(e: &mut Engine, ctx: &Ctx, i: CaptureStartIn) -> Result<Done
         source,
         stop,
         handle,
-        feed,
-        target: Some(target),
+        intake,
         samples,
         begun: false,
+        ended: false,
+        decoded: 0,
+        slice: crate::engine::DECODE_SLICE,
         failed: None,
         reported: 0,
         warned: Vec::new(),

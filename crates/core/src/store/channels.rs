@@ -156,6 +156,26 @@ impl CaptureStore {
         }
     }
 
+    /// [`CaptureStore::reader`] that ends at `end`, for a reader that takes a long capture in parts.
+    pub fn reader_to(&self, end: Sample) -> CaptureStore {
+        let mut view = self.reader();
+        view.sample_count = end.min(self.sample_count);
+        view
+    }
+
+    /// Makes a view the store itself, when that is gone (its thread ended in the middle of a
+    /// delivery): with everything the view has, and nothing that came after it.
+    pub fn take_over(mut self) -> CaptureStore {
+        self.view = false;
+        let done: Vec<u64> = self.channels.iter().map(|c| c.chunks.chunk_count()).collect();
+        let mut cache = self.lock();
+        cache.remove_where(|k| done.get(k.slot as usize).is_none_or(|&n| k.chunk >= n));
+        let generation = cache.next_generation();
+        drop(cache);
+        self.generation = generation;
+        self
+    }
+
     // ------------------------------------------------------------------ accessors
 
     pub fn slots(&self) -> usize {

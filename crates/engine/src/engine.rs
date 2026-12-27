@@ -2,7 +2,7 @@
 //! window, MCP, the CLI, tests) calls [`Engine::execute`] with an actor and an invocation; events go
 //! to every subscriber.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -11,12 +11,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use logica_core::Sample;
 use logica_core::capture::{
     CaptureMeta, CaptureState, ChannelInfo, LimitReached, LimitResource, Note, NoteLevel, Source, whole,
 };
-use logica_core::lacap::StoreTarget;
 use logica_core::store::{CaptureStore, DEFAULT_CACHE_BUDGET};
-use logica_core::{Level, Sample};
 use logica_device::{Device, Output, OutputQueue, RunOutcome, StopSignal, VirtualDriver};
 use logica_protocols::Registry;
 use logica_protocols::protocol::Protocol;
@@ -24,7 +23,7 @@ use logica_protocols::protocol::Protocol;
 use crate::commands::spec;
 use crate::contract::{Actor, CommandError, ErrorCode, Event, HistoryEntry, Invocation, LimitStage, Undo};
 use crate::guard::{Allowance, GuardConfig, Stage, Watch};
-use crate::live::Delivery;
+use crate::intake::News;
 use crate::state::Capture;
 
 /// How long a poll takes in device data at least, if there is any. It takes in for as long again
@@ -181,8 +180,12 @@ pub struct OpenDevice {
     pub output_queue: Option<OutputQueue>,
 }
 
-/// A capture running on a worker thread. Its data arrives on `feed` (see [`crate::live`]); the
-/// capture joins the session with the first block, in the state `capturing`.
+/// How much of a running capture its decoders take in at once, to begin with: 4 M samples. It
+/// follows how long that takes.
+pub(crate) const DECODE_SLICE: Sample = 1 << 22;
+
+/// A capture running on a worker thread. Its data goes to `intake`; the capture joins the session
+/// when the device begins, in the state `capturing`, with a view of its store.
 pub struct Running {
     /// The devices it captures from: one, or several into one capture ([`crate::group`]).
     pub devices: Vec<String>,
@@ -191,13 +194,16 @@ pub struct Running {
     pub source: Source,
     pub stop: StopSignal,
     pub handle: JoinHandle<RunResult>,
-    pub feed: crate::live::Feed,
-    /// Where the store goes, until the device begins.
-    pub target: Option<StoreTarget>,
+    pub(crate) intake: crate::intake::Handle,
     /// Samples asked for, for the progress fraction.
     pub samples: Sample,
     /// Whether the device began, so the capture is in the session.
     pub begun: bool,
+    /// Whether the intake is done and the capture has its store back.
+    pub ended: bool,
+    /// How far its decoders are, and how many samples they take in next.
+    pub decoded: Sample,
+    pub slice: Sample,
     /// Why the data could not be taken in; the capture is stopped and keeps what arrived.
     pub failed: Option<String>,
     /// Samples in the last progress event.
@@ -681,8 +687,10 @@ impl Engine {
         let mut i = 0;
         while i < self.running.len() {
             let mut r = self.running.remove(i);
-            self.pump(&mut r, Some((began + budget).max(Instant::now() + POLL_BUDGET)));
-            if r.handle.is_finished() {
+            let left = budget.saturating_sub(began.elapsed()).max(POLL_BUDGET);
+            r.intake.work(left);
+            self.pump(&mut r, Duration::ZERO);
+            if r.ended && r.handle.is_finished() {
                 self.finish_running(r);
             } else {
                 self.running.insert(i, r);
@@ -758,73 +766,61 @@ impl Engine {
         !self.running.is_empty()
     }
 
-    /// Applies the deliveries waiting on `r`'s feed, until `until` if given, then brings its live
-    /// decoders up to date and reports progress.
-    fn pump(&mut self, r: &mut Running, until: Option<Instant>) {
-        let mut any = false;
-        while until.is_none_or(|t| Instant::now() < t) {
-            let Ok(d) = r.feed.try_recv() else { break };
-            self.deliver(r, d);
-            any = true;
+    /// Brings `r`'s capture up to what its intake has: the news, waiting up to `wait` for some,
+    /// then the newest view, the live decoders and the progress.
+    fn pump(&mut self, r: &mut Running, wait: Duration) {
+        let mut wait = wait;
+        while !r.ended
+            && let Some(n) = r.intake.next(wait)
+        {
+            self.told(r, n);
+            wait = Duration::ZERO;
         }
-        if any {
+        let Some(c) = self.captures.get_mut(&r.capture) else { return };
+        if !r.ended
+            && let Some(view) = r.intake.view()
+        {
+            c.show(view);
+        }
+        if c.store.sample_count() > r.reported || r.decoded < c.store.sample_count() {
             self.live_update(r);
         }
     }
 
-    fn deliver(&mut self, r: &mut Running, d: Delivery) {
-        match d {
-            Delivery::Begin { channels, initial, sample_rate_hz } => {
-                self.live_begin(r, channels, &initial, sample_rate_hz)
+    fn told(&mut self, r: &mut Running, n: News) {
+        let c = self.captures.get_mut(&r.capture);
+        match (n, c) {
+            (News::Begin { channels, view, sample_rate_hz }, _) => {
+                self.live_begin(r, channels, *view, sample_rate_hz)
             }
-            Delivery::Note(n) => {
-                if let Some(c) = self.captures.get_mut(&r.capture) {
-                    c.meta.notes.push(n);
+            (News::Note(n), Some(c)) => c.meta.notes.push(n),
+            (News::Trigger(at), Some(c)) => c.meta.trigger = Some(at),
+            (News::Note(_) | News::Trigger(_), None) => {}
+            (News::Failed(why), _) => r.failed = Some(why),
+            (News::End(store), c) => {
+                r.ended = true;
+                if let (Some(store), Some(c)) = (store, c) {
+                    c.show(*store);
                 }
             }
-            Delivery::Trigger(at) => {
-                if let Some(c) = self.captures.get_mut(&r.capture) {
-                    c.meta.trigger = Some(at);
-                }
-            }
-            data => {
-                if r.failed.is_some() {
-                    return;
-                }
-                let Some(c) = self.captures.get_mut(&r.capture) else {
-                    r.failed = Some("The device sent data before it began the capture.".into());
-                    r.stop.stop();
-                    return;
-                };
-                if let Err(e) = data.apply(&mut c.store) {
-                    r.failed = Some(match c.store.write_failure() {
-                        // a full disk: nothing that arrived is lost (`CaptureStore::write_failure`)
-                        Some(_) => format!(
-                            "{e}. Everything until then is kept in memory and can be saved to another disk."
-                        ),
-                        None => e.to_string(),
-                    });
-                    r.stop.stop();
+            (News::Lost, c) => {
+                r.ended = true;
+                r.stop.stop();
+                r.failed.get_or_insert_with(|| {
+                    "Logica had an error of its own while it took in the data. Please report it.".into()
+                });
+                if let Some(c) = c {
+                    if let Some(view) = r.intake.view() {
+                        c.show(view);
+                    }
+                    c.store = c.store.reader().take_over();
                 }
             }
         }
     }
 
     /// The device began: the capture joins the session and becomes the active tab.
-    fn live_begin(&mut self, r: &mut Running, channels: Vec<ChannelInfo>, initial: &[Level], rate: f64) {
-        let Some(target) = r.target.take() else {
-            r.failed = Some("The device began the capture twice.".into());
-            r.stop.stop();
-            return;
-        };
-        let store = match target.create(initial) {
-            Ok(s) => s,
-            Err(e) => {
-                r.failed = Some(e.to_string());
-                r.stop.stop();
-                return;
-            }
-        };
+    fn live_begin(&mut self, r: &mut Running, channels: Vec<ChannelInfo>, store: CaptureStore, rate: f64) {
         let meta = CaptureMeta {
             id: r.capture.clone(),
             title: r.title.clone(),
@@ -864,10 +860,12 @@ impl Engine {
             from = from.max(c.store.keep_bytes_from(mb.saturating_mul(1_000_000)));
         }
         let before = c.store.first_sample();
-        let first = c.store.drop_before(from);
+        // from the engine's view first, then from the store; never what a decoder has yet to read
+        let first = c.store.drop_before(from.min(r.decoded));
         if first == before {
             return;
         }
+        r.intake.keep_from(first);
         let mut shifted = Vec::new();
         for (id, d) in &mut c.decoders {
             shifted.push((id.clone(), d.drop_before(first)));
@@ -882,26 +880,43 @@ impl Engine {
         }
     }
 
-    /// Advances the live decoders of `r`'s capture and reports its progress.
+    /// Advances the live decoders of `r`'s capture and reports its progress. Decoders slower than
+    /// the capture fall behind it: they take in a part at a time, so that commands get their turn.
     fn live_update(&mut self, r: &mut Running) {
         let Some(mut allowance) = self.captures.get(&r.capture).map(|c| self.allowance(c)) else { return };
         let Some(c) = self.captures.get_mut(&r.capture) else { return };
         let samples = c.store.sample_count();
-        let mut updated = Vec::new();
-        // a stacked decoder after the one it reads
-        for id in crate::stack::order(&c.decoders) {
-            let Some(mut d) = c.decoders.remove(&id) else { continue };
-            let below = d.config.input.as_ref().and_then(|i| c.decoders.get(i)).map(|b| &b.result);
-            if d.advance_live(&c.store, below, &mut allowance) {
-                updated.push(id.clone());
+        let (mut updated, mut analog) = (BTreeSet::new(), Vec::new());
+        let began = Instant::now();
+        while r.decoded < samples {
+            let part = Instant::now();
+            let idle =
+                c.decoders.values().all(|d| d.live.is_none()) && c.analog.values().all(|a| a.live.is_none());
+            r.decoded = if idle { samples } else { r.decoded.saturating_add(r.slice).min(samples) };
+            let store = c.store.reader_to(r.decoded);
+            // a stacked decoder after the one it reads
+            for id in crate::stack::order(&c.decoders) {
+                let Some(mut d) = c.decoders.remove(&id) else { continue };
+                let below = d.config.input.as_ref().and_then(|i| c.decoders.get(i)).map(|b| &b.result);
+                if d.advance_live(&store, below, &mut allowance) {
+                    updated.insert(id.clone());
+                }
+                c.decoders.insert(id, d);
             }
-            c.decoders.insert(id, d);
+            for (id, a) in &mut c.analog {
+                if a.advance_live(&store, &mut allowance) && !analog.contains(id) {
+                    analog.push(id.clone());
+                }
+            }
+            if part.elapsed() < POLL_BUDGET / 4 {
+                r.slice = r.slice.saturating_mul(2);
+            } else if part.elapsed() > POLL_BUDGET {
+                r.slice = (r.slice / 2).max(1);
+            }
+            if began.elapsed() >= POLL_BUDGET {
+                break;
+            }
         }
-        let mut analog: Vec<String> = c
-            .analog
-            .iter_mut()
-            .filter_map(|(id, a)| a.advance_live(&c.store, &mut allowance).then(|| id.clone()))
-            .collect();
         // math channels follow their inputs
         if !analog.is_empty() {
             for id in crate::math::refresh(c, &mut allowance) {
@@ -929,16 +944,9 @@ impl Engine {
     ///
     /// Returns the reason when the device never began, so no capture exists.
     pub(crate) fn finish_running(&mut self, mut r: Running) -> Option<String> {
-        loop {
-            self.pump(&mut r, None);
-            match r.feed.recv_timeout(Duration::from_millis(5)) {
-                Ok(d) => self.deliver(&mut r, d),
-                // the device thread dropped its sink: it is done
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
+        while !r.ended {
+            self.pump(&mut r, Duration::from_millis(5));
         }
-        self.pump(&mut r, None);
         // a panic took the devices with it: their handles never come back
         let (devices, result) = r.handle.join().unwrap_or_else(|_| {
             let outputs = r.devices.iter().filter_map(|id| self.devices.get(id));

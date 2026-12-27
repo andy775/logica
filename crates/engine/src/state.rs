@@ -277,6 +277,13 @@ impl Capture {
     pub fn seconds(&self, s: Sample) -> f64 {
         s as f64 / self.meta.sample_rate_hz
     }
+
+    /// Shows a newer state of a running capture, without what a ring capture dropped already.
+    pub(crate) fn show(&mut self, store: CaptureStore) {
+        let first = self.store.first_sample();
+        self.store = store;
+        self.store.drop_before(first);
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
