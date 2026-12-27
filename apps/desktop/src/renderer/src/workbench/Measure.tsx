@@ -149,7 +149,8 @@ export function Measure({ capture, view }: { capture: CaptureInfo; view: ViewSta
     // only a newly placed stretch chooses the channel, not every new list of channels
   }, [placed]);
   const measuring = useStore((s) => s.measuring === capture.id);
-  const changes = useEventCount((e) => waveformNeeds(e, capture.id) || analogNeeds(e, capture.id));
+  // a running capture changes all the time: a figure a second is enough to read (#396)
+  const changes = useEventCount((e) => waveformNeeds(e, capture.id) || analogNeeds(e, capture.id), capture.state === 'capturing' ? 1000 : 60);
   const selected = view.selection !== null;
   const from = Math.round(view.selection ? view.selection[0] : view.from);
   const to = Math.round(view.selection ? view.selection[1] : view.to);

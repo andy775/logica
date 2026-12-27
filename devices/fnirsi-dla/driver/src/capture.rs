@@ -61,6 +61,8 @@ const RELAY_BURSTS: u32 = u32::MAX / PACKETS as u32;
 const EDGES_AT_ONCE: usize = 16_384;
 /// Samples gathered before they go to the engine as bits (a word for 64 samples of a channel).
 const WORDS_AT_ONCE: usize = 16_384;
+/// Words of two samples of 16 lines that are taken apart at once.
+const PAIRS_AT_ONCE: usize = 256;
 /// The bytes written at once of a run of samples, over its end: so many that how many stores a
 /// busy signal's next run takes can be guessed, which costs less than the bytes do.
 const AT_A_STORE: usize = 32;
@@ -69,6 +71,8 @@ const AT_A_STORE: usize = 32;
 /// and storing it cost about this much less than an edge does. A quiet signal costs nothing per
 /// sample as edges.
 const LEVELS_PER_EDGE_AS_BITS: u64 = 32;
+/// So many times fewer edges are enough while samples of 16 or 32 channels are gathered already.
+const STAYS_AS_BITS: u64 = 16;
 /// How long a read waits before the stop signal is looked at again.
 const LOOK: Duration = Duration::from_millis(250);
 /// Once the samples come, a design sends a block at least every 1.3 ms: this long without one
@@ -229,10 +233,14 @@ pub struct Feeder {
     in_bytes: bool,
     /// The samples gathered as bytes, not yet sent, with room for a store after them.
     samples: Vec<u8>,
+    /// Busy blocks may go as bits, but a sample needs a whole word (16 and 32 channels).
+    in_words: bool,
+    /// The same as `samples`, a word each, for `in_words`.
+    words: Vec<u32>,
     held: usize,
     /// The capture's sample the first gathered one is, and the sample before it.
     held_at: Sample,
-    held_after: u8,
+    held_after: u32,
     scratch: Vec<u64>,
     /// Sample times before the capture's first that the stream holds and the capture does not
     /// keep: the design sends more from before a trigger than is kept.
@@ -313,6 +321,8 @@ impl Feeder {
             held_since: None,
             in_bytes,
             samples: Vec::new(),
+            in_words: !in_bytes,
+            words: Vec::new(),
             held: 0,
             held_at: 0,
             held_after: 0,
@@ -366,6 +376,7 @@ impl Feeder {
     #[must_use]
     pub fn edges_only(mut self) -> Self {
         self.in_bytes = false;
+        self.in_words = false;
         self
     }
 
@@ -449,8 +460,8 @@ impl Feeder {
     }
 
     /// The samples of a plain block that was taken, as they are in `words`. The samples of up to
-    /// 8 lines go into the byte buffer many at a time, and wider ones are compared with the one
-    /// before; no run is made of them. What the engine gets is what the block's runs would give.
+    /// 8 lines go into the byte buffer many at a time, and wider ones into the buffer of words; no
+    /// run is made of them. What the engine gets is what the block's runs would give.
     pub fn words(
         &mut self,
         width: Width,
@@ -470,6 +481,18 @@ impl Feeder {
         };
         match self.base.filter(|_| self.begun && whole).and_then(kept) {
             Some(at) if self.in_bytes => self.plain_bytes(width, at, words, sink),
+            Some(at) if self.in_words && width == Width::W32 => self.gather_words(at, words, sink),
+            Some(mut at) if self.in_words && width == Width::W16 => {
+                for part in words.chunks(PAIRS_AT_ONCE) {
+                    let mut samples = [0; 2 * PAIRS_AT_ONCE];
+                    for (pair, word) in samples.as_chunks_mut::<2>().0.iter_mut().zip(part) {
+                        *pair = [word & 0xFFFF, word >> 16];
+                    }
+                    self.gather_words(at, &samples[..2 * part.len()], sink)?;
+                    at += 2 * part.len() as u64;
+                }
+                Ok(())
+            }
             Some(at) if matches!(width, Width::W16 | Width::W32) => self.plain_edges(width, at, words, sink),
             // the capture's start or its end is near, or not known: a run at a time
             _ => {
@@ -521,7 +544,7 @@ impl Feeder {
             words = rest;
             if self.held == 0 {
                 self.held_at = at;
-                self.held_after = (self.last & self.enabled) as u8;
+                self.held_after = self.last & self.enabled;
             }
             let count = now.len() * in_word;
             bytes_of(now, lines, self.enabled as u8, &mut self.samples[self.held..self.held + count]);
@@ -529,6 +552,83 @@ impl Feeder {
             at += count as u64;
             self.last = now[now.len() - 1] >> (32 - lines);
             self.end = at;
+        }
+        Ok(())
+    }
+
+    /// Samples of up to 32 lines from the capture's sample `at` on, all of which it keeps, into the
+    /// buffer of words.
+    fn gather_words(
+        &mut self,
+        mut at: Sample,
+        mut samples: &[u32],
+        sink: &mut dyn BlockSink,
+    ) -> Result<(), DeviceError> {
+        self.before_words(at, sink)?;
+        while !samples.is_empty() {
+            self.room_for_words(at, sink)?;
+            let (now, rest) = samples.split_at(samples.len().min(WORDS_AT_ONCE - self.held));
+            self.words[self.held..self.held + now.len()].copy_from_slice(now);
+            self.held += now.len();
+            at += now.len() as u64;
+            self.last = now[now.len() - 1];
+            self.end = at;
+            samples = rest;
+        }
+        Ok(())
+    }
+
+    /// The runs of a busy block (a value and its count less one) from the capture's sample `at` on
+    /// into the buffer of words, as far as the capture goes.
+    fn gather_runs(
+        &mut self,
+        mut at: Sample,
+        runs: &[(u32, u32)],
+        sink: &mut dyn BlockSink,
+    ) -> Result<(), DeviceError> {
+        self.before_words(at, sink)?;
+        for &(value, less_one) in runs {
+            let mut left = (u64::from(less_one) + 1).min(self.wanted.saturating_sub(at));
+            while left > 0 {
+                self.room_for_words(at, sink)?;
+                // no more than the buffer holds
+                let now = usize::try_from(left).unwrap_or(usize::MAX).min(WORDS_AT_ONCE - self.held);
+                self.words[self.held..self.held + now].fill(value);
+                self.held += now;
+                at += now as u64;
+                left -= now as u64;
+                self.last = value;
+            }
+        }
+        // (a block after a gap can begin behind the capture's end)
+        self.end = at.min(self.wanted);
+        Ok(())
+    }
+
+    /// Makes the buffer of words ready for samples from the capture's sample `at` on.
+    fn before_words(&mut self, at: Sample, sink: &mut dyn BlockSink) -> Result<(), DeviceError> {
+        // what was gathered as edges goes first: a channel's bits must follow its edges
+        if self.gathered > 0 {
+            self.send(sink)?;
+        }
+        if self.words.is_empty() {
+            self.words = vec![0; WORDS_AT_ONCE];
+        }
+        // the samples must follow the ones held (a gap in the stream ends them)
+        if self.held > 0 && at != self.held_at + self.held as u64 {
+            self.send_samples(sink)?;
+        }
+        Ok(())
+    }
+
+    /// Room for a sample at least in the buffer of words, the next of which is the capture's `at`.
+    fn room_for_words(&mut self, at: Sample, sink: &mut dyn BlockSink) -> Result<(), DeviceError> {
+        if self.held == WORDS_AT_ONCE {
+            self.send_samples(sink)?;
+        }
+        if self.held == 0 {
+            self.held_at = at;
+            self.held_after = self.last & self.enabled;
         }
         Ok(())
     }
@@ -679,6 +779,10 @@ impl Feeder {
             rest = tail;
         }
         let Some(base) = self.base else { return Ok(()) };
+        // once samples are gathered as words, a block that is only somewhat quieter joins them: going
+        // back and forth from block to block would cost many small deliveries
+        let levels_per_edge =
+            LEVELS_PER_EDGE_AS_BITS * if self.in_words && self.held > 0 { STAYS_AS_BITS } else { 1 };
         let busy = || {
             let (mut samples, mut edges, mut last) = (0, 0, self.last);
             for &(value, less_one) in rest {
@@ -686,8 +790,11 @@ impl Feeder {
                 edges += u64::from(((value ^ last) & self.enabled).count_ones());
                 last = value;
             }
-            samples * u64::from(self.enabled.count_ones()) < LEVELS_PER_EDGE_AS_BITS * edges
+            samples * u64::from(self.enabled.count_ones()) < levels_per_edge * edges
         };
+        if self.in_words && busy() {
+            return self.gather_runs(index.saturating_sub(base), rest, sink);
+        }
         if !folded && !(self.in_bytes && busy()) {
             // as `place` does it for each run
             self.send_samples(sink)?;
@@ -718,7 +825,7 @@ impl Feeder {
         }
         if self.held == 0 {
             self.held_at = at;
-            self.held_after = (self.last & self.enabled) as u8;
+            self.held_after = self.last & self.enabled;
         }
         let (enabled, wanted) = (u64::from(self.enabled), self.wanted);
         let (mut put, mut last) = (self.held, self.last);
@@ -765,7 +872,7 @@ impl Feeder {
                 }
                 if self.held == 0 {
                     self.held_at = at;
-                    self.held_after = (after & self.enabled) as u8;
+                    self.held_after = after & self.enabled;
                 }
                 continue;
             }
@@ -813,7 +920,7 @@ impl Feeder {
         while left > 0 {
             if self.held == 0 {
                 self.held_at = at;
-                self.held_after = previous;
+                self.held_after = previous.into();
             }
             // `room` is below WORDS_AT_ONCE, a count of this block's samples is not
             let room = (WORDS_AT_ONCE - self.held) as u64;
@@ -840,34 +947,40 @@ impl Feeder {
         Ok(())
     }
 
-    /// Hands the samples kept as bytes to the engine: the bits of each channel that changes in
+    /// Hands the samples kept as bytes or words to the engine: the bits of each channel that changes in
     /// them (the others stand still), and then that every channel is known to their end.
     fn send_samples(&mut self, sink: &mut dyn BlockSink) -> Result<(), DeviceError> {
         let n = self.held;
         if n == 0 {
             return Ok(());
         }
-        let data = &self.samples[..n];
-        let mut changed = data[0] ^ self.held_after;
-        for pair in data.windows(2) {
-            changed |= pair[0] ^ pair[1];
-        }
-        let mut changed = u32::from(changed) & self.enabled;
+        let changed = if self.in_words {
+            changes_in(&self.words[..n]) | self.words[0] ^ self.held_after
+        } else {
+            u32::from(changes_in(&self.samples[..n])) | u32::from(self.samples[0]) ^ self.held_after
+        };
+        let mut changed = changed & self.enabled;
         let start = self.held_at;
         // up to where the samples begin, the levels are held
         if start > self.sent_end {
             sink.block(Block::Advance { end: start })?;
         }
+        // the bits of the 32 lines, one line after the other
+        let stride = n.div_ceil(64);
+        if self.in_words && changed != 0 {
+            planes_of(&self.words[..n], &mut self.scratch);
+        }
         while changed != 0 {
             let line = changed.trailing_zeros();
+            let slot = self.slot_of[line as usize];
             changed &= changed - 1;
-            bits_of(data, line, &mut self.scratch);
-            sink.block(Block::Bits {
-                slot: self.slot_of[line as usize],
-                start,
-                words: &self.scratch,
-                count: n as u64,
-            })?;
+            let words = if self.in_words {
+                &self.scratch[line as usize * stride..][..stride]
+            } else {
+                bits_of(&self.samples[..n], line, &mut self.scratch);
+                &self.scratch[..]
+            };
+            sink.block(Block::Bits { slot, start, words, count: n as u64 })?;
         }
         let end = start + n as u64;
         sink.block(Block::Advance { end })?;
@@ -1124,6 +1237,42 @@ fn eights_of<const LINES: u32, const EIGHTS: usize>(words: &[u32], keep: u64, by
             let two = (four | four << (16 - 2 * LINES)) & (((1 << (2 * LINES)) - 1) * 0x0001_0001_0001_0001);
             let one = (two | two << (8 - LINES)) & (((1 << LINES) - 1) * 0x0101_0101_0101_0101);
             *eight = (one & keep).to_le_bytes();
+        }
+    }
+}
+
+/// The bits that are not the same in all of `samples`.
+fn changes_in<T: Copy + Default + std::ops::BitXor<Output = T> + std::ops::BitOr<Output = T>>(
+    samples: &[T],
+) -> T {
+    samples.windows(2).fold(T::default(), |all, pair| all | (pair[0] ^ pair[1]))
+}
+
+/// The bits of each of the 32 lines in `samples`, as [`bits_of`] has them of one: line k begins at
+/// word k * `samples.len().div_ceil(64)` of `planes`.
+fn planes_of(samples: &[u32], planes: &mut Vec<u64>) {
+    let stride = samples.len().div_ceil(64);
+    planes.clear();
+    planes.resize(32 * stride, 0);
+    for (at, part) in samples.chunks(32).enumerate() {
+        let mut square = [0u32; 32];
+        square[..part.len()].copy_from_slice(part);
+        // 32 samples of 32 lines turned about their diagonal: halves of a side of 32 change
+        // places, then those of 16, down to 1
+        let (mut side, mut mask) = (16, 0x0000_FFFFu32);
+        while side != 0 {
+            let mut k = 0;
+            while k < 32 {
+                let swap = ((square[k] >> side) ^ square[k + side]) & mask;
+                square[k] ^= swap << side;
+                square[k + side] ^= swap;
+                k = (k + side + 1) & !side;
+            }
+            side >>= 1;
+            mask ^= mask << side;
+        }
+        for (line, bits) in square.into_iter().enumerate() {
+            planes[line * stride + at / 2] |= u64::from(bits) << (32 * (at % 2));
         }
     }
 }

@@ -14,7 +14,7 @@ use crate::format::{self, char_of, hex, hex2};
 use crate::num;
 use crate::pieces::Pieces;
 use crate::protocol::{Protocol, ProtocolInfo, symptoms};
-use crate::stack::{Layer, Recognised, StackSetup, StackedDecoder, decoder, read_all};
+use crate::stack::{Layer, Recognised, StackSetup, StackedDecoder, decoder, look};
 use crate::stream::{NewFrame, Out};
 use crate::types::*;
 
@@ -672,13 +672,13 @@ impl Protocol for SpiFlashProtocol {
         decoder(layer(setup)?, snapshot)
     }
     fn recognise(&self, setup: &StackSetup, below: &DecodeResult) -> Option<Recognised> {
-        let l = match layer(setup) {
-            Ok(l) => read_all(l, below),
+        let (l, seen) = match layer(setup) {
+            Ok(l) => look(l, below),
             Err(why) => return Some(Recognised::not(why)),
         };
         let good = l.commands - l.unknown - l.cut;
         let transfers = format!("{} transfer{}", format::int(l.commands as f64), format::s(l.commands));
-        Some(match l.commands {
+        let says = match l.commands {
             0 => Recognised::not("The SPI decoder has no byte on MOSI, so there is no command to look at."),
             1 => Recognised::not(
                 "There is only one transfer, which is too little to tell a flash from another SPI chip.",
@@ -698,7 +698,8 @@ impl Protocol for SpiFlashProtocol {
                 "Only {} of {transfers} start with a flash command and have the bytes that command needs. If the chip is a flash, the SPI mode or bit order is wrong.",
                 format::int(good as f64)
             )),
-        })
+        };
+        Some(says.and(&seen))
     }
 }
 

@@ -1,7 +1,7 @@
 // When a decoder's stacked options are asked for again, and which of them are offered unasked.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { stacksKey, suggested } from '../src/renderer/src/stackoptions.ts';
+import { CAPTURING_MS, SETTLE_MS, askIn, stacksKey, stacksSet, suggested } from '../src/renderer/src/stackoptions.ts';
 
 const dec = (id, extra = {}, config = {}) => ({ id, frames: 80, packets: 4, ...extra, config: { protocol: 'i2c', roles: { scl: 1, sda: 2 }, settings: {}, ...config } });
 const option = (protocol, found, decoder = null) => ({ protocol, name: protocol, found, because: '', settings: {}, decoder });
@@ -30,4 +30,22 @@ test('only what was found and is not there yet is offered without being asked', 
     ['a'],
   );
   assert.deepEqual(suggested(undefined), []);
+});
+
+test('while a capture runs the engine is asked seldom, and at once for a new or changed decoder', () => {
+  const set = stacksSet(dec('i2c-1'));
+  const known = { key: 'a', set, at: 10_000, stacks: [] };
+  // nothing changed: the answer holds
+  for (const capturing of [false, true]) assert.equal(askIn(known, 'a', set, capturing, 90_000), null);
+  // a finished capture: as soon as the decode rests
+  assert.equal(askIn(undefined, 'a', set, false, 10_000), SETTLE_MS);
+  assert.equal(askIn(known, 'b', set, false, 10_001), SETTLE_MS);
+  // a running one: its decoders go on all the time, so it waits for the clock and not for a rest
+  assert.equal(askIn(known, 'b', set, true, 10_000), CAPTURING_MS);
+  assert.equal(askIn(known, 'c', set, true, 12_000), CAPTURING_MS - 2_000);
+  assert.equal(askIn(known, 'd', set, true, 10_000 + CAPTURING_MS), 0);
+  assert.equal(askIn(known, 'd', set, true, 99_000), 0);
+  // the person does not wait for what they changed themselves
+  assert.equal(askIn(undefined, 'a', set, true, 10_001), 0);
+  assert.equal(askIn(known, 'b', stacksSet(dec('i2c-1', {}, { settings: { addressBits: 10 } })), true, 10_001), 0);
 });

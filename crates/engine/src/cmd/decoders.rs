@@ -9,6 +9,7 @@ use logica_core::Sample;
 use logica_core::capture::CaptureState;
 use logica_protocols::analyse::{Decoding, Halt, LiveDecode, decoding_protocol};
 use logica_protocols::format::as_text;
+use logica_protocols::pieces::Pieces;
 use logica_protocols::protocol::Symptom;
 use logica_protocols::types::{
     DataFormat, DecodeResult, Frame, FrameKind, Packet, ProblemCode, Roles, SettingSpec, Settings,
@@ -719,6 +720,13 @@ fn paged<'a, T>(
     page
 }
 
+/// Whether every one of `items` lies in `from..to`, as `span` has them, without looking at each:
+/// they are in the order they began, so only the first and the last can lie outside.
+fn all_within<T>(items: &Pieces<T>, span: impl Fn(&T) -> (Sample, Sample), from: Sample, to: Sample) -> bool {
+    items.iter().take_while(|t| span(t).0 <= from).all(|t| span(t).1 > from)
+        && items.last().is_none_or(|t| span(t).0 < to)
+}
+
 pub(crate) fn frames(e: &mut Engine, _: &Ctx, i: DecoderFramesIn) -> Result<Done, CommandError> {
     find(e, &i.capture, &i.decoder)?;
     let c = e.capture(&i.capture)?;
@@ -730,6 +738,7 @@ pub(crate) fn frames(e: &mut Engine, _: &Ctx, i: DecoderFramesIn) -> Result<Done
     let has = |s: &str| text.as_ref().is_none_or(|t| super::contains_lower(s, t));
     let limit = i.limit.unwrap_or(100).clamp(1, 1000);
     let start = i.cursor.unwrap_or(0);
+    let whole = i.from.is_none() && i.to.is_none() && text.is_none() && !i.problems;
     let frame_ok = |f: &Frame| {
         f.end > from
             && f.start < to
@@ -745,20 +754,35 @@ pub(crate) fn frames(e: &mut Engine, _: &Ctx, i: DecoderFramesIn) -> Result<Done
         explanation: None,
     };
     if i.packets {
-        let with_problems: std::collections::BTreeSet<u64> =
-            r.frames.iter().filter(|f| !f.problems.is_empty()).map(|f| f.packet).collect();
+        let with_problems: std::collections::BTreeSet<u64> = if i.problems {
+            r.frames.iter().filter(|f| !f.problems.is_empty()).map(|f| f.packet).collect()
+        } else {
+            Default::default()
+        };
         let matching = r.packets.iter().filter(|p| {
             p.end > from
                 && p.start < to
                 && (!i.problems || with_problems.contains(&p.index))
                 && (has(&p.title) || has(&packet_text(p)))
         });
-        let page = paged(matching, start, limit, &mut o.total);
+        // the window asks this again and again while a capture runs: a page takes as long as a page
+        let page = if whole && all_within(&r.packets, |p| (p.start, p.end), from, to) {
+            o.total = r.packets.len();
+            r.packets.iter_from(start).take(limit).collect()
+        } else {
+            paged(matching, start, limit, &mut o.total)
+        };
         o.packets =
             page.into_iter().map(|p| PacketItem { packet: p.clone(), text: packet_text(p) }).collect();
     } else {
         let matching = r.frames.iter().filter(|f| frame_ok(f));
-        o.frames = paged(matching, start, limit, &mut o.total).into_iter().cloned().collect();
+        let page = if whole && i.kind.is_none() && all_within(&r.frames, |f| (f.start, f.end), from, to) {
+            o.total = r.frames.len();
+            r.frames.iter_from(start).take(limit).collect()
+        } else {
+            paged(matching, start, limit, &mut o.total)
+        };
+        o.frames = page.into_iter().cloned().collect();
     }
     // a cursor far past the end (u64::MAX) must not overflow
     if start.saturating_add(limit) < o.total {

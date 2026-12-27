@@ -78,6 +78,13 @@ impl<T> Pieces<T> {
         self.pieces.back()?.back()
     }
 
+    /// The index of the first item `before` is false for; the items it is true for come first.
+    pub fn partition_point(&self, mut before: impl FnMut(&T) -> bool) -> usize {
+        let whole = self.pieces.partition_point(|p| p.back().is_some_and(&mut before));
+        let skipped: usize = self.pieces.range(..whole).map(VecDeque::len).sum();
+        skipped + self.pieces.get(whole).map_or(0, |p| p.partition_point(before))
+    }
+
     /// The piece that holds `index`, and where in it.
     fn find(&self, index: usize) -> (usize, usize) {
         let mut at = index;
@@ -256,6 +263,21 @@ mod tests {
         assert_eq!(p.bytes(), n * (size_of::<String>() + 16));
         let none = numbers(0);
         assert_eq!((none.len(), none.bytes(), none.first(), none.iter_from(3).next()), (0, 0, None, None));
+    }
+
+    #[test]
+    fn the_first_item_that_is_not_before_is_found_across_pieces() {
+        for n in [0, 1, PIECE, 2 * PIECE + 5] {
+            let p = numbers(n);
+            for at in [0, 1, PIECE - 1, PIECE, PIECE + 1, 2 * PIECE + 4, 3 * PIECE] {
+                let found = p.partition_point(|x| x.parse::<usize>().unwrap() < at);
+                assert_eq!(found, at.min(n), "{at} of {n}");
+            }
+        }
+        // pieces of a ring capture are not all full
+        let mut p = numbers(2 * PIECE + 5);
+        p.retain_from(0, |x| x.parse::<usize>().unwrap() >= 100);
+        assert_eq!(p.partition_point(|x| x.parse::<usize>().unwrap() < PIECE + 3), PIECE + 3 - 100);
     }
 
     #[test]
