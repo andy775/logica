@@ -9,6 +9,10 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Changed
 
+- **An analyser whose FPGA design is newer than this version of Logica says so,** and asks for an
+  update of Logica. Before, it asked for a firmware update, which would not have helped. No such
+  design is released yet. Tested with a pretend analyser; not run on a device. (#401)
+
 - **A live capture with Logica's firmware on the DLA uses less of the computer's processor.** Taking in
   a busy signal, with the USB reads and without storing it, needs 34 to 47 % less processor time. Measured on a
   DLA-32 Plus with one MacBook (M5). (#381)
@@ -44,6 +48,17 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   channels)" instead of "(fewer channels)". (#304)
 
 ### Fixed
+
+- **The window's minimap no longer costs samples of a fast capture.** While a capture ran, the
+  minimap's overview read back more of it from the disk the longer it was, the window asked again before it
+  had its answer, and Logica took in nothing meanwhile: with 8 busy
+  channels at 250 MS/s a DLA dropped 19 to 38 % of 20 s. The overview now takes a few milliseconds at any length, only one is asked for at a time, and a window that
+  is minimised or hidden asks for none.
+  Its columns, and those of `waveform.get`, can begin a little before the range asked for; `from` in the answer says where. (#398)
+
+- **Listing the devices no longer costs samples of a running capture.** It took a second with a DLA
+  connected. While a capture runs, Logica lists the devices it knows, and looks for new ones again when
+  the capture has ended. (#398)
 
 - **A screen reader now hears how many agent actions the Activity button counts.** The number was
   shown on the button but was not part of its name. (#391)

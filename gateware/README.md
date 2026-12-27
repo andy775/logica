@@ -118,6 +118,38 @@ not the app's (ADR 0022); no release of that package exists yet.
 - What the vendor's design does, as seen from outside (rates, memory, trigger, data layout), is in
   [devices/fnirsi-dla/docs/PROTOCOL.md](../devices/fnirsi-dla/docs/PROTOCOL.md).
 
+## The build for a release
+
+`release.json` says which design a release carries and what its build must be like. Nothing else
+names it: another design, build script, seed or interface number is a change to this file, in a
+reviewed pull request. `node scripts/gateware-build.mjs --commit <commit> --out <folder>` has the
+maintainer's build server build that commit, and keeps the bitstream only when all of this holds:
+
+| Entry | What the script checks |
+|---|---|
+| `project`, `git_url`, `script` | They were built, from the commit asked for, with exit code 0 |
+| `suite` | Pango Design Suite's version was asked for and used, not taken from a default |
+| `seeds` | How many placements were tried; the server takes a number of seeds, not a chosen one |
+| `top`, `clocks` | The timing report is of this design and has exactly these clocks, each with its period in ns. No slack is negative, within a clock, between two or on a path |
+| `usage_percent` | The most a design may use of a resource (70 % of the LUTs, #241) |
+| `criticals` | No errors, and no critical message with another code or text, or more often than here |
+| `bitstream` | There is one such file with this length, and it arrives with the SHA-256 the server lists |
+| `interface` | Not checked here, because the server cannot know it: it goes into `design.json` for the package, whose writer refuses a number other than the firmware's |
+
+**What the server does not say counts as a failure.** The clocks and critical messages are those of
+build 254 of the release design (2026-12-26). Of `Place-2028` and `Route-2036`, two each, only one
+text was at hand; if the other differs, the first real run stops and names it, and it is to be
+looked at before it is added.
+
+The folder gets the bitstream, which is never committed, and `design.json`: the commit, the
+settings, the build's number, slack and usage, and the SHA-256 of the bitstream and of every file
+that went into it. A bitstream that is already there is never replaced: a repeated run of the same
+commit compares the two and fails when they differ. The sources are read from the build script, so
+the script has to name each one in a line of its own; anything it cannot follow stops it.
+
+How a release uses it, and what has to be set up, is in
+[RELEASING.md](../RELEASING.md#the-dlas-fpga-design).
+
 ## What the finished design must do
 
 Decided by the maintainer on 2026-12-14, for the gateware and the MCU firmware together: they

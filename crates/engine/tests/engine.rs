@@ -742,7 +742,8 @@ fn waveform_gives_edges_zoomed_in_and_buckets_zoomed_out() {
         "waveform.get",
         json!({ "capture": c, "from": 0, "to": 10_000_008, "buckets": 50, "channels": [5] }),
     );
-    assert_eq!(w["bucket"], 200_001);
+    // 200,001 samples a column, lengthened to line up with the fine level of detail
+    assert_eq!(w["bucket"], 200_192);
     let t = &w["traces"][0];
     assert!(t["edges"].is_null());
     let counts = t["counts"].as_array().unwrap();

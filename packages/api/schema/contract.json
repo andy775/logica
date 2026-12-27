@@ -6516,6 +6516,7 @@
           "type": "array"
         },
         "from": {
+          "description": "Where the first bucket begins: at the `from` asked for, or a little before it (less than a\nquarter of a bucket) where buckets are wide.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -7056,7 +7057,7 @@
         "$ref": "#/$defs/DeviceListOut"
       },
       "safety": "read",
-      "summary": "Connected and available devices with capabilities, lease holders and setup hints.",
+      "summary": "Connected and available devices with capabilities, lease holders and setup hints. New devices are looked for when no capture runs.",
       "undo": {
         "kind": "query"
       }

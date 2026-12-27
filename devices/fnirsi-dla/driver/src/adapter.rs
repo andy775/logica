@@ -113,7 +113,14 @@ fn listed_with_its_design<L: Link>(
         && let Ok(Some(Ok(report))) = firmware.design_report()
     {
         too_new = report.too_new();
-        description.design = Some(ours_wire::DesignState::Answered);
+        // a number from before the firmware's is the firmware's word: the two go together
+        if report
+            .features
+            .interface
+            .is_none_or(|interface| interface >= logica_fnirsi_dla_protocol::design::INTERFACE)
+        {
+            description.design = Some(ours_wire::DesignState::Answered);
+        }
     }
     let mut info = our_firmware_listing(&description, serial, port, link_speed);
     if too_new.is_some() {
@@ -559,6 +566,10 @@ mod tests {
         let (_, now) = lists_a_design_of(INTERFACE_CHANGES + 1);
         assert!(now.waiting.unwrap().contains("Update Logica"));
         assert_eq!((now.channels, now.needs_firmware), (0, false));
+        // one from before the firmware
+        let (_, now) = lists_a_design_of(INTERFACE - 1);
+        assert!(now.waiting.unwrap().contains("updated together"));
+        assert!(now.needs_firmware);
     }
 
     fn described(link: u8) -> ours_wire::Description {
