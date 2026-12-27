@@ -204,8 +204,8 @@ a run), and every 16,384 samples hands the engine the bits of each channel that 
 them, 64 samples to a word (`Block::Bits`, which the store already took, through
 `push_bits`: a popcount for the edges of a word, a copy for raw bits). A channel that stands
 still costs nothing; every channel is told the end with one `Advance`. Blocks of longer runs
-(a quiet signal) stay edges, as does any capture with an input above the eighth (16 and 32
-channels), whose samples do not fit a byte. The captured data is the same sample for sample:
+(a quiet signal) stay edges, as did any capture with an input above the eighth (16 and 32
+channels), whose samples do not fit a byte, until December 27 (below). The captured data is the same sample for sample:
 the tests compare it with the edge path for every set of lines, runs of every length, lost and
 damaged blocks, lengths that end inside a run and the buffer, and through the capture store
 across its chunk boundary.
@@ -228,6 +228,31 @@ limits now are the feeding thread (the run expansion, then the bits' transpositi
 The first target of #208 (4 channels at 1 GS/s, 500 MS/s on 8) is met on the host's side with
 a margin of 1.5 and 1.8 on busy signals, 1.3 and 1.6 on the packed pattern; the USB reads are
 still not in these numbers.
+
+### Busy blocks of 16 and 32 channels as bits (December 2026)
+
+Since 2026-12-27 (#396) busy blocks of 16 and 32 channels go to the engine as bits too, gathered as words of 32
+lines. The reason is the store: a second of 32 channels at 50 MS/s with 24 million random steps (384
+million edges) took it 1.02 s as edges and 0.15 s as bits, and the driver 0.36 and 0.05 s before that (the
+store alone in memory, generated data). It could not keep up with edges, so the analyser's memory filled and samples
+were dropped. The file is the same size either way, as the store chooses for each chunk how to keep it.
+
+A block goes as bits from an edge in fewer than 32 levels on, as with 8 channels. Once samples are
+gathered, 16 times fewer edges are enough: `pattern32` sits at the limit, and changing over from block to
+block cost it a third of its rate.
+
+Whole engine, 2 s, three rounds before and after in turn, median (least to most) in MS/s, other
+builds running beside it (load 8 to 14). `worst` is a new random value at every sample:
+
+| Signal | Before | After |
+|---|---|---|
+| `worst`, 32 channels | 10 (5 to 11) | 142 (109 to 190) |
+| `pattern32` | 269 (222 to 270) | 364 (316 to 521) |
+| `plain32` | 336 (256 to 398) | 342 (183 to 372) |
+| `pattern16` | 280 (171 to 305) | 381 (366 to 534) |
+| `plain16` | 337 (145 to 399) | 291 (200 to 458) |
+
+Not measured on the analyser yet.
 
 ### Folded 1 and 2 channels at 1 GS/s (December 2026)
 
