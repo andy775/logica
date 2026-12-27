@@ -317,7 +317,8 @@ corner; one run for each width, asked for 100 MHz):
   at once; the two are separate pieces, each with its reference.
 - `word_packer` begins a block at a trigger's word (`in_cut`). A block that begins in the middle of a
   word is not provided for, and there is no skip: the fast design moves the samples instead.
-- `changes_packer` has not run on a device.
+- `changes_packer` has run on a device only inside the [fast design](../fast/README.md) ("On the bench:
+  changes, and changes when needed").
 - A run of 8 channels longer than a token holds (2^24 samples) is not in the check: it would
   take the simulator too long. The same logic is checked with 16 channels.
 - No inputs and no memory. It runs on an FPGA inside the [stream design](../stream/README.md),

@@ -481,8 +481,7 @@ and are the bench's reference for the builds of the next section, which are the 
 2026-12-26, #250) choose for each block: plain while the link to the computer keeps up, because the
 computer reads a plain block with least work, and changes once it does not
 ([ADR 0021](../../docs/adr/0021-blocks-of-changes.md), "Changes when needed", has the reasons and
-the model's figures). This is the design to be released, once the bench has run it and settled its
-levels. Three parameters of the top say when:
+the model's figures). This is the design to be released. Three parameters of the top say when:
 
 | Parameter | Value | Meaning |
 |---|---|---|
@@ -502,7 +501,8 @@ levels. Three parameters of the top say when:
   each: bits 27:14 of its word 1, above the threshold's, each field 0 for what was built. 17:14 is
   `PLAIN_FROM` / 128, where 15 sends changes always, as the builds of the section before do; 22:18 and
   27:23 are the two logarithms. `dla_flow` and `dla_accept` set them (`--plain-from`, `--pressed-mib`,
-  `--eased-mib`); Logica never does. `dla_fw` does not either.
+  `--eased-mib`). Logica names only the first, 1,920, and only above 250 MB/s of samples ("On the bench"
+  below); `dla_fw` names none.
 - **What a capture did can be seen afterwards**, without anything new in the stream: every block says its
   kind, so the driver counts the plain ones and the changes and how often they took turns, and the
   memory's high-water mark is on the data lines between frames as before ("With the memory" above).
@@ -511,8 +511,53 @@ levels. Three parameters of the top say when:
 
 ### On the bench: changes, and changes when needed
 
-Nothing of these builds has run on a device. With programs built from these sources (`usb3 leave`
-first if the firmware is on USB 3):
+On 2026-12-27 the bench ran `fast_needed_top`, `fast_needed_pattern_top` and `fast_changes_top` (builds
+320 to 322) and today's `fast_release_top` (`e960c839...`) beside them, on a DLA-32 Plus with the test
+board and one MacBook (M5). Each was loaded, not installed.
+
+- **Every sample was right with the pattern**: 19.4 million blocks at the release's rates, also over
+  pauses of the program, through the turns between plain and changes, and with captures that ended on
+  the way.
+- **At the release's top rates every edge was right and the analyser dropped nothing** in `dla_accept`
+  and `dla_flow`, on 1 to 32 channels, with the levels as built and others. Beside ten busy loops, 168
+  captures at 8 channels dropped nothing either, with any of the three designs.
+- **What the memory held at most** is within 7 MiB of what the length of a pause gives.
+- **Every kind of signal took the kind of block the rule says.** The test board's `loop` at 24 million
+  steps a second, in MB/s over USB:
+
+| Channels, rate | `fast_release_top` | `fast_changes_top` | `fast_needed_top` |
+|---|---|---|---|
+| 1, 1 GS/s | 85 | 18 | 18 |
+| 2, 1 GS/s | 255 | 32 | 32 |
+| 4, 500 MS/s | 247 | 55 | 55 |
+| 8, 250 MS/s | 256 | 97 | 97 |
+| 16, 125 MS/s | 218 | 146 | 256 |
+| 32, 50 MS/s | 205 | 204 | 205 |
+
+- **The levels stay as they are built for these rates.** Going over to changes sooner saved no drop, as
+  there was none, and cost processor time: random levels at 40 million steps a second on 8 channels
+  took 4.7 s of it for 8 s of signal as built, and 8.5 s with `--plain-from 1920` or 1536.
+- **At twice the release's rates** (4 channels at 1 GS/s to 32 at 125 MS/s, which Logica does not offer,
+  #372) plain blocks come faster than the design hands them on: with the levels as built a busy signal
+  dropped samples on 8 and 32 channels, on 8 while the memory was nearly empty. With `--plain-from 1920`
+  nothing was dropped, 60 s on 4, 8 and 16 channels and 10 s on 32, also beside ten busy loops.
+  `fast_release_top` drops there on 4, 8 and 32 channels. So the driver now sends 1,920 itself above 250 MB/s of
+  samples; the image is the one that was tested. That the driver does it has been tested without the
+  analyser only.
+- **An older Logica** refuses the design when the analyser is opened, but says that it does not fit
+  the firmware. Later ones say to update Logica (#401).
+
+**When the computer is the slow part.** In 2 of 7 captures of 16 channels with the levels 128, 1 and
+1 MiB, the memory was full at the end: `dla_accept`, which judges every edge, took 12 s for 8 s of
+signal. The design samples on until it is stopped, so the memory filled after the last sample that was
+asked for, and nothing was missing. A model of the memory shows why it does not recover: a computer that takes
+plain blocks as fast as they come but changes more slowly than the signal goes on falling behind once
+the design has gone over to them. With the built levels that takes a pause of more than 0.1 to 0.2 s first,
+where 1 MiB takes one of 4 ms. The lower level does not matter for it, as the memory never empties that
+far; a higher upper level bridges longer pauses.
+
+To run it again, with programs built from these sources (`usb3 leave` first if the firmware is on
+USB 3):
 
 ```text
 dla_fw load fast_needed_pattern_top.bin
@@ -530,22 +575,12 @@ dla_accept loop 24000000 1 --rate 250000000 --channels 8 --seconds 60 --plain-fr
 
 `dla_accept` needs the test board and its wiring
 ([bench/acceptance.md](../../devices/fnirsi-dla/bench/acceptance.md)). `dla_trigger`, `dla_flow`,
-`dla_accept` and Logica itself read tag 15, so they need no word for it. What to find out:
+`dla_accept` and Logica itself read tag 15, so they need no word for it. For the way to changes and
+back, hold the program for about 0.3 s while it reads (`kill -STOP`, then `kill -CONT`); the last line's
+levels make the design go over and back often. What is still to be tested:
 
-- **Every sample right with the pattern**, also over the way from plain to changes and back. For that,
-  hold the program for about 0.3 s while it reads (`kill -STOP`, then `kill -CONT`): at 250 MB/s the
-  memory fills past 32 MiB and empties again. The count of blocks of each kind must show it.
-- **Many turns**: the last line's levels make the design go over and back often, and `dla_accept`
-  checks every edge.
-- **The levels**, without a new build, 1 to 32 channels at the release's top rates, `loop` at 8 and at 24
-  million steps a second, on an idle and on a loaded computer: drops, the processor's time, the bytes that
-  came, the turns and the most the memory held. Plain blocks at 250 MB/s leave a loaded computer little
-  room, which the model does not show. Try there changes much sooner: `--pressed-mib 1 --eased-mib 1`,
-  `--pressed-mib 4 --eased-mib 1`, and `--plain-from 1536` or `1792`, which sends plain only what would
-  hardly shrink; `--plain-from 1920` is always changes.
-- **Against the reference**: `--plain-from 1920` must do as `fast_changes_top`.
-- **An older Logica** and the list: it must say that the design does not fit the firmware, and today's
-  release design must work with these programs as before.
+- **A long run**, an hour or more at the release's top rates.
+- **The app's window** with this design, idle and while it draws a busy capture.
 
 ### The trigger
 

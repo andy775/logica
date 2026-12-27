@@ -2,9 +2,9 @@
 
 Status: accepted (2026-12-26, issue #250). The maintainer decided that blocks of changes may be used in a
 design that is released, and that the design for that is the one which sends them only when needed
-(below). The reference encoder, the reader and that design exist, simulated and built, and one that
-always sends changes, as the bench's reference. None has run on a device yet; the release waits
-for the bench test, which also settles the levels.
+(below). The bench ran it on 2026-12-27, beside one that always sends changes, as the reference: every
+sample and edge right and nothing dropped at the release's rates. The release waits for a long run
+and for a test with the app's window.
 
 ## Context
 
@@ -68,11 +68,14 @@ changes when it does not.
   the 2,000 a payload has, so when changes would save less than about half; else from 1,920, as before.
 - **Without the memory, and until it is calibrated, the link never counts as keeping up.** The 8 KB
   before the memory fill in 32 us at 250 MB/s, too soon to turn back.
-- **The three levels are open until the bench has run.** They are parameters of the build, and a bench
-  program can name others for one capture in the start's word 1 (bits 27:14; the design says in
-  its report that it takes them). Logica itself names none, so every capture outside the bench goes by
-  the levels that were built and tested. The memory's levels are powers of two, which costs the chip
-  next to nothing.
+- **The three levels are settled for the release's rates** (2026-12-27): on the bench, going over sooner saved
+  no drop and cost up to 1.8 times the processor time. They are parameters of the build, and a start can name
+  others for its capture in word 1 (bits 27:14; the design says in its report that it takes them), as
+  the bench does. The memory's levels are powers of two, which costs the chip next to nothing.
+- **Above 250 MB/s of samples Logica names 1,920, so changes always.** These are the doubled rates, which it
+  does not offer yet (#372). Plain blocks come faster there than the design hands them on, so captures
+  dropped samples while the memory was nearly empty; with 1,920 none did. The rate decides in the
+  driver and not in the design, so the image stays the one that was tested.
 - A build that always sends changes where they save something stays beside it, as the bench's reference.
 
 Any reader of blocks of changes reads both; the choice is in no field and needs none.
@@ -94,8 +97,8 @@ processor time is an estimate from the reader's measured cost per MB:
 
 The lower level hardly matters: with 512 an eighth of the upper one instead of half cost the same and
 turned back less often, so the design has 4 MiB. 1,024 has nearly all of the saving for a third of the bytes, and no case in which it costs more.
-That matters because a loaded computer has little room at 250 MB/s; how it does then is not in the
-model and is for the bench.
+That matters because a loaded computer has little room at 250 MB/s. That is not in the model; on the
+bench none of 168 captures beside ten busy loops dropped samples, plain or as changes.
 
 ## Alternatives
 
@@ -124,6 +127,11 @@ model and is for the bench.
 - With changes when needed the computer reads a mixture of both kinds, and how much depends on how the
   link does. A measurement has to say how many blocks of each kind came: the driver counts them, and
   how often they took turns, from the blocks themselves.
-- A design of interface 2 goes into a firmware package only once the package's writer takes that number;
-  it knows 1 today.
+- **A slow computer can stay behind.** If it takes plain blocks as fast as they come but changes more slowly
+  than the signal, a pause of more than 0.1 to 0.2 s sends it over to changes and it does not catch up: the
+  memory is full after some 10 to 40 s [model]. Seen on the bench with levels of 1 MiB and a program that
+  judges every edge, not with the levels as built. Going back to plain sooner does not help, as the memory never empties to
+  the lower level; a higher upper level bridges longer pauses. What helps is reading changes faster.
+- A firmware package takes a design of interface 1 or 2 (2026-12-27); an older Logica refuses one with 2 and
+  says to update.
 - `.lacap`, the command API, MCP and the command line do not change.

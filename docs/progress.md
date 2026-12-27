@@ -370,8 +370,9 @@ Logica
     │   │   │   │       in simulation, and the reader, which takes them from a design whose
     │   │   │   │       report says it sends them. The fast design's build for a release does so
     │   │   │   │       block by block, when the link falls behind; one that always does is the
-    │   │   │   │       bench's reference (simulated and built; not on a device). Open: the
-    │   │   │   │       bench test and the levels it settles
+    │   │   │   │       bench's reference. On a device every sample and edge right at the
+    │   │   │   │       release's rates, and the levels are settled (2026-12-27). Open: a long
+    │   │   │   │       run and the app's window
     │   │   │   └── [x] Run on the FPGA, 32 channels wide, inside stream
     │   │   ├── [~] The link to the MCU (HSPI)
     │   │   │   ├── [x] send: frames with known contents for every credit, on a 25 MHz
