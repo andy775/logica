@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# Builds the test design with blocks of changes (rtl/fast_changes_top.v; issue #250,
-# for testing only, never to be released) with Pango Design Suite's shell, as build_release.tcl
-# builds the release's (README.md, "The test build with blocks of changes"):
+# Builds the design that always sends blocks of changes where they save something
+# (rtl/fast_changes_top.v; issue #250) with Pango Design Suite's shell, as
+# build_release.tcl builds the release's (README.md, "Blocks of changes"):
 #
 #   mkdir gateware\fast\build-changes
 #   pds_shell.exe -file gateware/fast/build_changes.tcl -work_dir gateware/fast/build-changes
