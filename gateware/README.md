@@ -134,10 +134,17 @@ maintainer's build server build that commit, and keeps the bitstream only when a
 | `usage_percent` | The most a design may use of a resource (70 % of the LUTs, #241) |
 | `criticals` | No errors, and no critical message with another code or text, or more often than here |
 | `bitstream` | There is one such file with this length, and it arrives with the SHA-256 the server lists |
-| `interface` | Not checked here, because the server cannot know it: it goes into `design.json` for the package, whose writer refuses a number other than the firmware's |
+| `interface` | Not checked here, because the server cannot know it: it goes into `design.json` for the package, whose writer refuses a number the firmware does not work with |
+
+Since 2026-12-27 it is the design that sends blocks of changes when needed (#250,
+[ADR 0021](../docs/adr/0021-blocks-of-changes.md)). It is tried with four placements, because the
+image the bench tested is the best of four (build 320, and the same bytes again in build 334); one
+placement gives another image.
 
 **What the server does not say counts as a failure.** The clocks and critical messages are those of
-build 254 of the release design (2026-12-26). Of `Place-2028` and `Route-2036`, two each, only one
+build 254 of `fast_release_top` (2026-12-26); build 333 of this design, with one placement, has the same. With
+several placements the server lists none of the critical messages, so the script cannot check them
+then. Of `Place-2028` and `Route-2036`, two each, only one
 text was at hand; if the other differs, the first real run stops and names it, and it is to be
 looked at before it is added.
 

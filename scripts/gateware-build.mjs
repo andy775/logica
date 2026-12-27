@@ -26,7 +26,8 @@ import { crc32 } from 'node:zlib';
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const PINS = 'gateware/release.json';
 const USAGE = 'usage: gateware-build.mjs --commit <40 hex digits> --out <folder>';
-/** Milliseconds, but for `tries`. A build takes about five minutes (issue #240). */
+/** Milliseconds, but for `tries`; `build` is for each placement tried. A build of one takes about five
+ * minutes (issue #240), one of four took 35. */
 const LIMITS = { request: 30_000, download: 300_000, queue: 600_000, build: 1_800_000, poll: 5_000, pause: 5_000, tries: 4 };
 const UNDER_WAY = ['queued', 'fetching', 'waiting_seat', 'building', 'collecting'];
 const ENDED = ['succeeded', 'failed', 'cancelled', 'timed_out'];
@@ -290,7 +291,7 @@ async function submit(at, pins, commit) {
   return isId(build.id) ? build.id : stop('The build server took the build but gave it no number. Look on the server whether one runs, and cancel it.');
 }
 
-async function finished(at, id) {
+async function finished(at, id, seeds) {
   const began = Date.now();
   const minutes = (ms) => `${Math.round(ms / 6000) / 10} minutes`;
   for (;;) {
@@ -302,7 +303,7 @@ async function finished(at, id) {
     if (waited > at.limits.queue && ['queued', 'waiting_seat'].includes(build.state)) {
       stop(`The build still waits after ${minutes(waited)}. Look on the server for other builds, the runner and the suite's licence, then run this again.`);
     }
-    if (waited > at.limits.build) stop(`The build is not done after ${minutes(waited)}; it usually takes about five. Look at its log on the server.`);
+    if (waited > at.limits.build * seeds) stop(`The build is not done after ${minutes(waited)}, with ${seeds} placement(s) to try. Look at its log on the server.`);
     await pause(at.limits.poll);
   }
 }
@@ -344,7 +345,7 @@ async function run(options, { env, root, limits, say }) {
   say(`Build ${id} of ${commit} is queued.`);
   let build;
   try {
-    build = await finished(at, id);
+    build = await finished(at, id, pins.seeds);
   } catch (error) {
     const cancelled = await request(at, 'POST', `/api/builds/${id}/cancel`).then(() => true, () => false);
     throw new Failure(`${error.message} Build ${id} ${cancelled ? 'was cancelled.' : 'could not be cancelled; look at it on the server.'}`);

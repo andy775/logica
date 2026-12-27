@@ -2,7 +2,7 @@
 //
 // fast_changes_top with the test pattern in place of the inputs (PATTERN = 1), as
 // fast_release_pattern_top.v is fast_release_top.v's: for the host to check every sample of long
-// runs. For the bench only, never in a release (issue #250).
+// runs. For the bench only.
 
 `default_nettype none
 

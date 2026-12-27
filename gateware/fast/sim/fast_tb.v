@@ -72,8 +72,8 @@
 // the capture's start in the signal. Parts 2 and 3 then run for the inputs too.
 //
 // RECOVER = 1 (with MEMORY = 1 and a signal that does not pack): part 2 is a link that takes
-// nothing for the time of 24 blocks, with room for 32 in the memory, and then goes on: nothing may
-// be dropped, the memory must run empty again and the blocks after that go past it.
+// nothing for the time of 24 blocks (48 with the pattern and changes when needed), with room for 32
+// in the memory, and then goes on: nothing may be dropped, the memory must run empty again and the blocks after that go past it.
 //
 // TRIGGER = 1 (with RELEASE = 1, TAKES = 1, instead of the three parts): captures that wait for the
 // trigger of a table sent before them, one for each place the trigger's sample can have in a word.
@@ -86,11 +86,26 @@
 // signal that does not pack, a trigger right after a capture that left the memory full. The blocks
 // of each capture of the pattern go to a file of their own, named by the sample it fired on.
 //
-// CHANGES = 1 (with RELEASE = 1): the test build whose packer makes blocks of changes in place of
-// blocks of runs (issue #250, never to be released). Its report has another name and says so; a block
+// CHANGES = 1 (with RELEASE = 1): the build whose packer makes blocks of changes in place of blocks of
+// runs (issue #250). Its report has another name and says so; a block
 // of changes is read here as packed-stream.md says ("Blocks of changes") and then checked as a plain
 // one of as many words. Every pattern packs then, also one that changes at every sample; only noise
 // fills the memory. sim/changes_spy.v writes down what the packer took and made, for the reference.
+//
+// PLAIN_FROM under 1,920 (with CHANGES = 1): changes when needed. The memory then counts as filling from
+// 8 blocks and as emptied under 2 (512 MB have 32 and 4 MiB), and the design's own word for it is held
+// against what goes in and out of the memory in every clock, and what the packer is told against that.
+// With RECOVER = 1 the link must count as keeping up, as behind once the memory filled that far, and
+// as keeping up again after it ran empty. Which blocks then come plain the reference says.
+//
+// SET_LEVELS = 1: the design is built with other levels, and the start names these.
+//
+// SWITCH = 1 (with changes when needed and the stream pattern, instead of the three parts): short captures one after the other in
+// which the link's word turns all the time: by the memory, with a start's levels of one block or of
+// one and two, and by force at any clock, from every clock to every block or two. Each is stopped at
+// a random moment, two after a pause of the link that fills the memory and drops samples. Every sample is checked as always, and the turns
+// must have come where they could do harm: at the second block, at the last one, within a block, and
+// between the stop and the last block, each both ways.
 //
 // It ends with "PASS" or stops at the first thing that is wrong.
 
@@ -112,6 +127,15 @@ module fast_tb;
     parameter PERIOD = 0;
     parameter RELEASE = 0;
     parameter CHANGES = 0;
+    parameter PLAIN_FROM = 1920;
+    localparam NEEDED = CHANGES != 0 && PLAIN_FROM < 1920;
+    localparam PRESSED_LOG = 9, EASED_LOG = 7;          // 512 and 128 words of 16 bytes, 64 a block
+    localparam PRESSED_FROM = 1 << PRESSED_LOG, EASED_BELOW = 1 << EASED_LOG;
+    parameter SET_LEVELS = 0;
+    parameter SWITCH = 0;
+    localparam [31:0] START_TOP = 32'd384 | (SET_LEVELS == 0 ? 32'd0
+                                : PLAIN_FROM / 128 << 14 | PRESSED_LOG << 18 | EASED_LOG << 23);
+    localparam STALL = NEEDED && PATTERN != 0 ? 48 : 24;    // blocks' time, with RECOVER = 1
     parameter [2:0] TAKES = 3'd0;   // the settings frames the design takes (fast_design.v)
     parameter NOISE = 0;
     parameter RECOVER = 0;
@@ -206,6 +230,9 @@ module fast_tb;
         .FLUSH_BITS(12),
         .RELEASE(RELEASE),
         .CHANGES(CHANGES),
+        .PLAIN_FROM(SET_LEVELS != 0 ? 1024 : PLAIN_FROM),
+        .PRESSED_LOG(SET_LEVELS != 0 ? 21 : PRESSED_LOG),
+        .EASED_LOG(SET_LEVELS != 0 ? 18 : EASED_LOG),
         .TAKES(TAKES)
     ) dut (
         .clk_50m(clk),
@@ -312,11 +339,16 @@ module fast_tb;
                 if (tag > 31 || seen[tag]) fail("the release report has a field twice, or one nobody knows");
                 seen[tag] = 1'b1;
                 case (tag)
-                    1: if (CHANGES != 0) begin
+                    1: if (NEEDED) begin
+                        if (words[body] !== "tsaf" || words[body + 1] !== "een " || length != (PATTERN != 0 ? 6 : 4) - 1
+                            || words[body + 2] !== (PATTERN != 0 ? " ded" : {8'd0, "ded"})
+                            || PATTERN != 0 && (words[body + 3] !== "ttap" || words[body + 4] !== {8'd0, "nre"}))
+                            fail("the report does not have the name of the build with changes when needed");
+                    end else if (CHANGES != 0) begin
                         if (words[body] !== "tsaf" || words[body + 1] !== "ahc " || words[body + 2] !== "segn"
                             || length != 5 || words[body + 3] !== (PATTERN != 0 ? "tap " : "set ")
                             || words[body + 4] !== (PATTERN != 0 ? "nret" : {24'd0, "t"}))
-                            fail("the report does not have the name of the test build with changes");
+                            fail("the report does not have the name of the build with changes");
                     end else if (words[body] !== "tsaf" || words[body + 1] !== "ler " || words[body + 2] !== "esae"
                            || length != (PATTERN != 0 ? 5 : 3)
                            || PATTERN != 0 && (words[body + 3] !== "tap " || words[body + 4] !== "nret"))
@@ -354,14 +386,17 @@ module fast_tb;
                             fail("the release report does not say its four outputs in units of 5 ns");
                     12: if (length != 3 || words[body] !== 32'd1 || words[body + 1] !== 32'd6 || words[body + 2] !== 32'd1)
                             fail("the release report does not say settings version 1, six status words and lanes in use");
-                    15: if (CHANGES == 0 || length != 1 || words[body] !== 32'd1)
+                    15: if (CHANGES == 0 || length != 1 || words[body] !== (NEEDED ? 32'd3 : 32'd1))
                             fail("the report does not say, or should not say, that blocks of changes come");
+                    // which a Logica from before the changes does not take
+                    14: if (CHANGES == 0 || length != 1 || words[body] !== 32'd2)
+                            fail("the report does not say, or should not say, interface 2");
                     default: fail("the release report has a field the release does not have");
                 endcase
                 at = body + length;
             end
             if (at != words[2] + 3) fail("a field runs past the end of the release report");
-            if (seen != (1 << 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 7 | 1 << 9 | 1 << 11 | 1 << 12 | 1 << 13 | (CHANGES != 0 ? 1 << 15 : 0)))
+            if (seen != (1 << 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 7 | 1 << 9 | 1 << 11 | 1 << 12 | 1 << 13 | (CHANGES != 0 ? 1 << 14 | 1 << 15 : 0)))
                 fail("the release report leaves a field out");
             crc = 32'hFFFF_FFFF;
             for (at = 1; at < words[2] + 3; at = at + 1) crc_word(words[at]);
@@ -551,6 +586,17 @@ module fast_tb;
         end
     endfunction
 
+    // ---- SWITCH = 1: how often the link's word turned at a block, at a capture's second and last
+    // block, within one and back, and between the stop and the capture's end ----
+    integer at_a_block [0:1], at_the_second [0:1], at_the_last [0:1], at_the_stop [0:1], kinds_turned [0:1];
+    integer and_back = 0, way;
+    reg     stopping = 1'b0;
+    reg     kind_was = 1'b0;
+    initial for (way = 0; way < 2; way = way + 1) begin
+        at_a_block[way] = 0; at_the_second[way] = 0; at_the_last[way] = 0;
+        at_the_stop[way] = 0; kinds_turned[way] = 0;
+    end
+
     task check_block;
         integer i, used, held, count, lane, s, t, at_ns, at_sample, runs_left;
         reg [63:0] n;
@@ -677,6 +723,8 @@ module fast_tb;
                 if (!input_3(250 * K * TIMES) || input_3(250 * K * TIMES - 1))
                     fail("the trigger's sample is not one where input 3 rises");
             end
+            if (number > 0 && !flags[6] != kind_was) kinds_turned[!flags[6]] = kinds_turned[!flags[6]] + 1;
+            kind_was = !flags[6];
             next_index = first + count;
             number = number + 1;
         end
@@ -977,8 +1025,33 @@ module fast_tb;
             assign fifo_fill_now = (dut.packing_changes.fifo.w_bin - dut.packing_changes.fifo.r_bin) & ((1 << (FIFO_AW + 1)) - 1);
             changes_spy spy (
                 .clk(dut.clk_word), .active(dut.gate_active), .in_valid(dut.gate_valid), .in_word(dut.gate_word),
-                .in_cut(dut.gate_cut), .lost(dut.packing_changes.packer.lost),
+                .in_cut(dut.gate_cut), .in_easy(dut.easy_met[1]), .lost(dut.packing_changes.packer.lost),
                 .out_valid(dut.packing_changes.packed_valid), .out_word(dut.packing_changes.packed_word));
+            // with SWITCH = 1: where the link's word turned, [1] to keeping up and [0] to behind
+            integer begun = 0, within = 0;
+            reg     easy_was = 1'b0, told_was = 1'b0, last_turned = 1'b0, active_was = 1'b0;
+            always @(posedge dut.clk_word) if (SWITCH != 0) begin
+                if (dut.gate_active && dut.packing_changes.packer.new_block) begin
+                    last_turned = begun > 0 && dut.packing_changes.packer.s3_easy != easy_was;
+                    easy_was = dut.packing_changes.packer.s3_easy;
+                    if (last_turned) at_a_block[easy_was] = at_a_block[easy_was] + 1;
+                    if (last_turned && begun == 1) at_the_second[easy_was] = at_the_second[easy_was] + 1;
+                    begun = begun + 1;
+                    within = 0;
+                end else if (dut.easy_met[1] != told_was && begun > 0) begin
+                    within = within + 1;
+                    if (within == 2) and_back = and_back + 1;
+                    if (stopping && dut.gate_active)
+                        at_the_stop[dut.easy_met[1]] = at_the_stop[dut.easy_met[1]] + 1;
+                end
+                if (active_was && !dut.gate_active) begin
+                    if (last_turned) at_the_last[easy_was] = at_the_last[easy_was] + 1;
+                    last_turned = 1'b0;
+                    begun = 0;
+                end
+                active_was = dut.gate_active;
+                told_was = dut.easy_met[1];
+            end
         end else if (PACKED != 0) begin : packed_fifo
             assign fifo_lost = dut.packing.packer.lost;
             assign fifo_overrun = dut.packing.fifo.overrun;
@@ -989,6 +1062,32 @@ module fast_tb;
             assign fifo_fill_now = (dut.plain.fifo.w_bin - dut.plain.fifo.r_bin) & ((1 << (FIFO_AW + 1)) - 1);
         end
     endgenerate
+    // ---- with changes when needed: that the design calls the link pressed when it should ----
+    reg [31:0] start_top = START_TOP;       // word 1 of the starts
+    integer pressed_from = PRESSED_FROM, eased_below = EASED_BELOW;
+    integer unforced_for = 9;               // clocks since `pressed` was forced last (SWITCH = 1)
+    integer mem_holds = 0, mem_held = 0;    // after the last clock, and after the one before
+    reg     due = 1'b1;
+    always @(posedge mem_clk) if (NEEDED) begin
+        if (unforced_for < 4) unforced_for = unforced_for + 1;
+        else if (dut.pressed !== due) fail("the design does not say rightly whether the link keeps up");
+        if (!mem_calibrated || mem_held >= pressed_from) due = 1'b1;
+        else if (mem_held < eased_below) due = 1'b0;
+        mem_held = mem_holds;
+        mem_holds = mem_holds + (mem_wr_valid && mem_wr_ready) - (mem_rd_valid && mem_rd_ready);
+    end
+
+    // what the packer is told follows within three of its clocks
+    integer told_for = 0, turns = 0;
+    reg     told = 1'b0, pressed_then = 1'b1;
+    always @(posedge dut.clk_word) if (NEEDED) begin
+        told_for = dut.pressed === pressed_then ? told_for + 1 : 0;
+        pressed_then = dut.pressed;
+        if (told_for > 3 && dut.easy_met[1] !== !dut.pressed) fail("the packer is not told whether the link keeps up");
+        if (dut.easy_met[1] !== told) turns = turns + 1;
+        told = dut.easy_met[1];
+    end
+
     integer fill;
     integer most_fill = 0;
     always @(posedge dut.clk) begin
@@ -1046,7 +1145,7 @@ module fast_tb;
             nonce = nonce + 16'd1;
             for (lane_at = 0; lane_at < 12; lane_at = lane_at + 1) payload[lane_at] = 32'd0;
             payload[0] = START_WORD;
-            payload[1] = 32'd384;
+            payload[1] = start_top;
             if (PATTERN == 0) for (lane_at = 0; lane_at < 16; lane_at = lane_at + 1)
                 payload[6 + lane_at / 6] = payload[6 + lane_at / 6] | {27'd0, map[lane_at]} << (5 * (lane_at % 6));
             payload[9] = PERIOD;
@@ -1081,8 +1180,85 @@ module fast_tb;
             if (dut.held < 30 * 64) fail("the older capture did not fill the memory");
         end
     endtask
-    integer place, fires_on;
     reg [8*220-1:0] capture_path;
+    // ---- SWITCH = 1 ----
+    integer dice = 32'h2026_1226;
+    reg     turning = 1'b0, pausing = 1'b0;
+    integer turn_most = 1, turn_left = 0;
+    always @(negedge mem_clk) if (turning) begin
+        unforced_for = 0;
+        if (turn_left == 0) begin
+            // (while the link pauses mostly as keeping up: plain blocks fill the memory soonest)
+            turn_left = {$random(dice)} % (pausing && !dut.pressed ? 60 : turn_most);
+            if (dut.pressed) force dut.pressed = 1'b0; else force dut.pressed = 1'b1;
+        end else turn_left = turn_left - 1;
+    end
+    localparam BLOCK_CLOCKS = BLOCK_NS / 20;    // of the 50 MHz
+    integer capture, clocks_left, gap;
+    task switching;
+        begin
+            for (capture = 0; capture < 48; capture = capture + 1) begin
+                // every third one by the memory: one block, one and two, or the build's levels
+                if (capture % 3 == 0) begin
+                    turning = 1'b0;
+                    @(negedge mem_clk);
+                    release dut.pressed;
+                    eased_below = capture % 9 == 6 ? EASED_BELOW : 64;
+                    pressed_from = capture % 9 == 6 ? PRESSED_FROM : capture % 9 == 3 ? 128 : 64;
+                    start_top = 32'd384 | (capture % 9 == 6 ? 32'd0
+                                         : 32'd6 << 23 | (capture % 9 == 3 ? 32'd7 : 32'd6) << 18);
+                end else begin
+                    turn_most = capture % 6 == 1 ? 3 : capture % 6 == 2 ? 60 : 2 * BLOCK_NS / 10;
+                    turning = 1'b1;
+                end
+                if (PATTERN != 0) begin
+                    $fclose(out);
+                    $sformat(capture_path, "%0s_%0d", path, capture);
+                    out = $fopen(capture_path, "w");
+                end
+                start_waiting(1'b0);
+                credit = ~credit;
+                clocks_left = 2 * BLOCK_CLOCKS + {$random(dice)} % ((capture % 3 == 0 ? 16 : 10) * BLOCK_CLOCKS);
+                if (capture == 31 || capture == 47) begin
+                    pausing = 1'b1;
+                    turn_most = 2 * BLOCK_NS / 10;
+                    gap = fifo_lost;
+                    while (fifo_lost == gap) repeat (BLOCK_CLOCKS) @(negedge clk);
+                    pausing = 1'b0;
+                end
+                while (clocks_left > 0) begin
+                    gap = 1 + {$random(dice)} % (capture % 3 == 0 ? 3 * BLOCK_CLOCKS : 2 * BLOCK_CLOCKS);
+                    repeat (gap) @(negedge clk);
+                    clocks_left = clocks_left - gap;
+                    credit = ~credit;
+                end
+                stopping = 1'b1;
+                stop_and_end;
+                stopping = 1'b0;
+                if (samples_said_dropped != K * fifo_lost)
+                    fail("the samples the blocks say were dropped are not the words the FIFO dropped");
+            end
+            $display("the link's word turned to keeping up %0d times at a block, %0d at the second, %0d at the last, %0d after the stop",
+                     at_a_block[1], at_the_second[1], at_the_last[1], at_the_stop[1]);
+            $display("the link's word turned to behind %0d times at a block, %0d at the second, %0d at the last, %0d after the stop",
+                     at_a_block[0], at_the_second[0], at_the_last[0], at_the_stop[0]);
+            $display("the link's word turned and back within a block %0d times; the blocks turned plain %0d times and to changes %0d times",
+                     and_back, kinds_turned[1], kinds_turned[0]);
+            for (gap = 0; gap < 2; gap = gap + 1)
+                if (at_the_second[gap] == 0 || at_the_last[gap] == 0 || at_the_stop[gap] == 0 || kinds_turned[gap] == 0)
+                    fail("the link's word did not turn at every place");
+            if (and_back == 0) fail("the link's word did not turn and back within a block");
+            if (fifo_lost == 0) fail("nothing was dropped although the link paused");
+            if (fifo_overrun) fail("a word of a block that was begun found the FIFO full");
+            $fclose(out);
+            signals_off;
+            $display("PASS: %0d captures while the link's word turned; the FIFO dropped %0d words, the blocks said %0d samples dropped",
+                     capture, fifo_lost, samples_said_dropped);
+            $finish;
+            #1;
+        end
+    endtask
+    integer place, fires_on;
     task triggered;
         begin
             for (place = 0; place < IN_WORD; place = place + 1) begin
@@ -1215,12 +1391,13 @@ module fast_tb;
         end
         if (dut.core.lanes_given) fail("a lane map before a start");
         if (TRIGGER != 0) triggered;
+        if (SWITCH != 0) switching;
 
         // a start for the mode, the threshold at duty 384; for the inputs with the lane map in
         // words 6 to 8 (16 lanes, of which the mode reads the first) and a trigger that waits
         // for nothing
         payload[0] = START_WORD;
-        payload[1] = 32'd384;
+        payload[1] = start_top;
         payload[2] = 32'd0; payload[3] = 32'd0; payload[4] = 32'd0; payload[5] = 32'd0;
         payload[6] = 32'd0; payload[7] = 32'd0; payload[8] = 32'd0; payload[9] = PERIOD;
         for (lane_at = 0; lane_at < 16; lane_at = lane_at + 1)
@@ -1266,17 +1443,19 @@ module fast_tb;
             fail("the blocks did not come at the mode's rate");
 
         if (RECOVER != 0) begin
-            // 2. nothing taken for 24 blocks' time, then a credit a block's time on the link apart
+            // 2. nothing taken for 24 blocks' time (48 where the blocks get smaller on the way), then a credit a block's time on the link apart
             // until the memory is empty again, and 10 more
-            repeat (24 * BLOCK_NS / 20) @(negedge clk);
-            if (dut.most_held < 16 * 64) fail("the memory did not take up the stalled link's blocks");
+            repeat (STALL * BLOCK_NS / 20) @(negedge clk);
+            if (dut.most_held < (NEEDED ? PRESSED_FROM : 16 * 64)) fail("the memory did not take up the stalled link's blocks");
             for (round = 0; round < 400 && !(round > 20 && mem_empty); round = round + 1) begin
                 credit = ~credit;
                 repeat (120) @(negedge clk);
             end
             if (!mem_empty) fail("the memory did not run empty after the stalled link went on");
             straight_then = straight_blocks;
-            for (round = 0; round < 10; round = round + 1) begin
+            // (blocks of changes hold more than a plain one's time)
+            for (round = 0; round < 10 || STALL > 24 && round < 60 && straight_blocks < straight_then + 5;
+                 round = round + 1) begin
                 credit = ~credit;
                 repeat (BLOCK_NS / 20) @(negedge clk);
             end
@@ -1284,7 +1463,8 @@ module fast_tb;
             if (fifo_lost != 0 || samples_said_dropped != 0)
                 fail("a stalled link dropped samples although the memory had room");
             $display("the link stalled for %0.1f us: the memory held %0d of 32 blocks and ran empty again",
-                     24 * BLOCK_NS / 1000.0, dut.most_held / 64);
+                     STALL * BLOCK_NS / 1000.0, dut.most_held / 64);
+            if (NEEDED && turns != 3) fail("the link did not count as keeping up, as behind and as keeping up again");
         end else if ((PATTERN != 0 || NOISE != 0) && !SLOW && !PACKS) begin
             // 2. no credits for 60 us (the buffers fill, then the FIFO), then one every 20 us
             repeat (3000) @(negedge clk);
@@ -1349,6 +1529,7 @@ module fast_tb;
     initial begin
         #(5_000_000 + 2 * FIRST * BLOCK_NS);
         if (TRIGGER != 0) #(20_000_000 + 40 * IN_WORD * BLOCK_NS);
+        if (SWITCH != 0) #(20_000_000 + 1500 * BLOCK_NS);
         fail("the test took too long");
     end
 

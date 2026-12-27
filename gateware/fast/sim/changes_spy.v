@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Writes down what goes into the packer of the test build with blocks of changes and what comes out
+// Writes down what goes into the packer of the builds with blocks of changes and what comes out
 // of it (sim/fast_tb.v with CHANGES = 1), for `changes_check`, an example of the protocol crate: it
 // tells the reference (`packed::ChangesEncoder`) the same words at the same clocks and compares every
 // block bit for bit. `+went=<file>` and `+came=<file>` as gateware/packer/sim/changes_packer_tb.v
@@ -16,6 +16,7 @@ module changes_spy (
     input wire        in_valid,
     input wire [31:0] in_word,
     input wire        in_cut,
+    input wire        in_easy,
     input wire [31:0] lost,
     input wire        out_valid,
     input wire [31:0] out_word
@@ -41,7 +42,7 @@ module changes_spy (
         for (i = 5; i > 0; i = i - 1) late[i] = late[i - 1];
         if (lost != lost_was) begin
             // (what was in place 3 has just moved to place 4)
-            if (!held[3] || late[4][51:49] != 3'd0) begin
+            if (!held[3] || late[4][50:49] != 2'd0) begin
                 $display("FAIL: the packer dropped a word, and none was there");
                 $finish;
             end
@@ -58,7 +59,7 @@ module changes_spy (
                 $finish;
             end
         end else if (!active) late[0] = {4'd3, 48'd0};
-        else late[0] = {3'd0, in_cut, idle, in_word};
+        else late[0] = {in_easy, 2'd0, in_cut, idle, in_word};
     end
 endmodule
 
