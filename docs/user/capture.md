@@ -50,7 +50,8 @@ or more channels"), before it touches the hardware.
 
 The capture is there from its first data: it can be looked at, measured and decoded while it
 grows. A decoder added during a capture follows the data and ends up with exactly what a decode of
-the finished capture gives. `capture` with `stop` ends it early; what arrived is kept.
+the finished capture gives. `capture` with `stop` ends it early; what arrived is kept. The same holds
+when the analyser is unplugged: the capture ends and says so. Plug it in again to go on with a new one.
 
 If data was lost, or if the device cannot tell whether any was (a DLA stream carries no counter),
 the capture says so in its notes, and every summary repeats it.

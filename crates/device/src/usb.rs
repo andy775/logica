@@ -37,6 +37,10 @@ enum Kind {
 /// returned in submission order; the driver may keep several transfers outstanding on an
 /// endpoint.
 pub struct NusbTransport {
+    /// What the computer called it when it was opened. It gets a new one when it is plugged in again.
+    id: nusb::DeviceId,
+    /// A transfer failed because it is disconnected.
+    gone: bool,
     device: nusb::Device,
     interface: nusb::Interface,
     ins: HashMap<u8, nusb::Endpoint<Bulk, In>>,
@@ -166,6 +170,8 @@ impl NusbTransport {
             failed("The analyser interface could not be claimed", last.expect("the claim was tried"))
         })?;
         Ok(Self {
+            id: info.id(),
+            gone: false,
             device,
             interface,
             ins: HashMap::new(),
@@ -268,6 +274,7 @@ impl NusbTransport {
     ) -> Result<Option<TransferDone>, DeviceError> {
         let data = completion.into_result().map_err(|error| {
             self.failed = Some(p.endpoint);
+            self.gone |= error == TransferError::Disconnected;
             transfer_failed(p, error)
         })?;
         Ok(Some(TransferDone { id: p.id, data: data.into_vec() }))
@@ -333,6 +340,17 @@ impl Transport for NusbTransport {
     }
     fn link_speed(&self) -> Option<String> {
         self.speed.map(str::to_string)
+    }
+
+    /// The error of a transfer does not always say it: macOS also gives "not responding" for a
+    /// device that was pulled. So the computer's list is asked too.
+    fn gone(&mut self) -> bool {
+        if !self.gone
+            && let Ok(mut devices) = nusb::list_devices().wait()
+        {
+            self.gone = !devices.any(|device| device.id() == self.id);
+        }
+        self.gone
     }
 
     fn control_in(

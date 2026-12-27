@@ -678,8 +678,16 @@ impl Device for FnirsiDlaDevice {
         self.capture(&config, sink, stop)
     }
 
+    fn gone(&mut self) -> bool {
+        self.transport.gone()
+    }
+
     fn close(&mut self) {
         self.config = None;
+        if self.transport.gone() {
+            // nothing can be sent to it, and without power its outputs are off
+            return;
+        }
         // Do not leave a capture's filler for whoever opens the device next: it arrives about
         // a second after a short capture, long after this run stopped reading, and the next
         // open would take it for the first samples of its capture (#44).

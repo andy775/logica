@@ -2803,7 +2803,7 @@
           "type": "boolean"
         },
         "disconnectedWhy": {
-          "description": "Why the engine disconnected it by itself (its driver stopped unexpectedly), until it is\nconnected again. Its outputs are then not known to be off.",
+          "description": "Why the engine disconnected it by itself (it was unplugged, or its driver stopped\nunexpectedly), until it is connected again. Its outputs are then not known to be off.",
           "type": [
             "string",
             "null"

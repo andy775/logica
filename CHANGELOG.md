@@ -55,6 +55,10 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Fixed
 
+- **An analyser that was unplugged can capture again once it is plugged in.** Until now every capture failed
+  with "device disconnected" until Logica was restarted. A capture that ends this way now says plainly that the
+  analyser was unplugged and that what was captured until then is kept. (#426)
+
 - **Adding a decoder to a running capture no longer freezes the window.** On a busy bus it took as long as decoding
   everything captured so far. Now it appears at once, catches up by itself and shows how far it is. (#414)
 
