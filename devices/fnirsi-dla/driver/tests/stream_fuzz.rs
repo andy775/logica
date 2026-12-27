@@ -486,10 +486,12 @@ fn a_run_at_a_time(
                     }
                 }
                 let fires = taken.trigger && !fired;
-                if !feeder.done() || (fires && (late || !was_done)) {
+                if !was_done || (fires && late) {
                     feeder.start(&taken, sink).unwrap();
                     match &taken.gap {
                         Some(gap) if gap.blocks > 0 => feeder.lost(gap, taken.sequence),
+                        // no sample after it: the capture ended before the drop
+                        Some(_) if taken.last && taken.samples == 0 => {}
                         Some(gap) => feeder.dropped(gap.at, gap.samples),
                         None => {}
                     }
