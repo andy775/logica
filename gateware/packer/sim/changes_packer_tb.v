@@ -16,18 +16,20 @@ module changes_packer_tb;
     parameter FOLD = 0;
     parameter ROOM = 0;
     parameter FLUSH_BITS = 12;
+    parameter PLAIN_FROM = 1920;    // groups: 128 times the packer's `easy_from`
+    localparam [3:0] EASY_FROM = PLAIN_FROM / 128;
     localparam OPS = 1 << 19, WORDS = 1 << 19;
 
     reg clk = 1'b0;
     always #4 clk = !clk;
 
-    reg         active = 1'b0, in_valid = 1'b0, in_cut = 1'b0, out_room = 1'b1;
+    reg         active = 1'b0, in_valid = 1'b0, in_cut = 1'b0, in_easy = 1'b0, out_room = 1'b1;
     reg  [31:0] in_word = 32'd0;
     wire        out_valid, done;
     wire [31:0] out_word, lost;
     changes_packer #(.FLUSH_BITS(FLUSH_BITS)) packer (
         .clk(clk), .active(active), .width(WIDTH[1:0]), .fold(FOLD[1:0]), .in_valid(in_valid),
-        .in_word(in_word), .in_cut(in_cut), .out_valid(out_valid), .out_word(out_word),
+        .in_word(in_word), .in_cut(in_cut), .in_easy(in_easy), .easy_from(EASY_FROM), .out_valid(out_valid), .out_word(out_word),
         .out_room(out_room), .done(done), .lost(lost));
 
     reg [51:0] ops [0:OPS-1];           // kind, clocks, word
@@ -110,6 +112,7 @@ module changes_packer_tb;
                     in_valid <= 1'b1;
                     in_word <= ops[next][31:0];
                     in_cut <= ops[next][48];
+                    in_easy <= ops[next][51];
                     words = words + 1;
                     @(posedge clk);
                     in_valid <= 1'b0;

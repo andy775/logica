@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// A trial: the packer at a word a clock with blocks of changes in place of blocks of runs
-// (README.md, "Blocks of changes, a trial"; devices/fnirsi-dla/docs/packed-stream.md, "Blocks of
-// changes"; docs/adr/0021-blocks-of-changes.md, proposed). NO DESIGN THAT IS RELEASED MAY SEND WHAT
-// IT MAKES. It is here to be simulated, to be placed for its size and speed, and for the fast
-// design's test build (../../fast/README.md, "The test build with blocks of changes").
+// The packer at a word a clock with blocks of changes in place of blocks of runs (README.md,
+// "Blocks of changes"; devices/fnirsi-dla/docs/packed-stream.md, "Blocks of changes";
+// docs/adr/0021-blocks-of-changes.md). The fast design's builds fast_changes and fast_needed have it
+// (../../fast/README.md).
 //
 // It takes the place of word_packer: the same words in, the same whole blocks out, the same
 // two slots, drops, cut, flush, capture's end and `done` (word_packer.v says how they behave), and
@@ -19,6 +18,10 @@
 //   room is known from a register before the word comes, and the one adder in the loop is that of
 //   the groups used.
 // - A block goes out when the next word does not go into it.
+// - A block whose first word came with `in_easy` goes plain from `easy_from` times 128 groups already
+//   (15, or an `in_easy` that stays low: only from the 1,920 as every block): while the link keeps up a
+//   plain block is the cheaper one for the computer (README.md, "Plain while the link keeps up").
+//   `in_easy` counts at a block's first word only; `easy_from` stands still while `active` is high.
 //
 // The way of a word: s1 its change; s2 which groups changed, and whether it is one of the last two
 // changes; s3 how many groups it takes; the decision; then the groups are written: they are led to
@@ -40,6 +43,8 @@ module changes_packer #(
     input  wire        in_valid,
     input  wire [31:0] in_word,
     input  wire        in_cut,      // with in_valid: the word begins a block
+    input  wire        in_easy,     // with in_valid: the link keeps up
+    input  wire [3:0]  easy_from,   // 128 groups of 4 bits each: what then goes plain (above)
     output reg         out_valid = 1'b0,
     output reg  [31:0] out_word = 32'd0,
     input  wire        out_room,    // the FIFO has room for a whole block (256 words, and some)
@@ -73,7 +78,7 @@ module changes_packer #(
     // =====================================================================================
     // Stage 1: the word's change
     // =====================================================================================
-    reg        s1_valid = 1'b0, s1_cut = 1'b0;
+    reg        s1_valid = 1'b0, s1_cut = 1'b0, s1_easy = 1'b0;
     reg [31:0] s1_word = 32'd0;         // also the word before the one that comes
     reg [31:0] s1_change = 32'd0;
     reg [31:0] earlier;
@@ -90,6 +95,7 @@ module changes_packer #(
         s1_valid <= in_valid && active;
         if (in_valid) begin
             s1_cut <= in_cut;
+            s1_easy <= in_easy;
             s1_word <= in_word;
             s1_change <= in_word ^ earlier;
         end
@@ -98,7 +104,7 @@ module changes_packer #(
     // =====================================================================================
     // Stage 2: which groups changed; the last two changes, whichever block they were in
     // =====================================================================================
-    reg        s2_valid = 1'b0, s2_cut = 1'b0;
+    reg        s2_valid = 1'b0, s2_cut = 1'b0, s2_easy = 1'b0;
     reg [31:0] s2_word = 32'd0, s2_change = 32'd0;
     reg [7:0]  s2_mask = 8'd0;
     reg        s2_as_last = 1'b0, s2_as_before = 1'b0;
@@ -108,6 +114,7 @@ module changes_packer #(
     always @(posedge clk) begin
         s2_valid <= s1_valid;
         s2_cut <= s1_cut;
+        s2_easy <= s1_easy;
         s2_word <= s1_word;
         s2_change <= s1_change;
         s2_mask <= mask;
@@ -122,7 +129,7 @@ module changes_packer #(
     // =====================================================================================
     // Stage 3: what is written of it, the gap apart, and how many groups that is
     // =====================================================================================
-    reg        s3_valid = 1'b0, s3_cut = 1'b0;
+    reg        s3_valid = 1'b0, s3_cut = 1'b0, s3_easy = 1'b0;
     reg [31:0] s3_word = 32'd0, s3_change = 32'd0;
     reg [7:0]  s3_mask = 8'd0;
     reg        s3_any = 1'b0;           // the word has a change
@@ -144,6 +151,7 @@ module changes_packer #(
     always @(posedge clk) begin
         s3_valid <= s2_valid;
         s3_cut <= s2_cut;
+        s3_easy <= s2_easy;
         s3_word <= s2_word;
         s3_change <= s2_change;
         s3_mask <= s2_mask;
@@ -171,6 +179,7 @@ module changes_packer #(
     reg [63:0] block_first = 64'd0;
     reg        block_dropped = 1'b0;
     reg        block_trigger = 1'b0;
+    reg        block_easy = 1'b0;       // it began while the link kept up
     reg        drop_owed = 1'b0;        // words were dropped since the last block began
     reg        fill = 1'b0;             // the slot the block in work fills
     reg [1:0]  slot_full = 2'b00;       // a block's, until it is sent
@@ -192,11 +201,12 @@ module changes_packer #(
     end
 
     wire        saves_little = &used[10:7];             // 1,920 or more
+    wire        plain_due = saves_little || block_easy && used[10:7] >= easy_from;
     wire        full = &used[10:6];                     // 1,984 or more
     wire        flush_due = age[FLUSH_BITS];
     wire        cont = in_block && !flush_due && !s3_cut;
-    wire        goes_plain = (plain_live || at_250) && saves_little;
-    wire        takes = s3_valid && cont && (plain_live || !(at_250 && saves_little) && !(s3_any && full));
+    wire        goes_plain = (plain_live || at_250) && plain_due;
+    wire        takes = s3_valid && cont && (plain_live || !(at_250 && plain_due) && !(s3_any && full));
     wire        needs_block = s3_valid && !takes;
     wire        finish_now = finish_owed && !s3_valid && (in_block || !slot_full[fill]);
     wire        send = needs_block && in_block || finish_now;
@@ -316,6 +326,7 @@ module changes_packer #(
                 block_first <= next_index;
                 block_dropped <= drop_owed;
                 block_trigger <= s3_cut;
+                block_easy <= s3_easy;
                 drop_owed <= 1'b0;
             end
             if (drop_word) begin
