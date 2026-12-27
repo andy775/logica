@@ -203,6 +203,11 @@ fn has_last_note(capture: &Value) -> bool {
 
 /// Checks every sample of both channels, through the saved file.
 fn has_everything(e: &mut Engine, capture: &str, blocks: u64) {
+    has_all_of(e, capture, blocks * BLOCK);
+}
+
+/// [`has_everything`] for a capture that may end inside a block.
+fn has_all_of(e: &mut Engine, capture: &str, samples: u64) {
     static FILES: AtomicU64 = AtomicU64::new(0);
     let n = FILES.fetch_add(1, Ordering::Relaxed);
     let name = format!("logica-intake-{}-{n}.lacap", std::process::id());
@@ -210,10 +215,10 @@ fn has_everything(e: &mut Engine, capture: &str, blocks: u64) {
     run(e, "file.save", json!({ "capture": capture, "path": file }));
     let backing = Arc::new(logica_formats::fs::StdFile::open(&file).unwrap());
     let store = logica_core::lacap::open(backing, 64 << 20).unwrap().store;
-    assert_eq!(store.sample_count(), blocks * BLOCK);
+    assert_eq!(store.sample_count(), samples);
     let (noise, mut level) = (noise(), 0);
-    for n in 0..blocks {
-        let (from, to) = (n * BLOCK, (n + 1) * BLOCK);
+    for n in 0..samples.div_ceil(BLOCK) {
+        let (from, to) = (n * BLOCK, ((n + 1) * BLOCK).min(samples));
         let mut edges = Vec::new();
         for (k, w) in block(&noise, n).into_iter().enumerate() {
             let mut changes = w ^ (w << 1 | level);
@@ -224,9 +229,11 @@ fn has_everything(e: &mut Engine, capture: &str, blocks: u64) {
             }
         }
         // a level at sample 0 is the one the capture begins with, not a change
-        edges.retain(|&e| e > 0);
+        edges.retain(|&e| e > 0 && e < to);
+        let mut line = uart(n);
+        line.retain(|&e| e < to);
         assert!(store.edges_in(0, from, to).unwrap() == edges, "channel 0, block {n}");
-        assert!(store.edges_in(1, from, to).unwrap() == uart(n), "channel 1, block {n}");
+        assert!(store.edges_in(1, from, to).unwrap() == line, "channel 1, block {n}");
     }
     let _ = std::fs::remove_file(&file);
 }
@@ -310,8 +317,11 @@ fn a_decoder_slower_than_the_capture_costs_no_samples_and_catches_up() {
     assert!(ended, "the capture does not end");
     assert!(behind, "the decoder was not slower, so this shows nothing");
     assert_eq!(state(e, &c)["state"], "complete");
+    let was = frames(e, &live);
+    // both together can be more than a small computer gives to decoded data
+    run(e, "decoder.remove", json!({ "capture": c, "decoder": live }));
     let after = run(e, "decoder.add", busy)["decoder"]["id"].as_str().unwrap().to_string();
-    let (live, after) = (frames(e, &live), frames(e, &after));
+    let (live, after) = (was, frames(e, &after));
     assert!(live["total"].as_u64().unwrap() > 1_000, "{live}");
     assert_eq!((&live["total"], &live["frames"]), (&after["total"], &after["frames"]));
     has_everything(e, &c, 30);
@@ -621,8 +631,9 @@ fn an_intake_that_panics_ends_the_capture_with_what_was_there() {
     assert_eq!(c["state"], "aborted");
     assert!(c["failure"].as_str().unwrap().contains("an error of its own"), "{c}");
     let samples = c["sampleCount"].as_u64().unwrap_or_else(|| panic!("{c}"));
-    assert!(samples > 0 && samples.is_multiple_of(BLOCK), "{samples}");
-    has_everything(&mut e, &capture, samples / BLOCK);
+    // the last view can be from the middle of a block
+    assert!(samples > 0, "{c}");
+    has_all_of(&mut e, &capture, samples);
     drop(e);
     let _ = std::fs::remove_dir_all(folder("panic"));
 }
