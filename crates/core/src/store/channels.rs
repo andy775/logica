@@ -594,6 +594,7 @@ impl CaptureStore {
         // a chunk that cannot be written stays in memory (see the module), so the capture is
         // finished and readable either way; `write_failure` says why its file is incomplete
         let _ = self.store_completed(done);
+        let _ = self.write_leaving();
         self.sample_count = end;
         self.finished = true;
         Ok(())
@@ -646,7 +647,14 @@ impl CaptureStore {
     /// Puts completed payloads and fine LODs into the cache as not yet written, and writes what
     /// they and readers pushed out. Every one of them goes in even when that fails; the first
     /// failure is returned.
+    ///
+    /// Most deliveries complete nothing. They come thousands of times a second, and readers may use
+    /// the cache without a pause, so such a delivery does not wait for it: what readers pushed out
+    /// is then for a later one.
     fn store_completed(&self, done: Vec<(usize, Completed)>) -> StoreResult<()> {
+        if done.is_empty() && !self.shared.cache.try_lock().is_ok_and(|c| c.next_leaving().is_some()) {
+            return Ok(());
+        }
         let mut result = self.write_leaving();
         for (slot, c) in done {
             let slot32 = u32::try_from(slot).unwrap_or(u32::MAX);

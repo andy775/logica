@@ -162,4 +162,28 @@ mod tests {
         assert_eq!(Level::from(false), Level::Low);
         assert_eq!(Level::High.fill_word(), u64::MAX);
     }
+
+    #[test]
+    fn a_delivery_that_completes_no_chunk_does_not_wait_for_the_cache() {
+        let words = vec![0xAAAA_AAAA_AAAA_AAAA; CHUNK_WORDS];
+        let mut s =
+            CaptureStore::new(&[Level::Low], std::sync::Arc::new(crate::io::MemFile::new()), 16, 1 << 30);
+        s.push_bits(0, 0, &words, CHUNK_SAMPLES).unwrap();
+        let reader = s.reader();
+        let mut cache = reader.lock();
+        cache.set_budget(0);
+        assert!(cache.next_leaving().is_some());
+
+        let (done, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            s.push_bits(0, CHUNK_SAMPLES, &words, 64).unwrap();
+            let _ = done.send(s);
+        });
+        let mut s = answer.recv_timeout(std::time::Duration::from_secs(20)).expect("it waits for the reader");
+        drop(cache);
+
+        // the next delivery that finds the cache free writes what the reader pushed out
+        s.push_bits(0, CHUNK_SAMPLES + 64, &[0], 64).unwrap();
+        assert!(reader.lock().next_leaving().is_none());
+    }
 }
