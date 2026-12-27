@@ -300,7 +300,7 @@ fn busy_lines_beside_a_silent_one_take_no_memory() {
     let registry = logica_protocols::registry();
     let sources = analog::sources();
     let mut checked = 0;
-    let mut check = |id: &str, roles: &[RoleSpec], make: Make| {
+    let mut check = |id: &str, roles: &[RoleSpec], make: Make<'_>| {
         let keys: Vec<&str> = roles.iter().map(|r| r.key.as_str()).collect();
         for silent in 0..=keys.len() {
             for rest in [false, true] {
