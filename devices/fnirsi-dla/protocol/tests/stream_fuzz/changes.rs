@@ -1,4 +1,4 @@
-//! Blocks of changes (issue #250, for testing only): the decoder against the reference encoder on
+//! Blocks of changes (ADR 0021): the decoder against the reference encoder on
 //! any signal, cut, dropped and flushed anywhere, and against a second reader written from the
 //! document alone on payloads that no encoder makes.
 
@@ -39,7 +39,10 @@ fn capture(rng: &mut Rng, mode: (Width, u32), words: u64) -> (Vec<Block>, Truth)
     let (width, apart) = mode;
     let samples = u64::from(32 / width.bits());
     let flush = [u64::MAX, 1 << 17, 4096, 300, 1][rng.below(5) as usize];
-    let (mut encoder, mut blocks, mut truth) = (encoder(mode, flush), Vec::new(), Truth::default());
+    // the link keeps up in some stretches, where a block goes out plain sooner
+    let plain_from = [1920, 512, 128, 8][rng.below(4) as usize];
+    let mut encoder = encoder(mode, flush).plain_when_easy(plain_from);
+    let (mut blocks, mut truth) = (Vec::new(), Truth::default());
     let mut out = |block: &Block| blocks.push(*block);
     let (mut word, mut index, mut clock, mut after_drop) = (rng.next() as u32, 0, 0, false);
     let mut again = [1u32, 1 << 31];
@@ -48,6 +51,7 @@ fn capture(rng: &mut Rng, mode: (Width, u32), words: u64) -> (Vec<Block>, Truth)
         let stretch = rng.range(1, 1_500).min(left);
         left -= stretch;
         let (kind, density) = (rng.below(6), rng.range(1, 40));
+        encoder.link_keeps_up(rng.chance(2));
         for _ in 0..stretch {
             let change = match kind {
                 0 => 0,

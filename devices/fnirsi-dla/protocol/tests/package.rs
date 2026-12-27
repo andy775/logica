@@ -5,7 +5,7 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use logica_fnirsi_dla_protocol::boot::{BOOTLOADER_MARK, PROTOCOL_VERSION, crc32};
-use logica_fnirsi_dla_protocol::design::INTERFACE;
+use logica_fnirsi_dla_protocol::design::{INTERFACE, INTERFACE_CHANGES};
 use logica_fnirsi_dla_protocol::ours::{MODEL_DLA16, MODEL_DLA32};
 use logica_fnirsi_dla_protocol::package::{
     MARK, MOST_APPLICATION_BYTES, MOST_BYTES, MOST_FPGA_BYTES, Package, PackageError, is_package,
@@ -330,8 +330,10 @@ fn an_empty_or_oversized_image_is_neither_written_nor_read() {
 
 #[test]
 fn the_writer_refuses_what_a_reader_would_and_a_pair_that_does_not_fit() {
-    let error = Package { interface: INTERFACE + 1, ..package() }.encode().unwrap_err();
-    assert_eq!(error, PackageError::OtherInterface { design: INTERFACE + 1 });
+    let design = INTERFACE_CHANGES + 1;
+    let error = Package { interface: design, ..package() }.encode().unwrap_err();
+    assert_eq!(error, PackageError::OtherInterface { design });
+    assert!(error.to_string().contains("cannot be a pair"), "{error}");
     let long = "x".repeat(33);
     for wrong in [
         Package { model: 0, ..package() },
@@ -365,7 +367,13 @@ fn a_package_is_for_one_model_and_a_test_for_none() {
     let error = Package::decode(&newer).unwrap().check_for(MODEL_DLA32, 1).unwrap_err();
     assert_eq!(error, PackageError::OldBootloader { need: 2, have: 1 });
 
-    let found = INTERFACE + 1;
+    // a design that sends blocks of changes goes with the same firmware, and this version reads it
+    for interface in [INTERFACE, INTERFACE_CHANGES] {
+        let file = Package { interface, ..package() }.encode().unwrap();
+        let read = Package::decode(&file).unwrap();
+        assert_eq!((read.interface, read.check_for(MODEL_DLA32, 1)), (interface, Ok(())));
+    }
+    let found = INTERFACE_CHANGES + 1;
     let newer = with(4, &found.to_le_bytes());
     let error = Package::decode(&newer).unwrap().check_for(MODEL_DLA32, 1).unwrap_err();
     assert_eq!(error, PackageError::NewerInterface { found });
