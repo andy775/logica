@@ -116,12 +116,12 @@ impl I2sMachine {
     fn step(&mut self, ed: &mut Edges, out: &mut Out) -> Res<bool> {
         let sl = self.slots;
         if !self.opened {
-            let first = ed.edge(sl.sck, 0)?;
+            let first = ed.await_edge(sl.sck, 0)?;
             out.open_packet(first.unwrap_or(self.start), "Audio");
             self.opened = true;
             return Ok(true);
         }
-        let Some(t) = ed.edge(sl.sck, self.next)? else { return Ok(false) };
+        let Some(t) = ed.await_edge(sl.sck, self.next)? else { return Ok(false) };
         if ed.level_after(sl.sck, self.next) != Level::High {
             // falling edge: nothing is read on it
             self.next += 1;

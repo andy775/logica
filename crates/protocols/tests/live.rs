@@ -105,28 +105,30 @@ fn a_decode_out_of_memory_keeps_everything_up_to_there() {
 #[test]
 fn a_decoder_that_waits_without_end_gives_up() {
     let reg = logica_protocols::registry();
-    // a clock on channel 0; the chip select chosen never moves
+    // the clock on channel 0 stops before its usual pace is known; the data goes on
     let levels = [logica_core::Level::Low; 3];
     let mut store = CaptureStore::new(&levels, Arc::new(MemFile::new()), 16, 64 << 20);
     let edges: Vec<u64> = (1..=300_000).map(|i| i * 4).collect();
-    store.push_edges(0, &edges).unwrap();
+    store.push_edges(0, &edges[..32]).unwrap();
+    store.push_edges(2, &edges).unwrap();
     store.finish(1_300_000).unwrap();
     let meta = logica_protocols::synth::GenCapture { sample_count: 1_300_000, ..(EXAMPLES[0].build)() };
     let mut meta = meta.meta();
     meta.channels = (0u32..3)
         .map(|index| logica_core::capture::ChannelInfo { index, ..meta.channels[0].clone() })
         .collect();
-    let r = roles(&[("clk", Some(0)), ("cs", Some(1)), ("mosi", Some(2))]);
+    let r = roles(&[("clk", Some(0)), ("cs", None), ("mosi", Some(2))]);
     let decode = |room: Room| {
         let mut got = DecodeResult::default();
         let dec = LiveDecode::new(&reg, &store, &meta, "spi", &r, &Default::default()).unwrap();
         (dec.finish(&store, 1_300_000, &mut got, room), got)
     };
-    let (end, got) = decode(Room { edges: 100_000, ..Room::default() });
+    // it ends before the list of edges could grow past what it may have
+    let (end, got) = decode(Room { edges: 1 << 17, ..Room::default() });
     let Err(Halt::Endless { at }) = end else { panic!("{end:?}") };
-    assert!((400_000..800_000).contains(&at), "{at}");
-    // chip select is active all the time, so what came until then is one long packet
-    assert_eq!((got.packets.len(), got.frames.is_empty()), (1, false));
+    assert!((1 << 18..1 << 19).contains(&at), "{at}");
+    // the two bytes that came are there
+    assert_eq!((got.packets.len(), got.frames.len()), (1, 2));
     // the edges it keeps count towards its memory
     let (end, _) = decode(Room { bytes: 1_000_000, ..Room::default() });
     assert!(matches!(end, Err(Halt::Full { .. })), "{end:?}");
