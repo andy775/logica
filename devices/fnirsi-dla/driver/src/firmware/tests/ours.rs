@@ -3,6 +3,7 @@
 //! is in `order.rs`. The images are made up.
 
 use logica_dla_bootloader::record::{KIND_OURS, scan};
+use logica_fnirsi_dla_protocol::design::INTERFACE_CHANGES;
 
 use super::*;
 use crate::boot_wire::{FPGA_WHOLE, WATCHDOG, crc32};
@@ -176,7 +177,7 @@ fn a_package_that_does_not_fit_is_refused_before_anything_is_written() {
         (Ours { model: 0xFC, ..good.clone() }.encode().unwrap(), "is for a FNIRSI DLA-16 Plus"),
         (Ours { test: true, ..good.clone() }.encode().unwrap(), "marked as a test"),
         (Ours { bootloader_protocol: 2, ..good }.encode().unwrap(), "Update the bootloader first"),
-        (with_interface(&whole, 2), "Update Logica"),
+        (with_interface(&whole, INTERFACE_CHANGES + 1), "Update Logica"),
         (damaged, "is damaged"),
         (whole[..whole.len() - 1].to_vec(), "is cut short"),
         (longer, "more bytes follow"),
@@ -208,7 +209,7 @@ fn what_a_running_analyser_says_is_used_before_it_is_restarted() {
         (&file, runs([0, 1, 0], 0xFC), "this is a FNIRSI DLA-16 Plus"),
         (&file, runs([0, 1, 0], 0x32), "unknown model"),
         (&Ours { test: true, ..good }.encode().unwrap(), None, "marked as a test"),
-        (&with_interface(&file, 2), None, "Update Logica"),
+        (&with_interface(&file, INTERFACE_CHANGES + 1), None, "Update Logica"),
     ] {
         let error = plan_unseen(file, runs).unwrap_err();
         assert!(error.0.contains(why), "{} does not say: {why}", error.0);
