@@ -7,6 +7,13 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ## [Unreleased]
 
+### Fixed
+
+- **A connected FNIRSI DLA is in the device list once.** It was there twice, the second time as one
+  that cannot be opened, and while the start screen or the analyser's panel was open everything
+  else in Logica waited for up to a second again and again. A second analyser now also appears
+  while the first is connected. (#437)
+
 ## [0.3.0] - 2026-12-27
 
 ### Added
