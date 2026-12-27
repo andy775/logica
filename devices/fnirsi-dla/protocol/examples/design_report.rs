@@ -7,7 +7,9 @@
 //! `design_report verilog release`: gateware/fast/rtl/fast_release_report.v, the same of the
 //! first release's builds (`design::fast_release`).
 //! `design_report verilog changes`: gateware/fast/rtl/fast_changes_report.v, the same of the test
-//! builds with blocks of changes (`design::fast_changes`; issue #250, never to be released).
+//! builds with blocks of changes (`design::fast_changes`; issue #250).
+//! `design_report verilog needed`: gateware/fast/rtl/fast_needed_report.v, the same of the builds
+//! that send them only when needed (`design::fast_needed`).
 //! `design_report check <file> <pattern 0|1> <calibrated 0|1>`: reads the words a simulation
 //! wrote (one hexadecimal word a line, the frame's words in order) with the reader the driver
 //! uses, says what it found and whether it is the report expected.
@@ -50,11 +52,22 @@ const CHANGES: Module = Module {
     name: "fast_changes_report",
     report: design::fast_changes,
     about: &[
-        "// The report of the test builds with blocks of changes (devices/fnirsi-dla/protocol,",
-        "// design::fast_changes; issue #250, never to be released), written by",
+        "// The report of the builds with blocks of changes (devices/fnirsi-dla/protocol,",
+        "// design::fast_changes; issue #250), written by",
         "// `cargo run -p logica-fnirsi-dla-protocol --example design_report verilog changes`: do not",
-        "// edit. As fast_release_report.v but for the name and the blocks it sends (tag 15), by which",
-        "// Logica tells it from the release's design and knows how to read it.",
+        "// edit. As fast_release_report.v but for the name, the blocks it sends (tag 15), by which Logica",
+        "// knows how to read it, and the interface (tag 14), by which an older one refuses it.",
+    ],
+};
+
+const NEEDED: Module = Module {
+    name: "fast_needed_report",
+    report: design::fast_needed,
+    about: &[
+        "// The report of the builds that send blocks of changes when needed (devices/fnirsi-dla/protocol,",
+        "// design::fast_needed; issue #250), written by",
+        "// `cargo run -p logica-fnirsi-dla-protocol --example design_report verilog needed`: do not",
+        "// edit. As fast_changes_report.v but for the name.",
     ],
 };
 
@@ -172,6 +185,7 @@ fn main() -> ExitCode {
             verilog(match args.get(1).map(String::as_str) {
                 Some("release") => &RELEASE,
                 Some("changes") => &CHANGES,
+                Some("needed") => &NEEDED,
                 _ => &FAST,
             });
             ExitCode::SUCCESS
@@ -188,7 +202,7 @@ fn main() -> ExitCode {
         },
         _ => {
             eprintln!(
-                "usage: design_report verilog [release|changes] | design_report check <file> <pattern 0|1> <calibrated 0|1>"
+                "usage: design_report verilog [release|changes|needed] | design_report check <file> <pattern 0|1> <calibrated 0|1>"
             );
             ExitCode::FAILURE
         }

@@ -407,6 +407,56 @@ fn a_block_that_saves_little_goes_out_plain() {
 }
 
 #[test]
+fn a_block_goes_out_plain_sooner_when_it_began_while_the_link_kept_up() {
+    // a change of one group in each of the first words, none after: 8 groups for the first word, 3
+    // for each of the first two changes, 2 for the others, each the one before the last again
+    let words = |changes: usize| {
+        let all: Vec<_> = (1..=changes).map(|at| (0, if at % 2 == 0 { 0x10 } else { 0x200 })).collect();
+        let mut words = words_with(MODES[1], &all);
+        let still = (words.last().unwrap() >> 24) * 0x0101_0101;
+        words.resize(600, still);
+        words
+    };
+    // told before each block's first word that the link keeps up, or not
+    let pack = |from: usize, words: &[u32], easy: &dyn Fn(usize) -> bool| {
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut encoder = encoder(MODES[1], u64::MAX).plain_when_easy(from);
+        for (at, &word) in words.iter().enumerate() {
+            encoder.link_keeps_up(easy(at));
+            encoder.push(word, at as u64, &mut |block| blocks.push(*block));
+        }
+        encoder.finish(&mut |block| blocks.push(*block));
+        assert_eq!(decoded(MODES[1], &blocks), words);
+        blocks.iter().map(|block| block[0] & FLAG_CHANGES == 0).collect::<Vec<_>>()
+    };
+    let used = |changes: usize| {
+        let mut encoder = encoder(MODES[1], u64::MAX);
+        for (at, word) in words(changes).into_iter().take(250).enumerate() {
+            encoder.push(word, at as u64, &mut |_| ());
+        }
+        encoder.used
+    };
+    // the most changes that stay under the limit, and one more
+    let most = (1..249).take_while(|&changes| used(changes) < 256).last().unwrap();
+    assert_eq!(pack(256, &words(most), &|_| true), [false], "under it, one block of changes");
+    assert_eq!(pack(256, &words(most + 1), &|_| true), [true, false], "from it the first 250 go plain");
+    assert_eq!(pack(256, &words(most + 1), &|_| false), [false], "not while the link does not keep up");
+    // only the block's first word counts
+    assert_eq!(pack(256, &words(most + 1), &|at| at == 0), [true, false]);
+    assert_eq!(pack(256, &words(most + 1), &|at| at != 0), [false]);
+    // a limit above the one there always is changes nothing
+    assert_eq!(pack(2_000, &mixed(5_000, 9), &|_| true), pack(SAVES_LITTLE, &mixed(5_000, 9), &|_| false));
+    // told nothing, the link does not keep up
+    let mut blocks = Vec::new();
+    let mut silent = encoder(MODES[1], u64::MAX).plain_when_easy(256);
+    for (at, &word) in words(most + 1).iter().enumerate() {
+        silent.push(word, at as u64, &mut |block: &Block| blocks.push(*block));
+    }
+    silent.finish(&mut |block| blocks.push(*block));
+    assert_eq!(blocks.len(), 1);
+}
+
+#[test]
 fn a_flush_sends_the_block_before_the_next_word() {
     for mode in MODES {
         let words = words_with(mode, &vec![(6, 1); 100]);

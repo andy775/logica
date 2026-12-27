@@ -331,10 +331,65 @@ pub fn start_mapped(divide: u32, top: u32, trigger: Option<Trigger>, map: &LaneM
 }
 
 /// The top's word of a start of the fast design (gateware/fast): the threshold's duty (bits
-/// 10:0) and sign (bit 11), and nothing else. The design reads no other bit, and this one never
-/// sets bit 12, the inputs design's test outputs: **the PWM outputs stay off**.
+/// 10:0) and sign (bit 11), and nothing else. The design reads no other bit but those of
+/// [`LinkLevels`], and neither sets bit 12, the inputs design's test outputs: **the PWM outputs stay
+/// off**.
 pub fn fast_top_word(duty: u16, sign: bool) -> u32 {
     u32::from(duty & 0x7FF) | u32::from(sign) << 11
+}
+
+/// Levels for one capture with a design that sends blocks of changes only when needed
+/// (gateware/fast, "Changes when needed"), in place of those it was built with: the bench's, which
+/// looks for the best ones, or those the rate asks for ([`LinkLevels::for_rate`]). They go into the
+/// start's word 1, on top of [`fast_top_word`], and only to a design that says it takes them
+/// (`design::Features::takes_levels`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinkLevels {
+    /// While the link keeps up, a block goes out plain from this many groups of 4 bits in its first
+    /// 250 words: a multiple of 128 up to 1,920, which means that changes are always sent.
+    pub plain_from: Option<u32>,
+    /// The link counts as behind from this many MiB held in the design's memory, a power of two ...
+    pub pressed_mib: Option<u32>,
+    /// ... until fewer than this many are held.
+    pub eased_mib: Option<u32>,
+}
+
+impl LinkLevels {
+    /// The levels the designs are built with (`fast_needed_top.v`).
+    pub const PRESSED_MIB: u32 = 32;
+    pub const EASED_MIB: u32 = 4;
+    /// [`LinkLevels::plain_from`] for changes wherever they save something, however the link does.
+    pub const ALWAYS_CHANGES: u32 = 1_920;
+    /// The most bytes of samples a second that go out plain without a drop: the release's top
+    /// rates. Of twice that plain blocks come faster than the design hands them on, however empty
+    /// its memory is (bench, 2026-12-27).
+    pub const PLAIN_BYTES_A_SECOND: f64 = 250e6;
+
+    /// The levels a capture needs in which each sample has `bits` bits: those the design was built
+    /// with up to [`Self::PLAIN_BYTES_A_SECOND`], and always changes above.
+    pub fn for_rate(samples_a_second: f64, bits: u32) -> Self {
+        let fits = samples_a_second * f64::from(bits) / 8.0 <= Self::PLAIN_BYTES_A_SECOND;
+        Self { plain_from: (!fits).then_some(Self::ALWAYS_CHANGES), ..Self::default() }
+    }
+
+    /// Bits 27:14 of the start's word 1. A field that is 0 leaves the design's own level.
+    pub fn bits(self) -> Result<u32, &'static str> {
+        let plain = self.plain_from.unwrap_or(0);
+        if self.plain_from.is_some_and(|from| from == 0 || from % 128 != 0 || from > 1_920) {
+            return Err("The level for plain blocks is a multiple of 128 from 128 to 1,920.");
+        }
+        // the memory has 512 MiB; the design counts words of 16 bytes
+        let log = |mib: Option<u32>| match mib {
+            None => Ok(0),
+            Some(mib) if mib.is_power_of_two() && mib <= 256 => Ok(16 + mib.trailing_zeros()),
+            Some(_) => Err("The memory's levels are powers of two from 1 to 256 MiB."),
+        };
+        let (pressed, eased) = (log(self.pressed_mib)?, log(self.eased_mib)?);
+        if self.eased_mib.unwrap_or(Self::EASED_MIB) > self.pressed_mib.unwrap_or(Self::PRESSED_MIB) {
+            return Err("The lower level of the memory is above the upper one.");
+        }
+        Ok((plain / 128) << 14 | pressed << 18 | eased << 23)
+    }
 }
 
 /// A start for the fast design (`gateware/fast`, `fast_top`): the threshold and the lane map,
@@ -550,6 +605,43 @@ mod tests {
         }
         assert_eq!(fast_top_word(384, false), InputsSetting::LOGIC_3V3.word());
         assert_eq!(fast_top_word(2047, true), 0xFFF);
+    }
+
+    #[test]
+    fn levels_for_the_link_stay_clear_of_the_threshold_and_the_test_outputs() {
+        let levels = |plain_from, pressed_mib, eased_mib| LinkLevels { plain_from, pressed_mib, eased_mib };
+        assert_eq!(LinkLevels::default().bits(), Ok(0), "as built");
+        // the release's top rates go by the built levels, the doubled ones always send changes
+        for (rate, bits) in [(500e6, 4), (250e6, 8), (125e6, 16), (62.5e6, 32), (1e6, 32)] {
+            assert_eq!(LinkLevels::for_rate(rate, bits), LinkLevels::default(), "{rate} {bits}");
+        }
+        for (rate, bits) in [(1e9, 4), (500e6, 8), (333.3e6, 8), (250e6, 16), (125e6, 32)] {
+            assert_eq!(LinkLevels::for_rate(rate, bits).bits(), Ok(15 << 14), "{rate} {bits}");
+        }
+        // the levels the design is built with, as the start says them: 2^21 and 2^18 words of 16 bytes
+        assert_eq!(levels(Some(1_024), Some(32), Some(4)).bits(), Ok(8 << 14 | 21 << 18 | 18 << 23));
+        for plain in (128..=1_920).step_by(128) {
+            for (pressed, eased) in (0..=8).flat_map(|p| (0..=p).map(move |e| (1 << p, 1 << e))) {
+                let bits = levels(Some(plain), Some(pressed), Some(eased)).bits().unwrap();
+                assert_eq!(bits & !(0x3FFF << 14), 0, "{plain} {pressed} {eased}");
+                assert_eq!(16 << (bits >> 18 & 31), u64::from(pressed) << 20);
+                assert_eq!(16 << (bits >> 23 & 31), u64::from(eased) << 20);
+            }
+        }
+        for wrong in [
+            levels(Some(0), None, None),
+            levels(Some(1_000), None, None),
+            levels(Some(2_048), None, None),
+            levels(None, Some(0), None),
+            levels(None, Some(3), None),
+            levels(None, Some(512), None),
+            levels(None, Some(8), Some(16)),
+            // against the level the design was built with
+            levels(None, Some(2), None),
+            levels(None, None, Some(64)),
+        ] {
+            assert!(wrong.bits().is_err(), "{wrong:?}");
+        }
     }
 
     #[test]
