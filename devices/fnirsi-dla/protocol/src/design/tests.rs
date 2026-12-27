@@ -357,6 +357,27 @@ fn the_release_report_is_the_words_its_builds_send() {
 }
 
 #[test]
+fn a_design_of_a_later_interface_is_told_apart_in_words() {
+    let of = |interface| {
+        let features = Features { interface, ..features() };
+        let words = Report { features, ..with_features() }.encode().unwrap();
+        Report::decode(&words).unwrap()
+    };
+    for known in [None, Some(INTERFACE)] {
+        assert_eq!(of(known).features.interface, known);
+        assert_eq!(of(known).too_new(), None);
+    }
+    let why = of(Some(INTERFACE + 1)).too_new().unwrap();
+    assert!(why.contains("interface 2") && why.contains("Update Logica"), "{why}");
+    let base = plain(&fast());
+    let tag = u32::from(TAG_INTERFACE) << 16;
+    for extra in [vec![tag], vec![tag | 1, 1, tag | 1, 1]] {
+        let words = seal(&[&base[2..base.len() - 1], &extra[..]].concat());
+        assert!(matches!(Report::decode(&words), Err(ReportError::Malformed(_))), "{extra:x?}");
+    }
+}
+
+#[test]
 fn the_rates_offered_are_read_or_refused_in_words() {
     let release = super::fast_release(false, true);
     let words = release.encode().unwrap();
@@ -400,6 +421,7 @@ fn features() -> Features {
         }),
         outputs: Some(OutputCaps { outputs: 4, unit_ps: 5_000, most_period: (1 << 28) - 1 }),
         settings: Some(SettingsCaps { version: SETTINGS_VERSION, status_words: 6, lanes_in_use: true }),
+        interface: None,
     }
 }
 
