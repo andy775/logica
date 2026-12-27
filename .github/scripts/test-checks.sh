@@ -290,6 +290,21 @@ expect_output 'the bootloader manifest holds another version' "holds version '0\
 git -C "$r" tag dla-bootloader-v0.3.1
 expect fail 'lightweight bootloader tag' "$release" dla-bootloader-v0.3.1 origin/main "$r"
 
+# --- DLA firmware tags ---
+mkdir -p "$r/firmware/application"
+printf '[package]\nname = "logica-dla-firmware"\nversion = "0.2.0"\n' >"$r/firmware/application/Cargo.toml"
+printf '# Changelog\n\n## [Unreleased]\n\n## [0.2.0] - 2027-01-05\n\n### Added\n\n- A firmware thing. (#8)\n' \
+  >"$r/firmware/application/CHANGELOG.md"
+git -C "$r" add -A && git -C "$r" commit -q -m 'chore(release): dla-firmware 0.2.0'
+git -C "$r" tag -a dla-firmware-v0.2.0 -m 0.2.0
+expect fail 'firmware tag not on the branch' "$release" dla-firmware-v0.2.0 origin/main "$r"
+git -C "$r" update-ref refs/remotes/origin/main HEAD
+expect_output 'firmware release notes are its changelog section' 'A firmware thing' "$release" dla-firmware-v0.2.0 origin/main "$r"
+git -C "$r" tag -a dla-firmware-v0.3.0 -m 0.3.0
+expect_output 'the firmware manifest holds another version' "holds version '0\.2\.0', not 0\.3\.0" \
+  bash -c "'$release' dla-firmware-v0.3.0 origin/main '$r' 2>&1 || true"
+expect fail 'a firmware tag has no pre-releases' "$release" dla-firmware-v0.2.0-rc.1 origin/main "$r"
+
 # --- dla-package-state.sh ---
 package="$repo/.github/scripts/dla-package-state.sh"
 r="$tmp/package"

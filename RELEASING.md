@@ -17,6 +17,7 @@ The first release is v0.1.0.
 - [The DLA's FPGA design](#the-dlas-fpga-design)
 - [Carrying an approved package](#carrying-an-approved-package)
 - [Bootloader releases](#bootloader-releases)
+- [DLA firmware releases](#dla-firmware-releases)
 - [Maintenance branches](#maintenance-branches)
 - [Supported versions](#supported-versions)
 - [Security releases](#security-releases)
@@ -86,6 +87,8 @@ interfaces; a change to them is noted in the changelog but is not a MAJOR change
 - **Bootloader tags** are `dla-bootloader-v` plus the bootloader's version
   (`dla-bootloader-v0.1.0`), signed and immutable in the same way
   ([Bootloader releases](#bootloader-releases)).
+- **DLA firmware tags** are `dla-firmware-v` plus the package's version (`dla-firmware-v0.1.0`),
+  signed and immutable in the same way ([DLA firmware releases](#dla-firmware-releases)).
 - The release workflow builds only from tags that match the release pattern:
 
   ```
@@ -241,8 +244,9 @@ carry one version of their own (ADR 0022), 0.1.0 at the first release.
 
 - **Version:** SemVer, in `firmware/application/Cargo.toml`; `scripts/set-version.mjs` leaves it
   alone. It changes in the pull request that makes a release of the package.
-- **Tag:** none. The package is released inside a release of Logica
-  ([below](#the-dlas-firmware-package)); `dla-firmware-vX.Y.Z` stays a proposal.
+- **Tag:** `dla-firmware-vX.Y.Z`, with releases of its own
+  ([below](#dla-firmware-releases)). Until the package is taken out of Logica's release workflow,
+  that can still carry one too ([below](#the-dlas-firmware-package)).
 - **Updates:** an analyser is compared with the package by what it holds, never by which number
   is higher: analysers from the bench say 0.2.0.
 
@@ -357,6 +361,53 @@ and its version should name what an analyser holds, not which release of the app
   ([Withdrawing a release](#withdrawing-a-release)): marked, followed by a fixed version, never
   deleted.
 
+## DLA firmware releases
+
+The firmware package for the DLA-32 Plus is released apart from Logica (ADR 0025), so that a new
+firmware or FPGA design needs no new Logica. The workflow `release-dla-firmware`
+(`.github/workflows/release-dla-firmware.yml`) builds it.
+
+- **Version:** [above](#the-dlas-firmware-version). `firmware/application/CHANGELOG.md` is the
+  package's changelog, and `firmware/application/needs.json` names the oldest Logica and
+  bootloader the package works with; change it when that changes.
+- **Release PR,** titled `chore(release): dla-firmware X.Y.Z`, with the `no-changelog` label: it
+  sets the version in `firmware/application/Cargo.toml` and renames `## [Unreleased]` in the
+  package's changelog to `## [X.Y.Z] - YYYY-MM-DD`, with a new empty `## [Unreleased]` above it.
+  The first release was prepared together with these rules.
+- **Tag** the merge commit, signed, with the changelog section as the message:
+  `git tag -s dla-firmware-vX.Y.Z --cleanup=verbatim -F <file>`, then
+  `git push origin dla-firmware-vX.Y.Z`.
+- **Build.** Approve the job "Make the DLA firmware package" for the environment `dla-build`. It
+  has the [FPGA design](#the-dlas-fpga-design) built, makes the package, attests the files and
+  prints their SHA-256. The result is a **draft** release `DLA firmware X.Y.Z`, never the latest
+  one, with `logica-dla32-X.Y.Z.fw`, both images, `-design.json`, the description
+  `logica-dla32-X.Y.Z.json` and `SHA256SUMS`.
+- **Test the draft's files.** They are what gets published. Tests count for an image by its
+  SHA-256: when both images equal tested ones and the bootloader is the same, install the draft's
+  `.fw` with the app, compare what the analyser holds, unplug it and plug it in once, and make one
+  capture per channel group. Otherwise all tests run again. A draft that fails is not published,
+  and its number is not used again.
+- **Sign the description,** which approves the release. In bash or zsh, with `gh` logged in, for
+  version 0.1.0:
+
+  ```sh
+  V=0.1.0; T=dla-firmware-v$V; D=$(mktemp -d)
+  gh release download "$T" --repo felix-homelab/logica --dir "$D"
+  (cd "$D" && shasum -a 256 -c SHA256SUMS)
+  gh attestation verify "$D/logica-dla32-$V.json" --repo felix-homelab/logica --source-ref "refs/tags/$T" \
+    --signer-workflow felix-homelab/logica/.github/workflows/release-dla-firmware.yml
+  ssh-keygen -Y sign -f "$(git config user.signingkey)" -n logica-dla-firmware "$D/logica-dla32-$V.json"
+  gh release upload "$T" "$D/logica-dla32-$V.json.sig" --repo felix-homelab/logica
+  ```
+
+  Stop if a command fails. The signature is `logica-dla32-X.Y.Z.json.sig`, beside the description,
+  made with the key that signs the tags. A run of the workflow stops at a signed draft.
+- **Publish:** `gh release edit "$T" --draft=false --latest=false`. Then check that
+  [the latest release](https://github.com/felix-homelab/logica/releases/latest) is still Logica's.
+- **A trial without a tag:** run the workflow by hand on `main`
+  (`gh workflow run release-dla-firmware.yml`). It makes the package as an artifact of the run and
+  publishes nothing.
+
 ## Maintenance branches
 
 - `release/<major>.<minor>` is created from the latest tag of that minor when its first patch
@@ -402,7 +453,8 @@ When a release turns out to be broken:
 
 Logica has one maintainer, who holds every role:
 
-- **Release manager:** merges the release PRs, creates and signs every `v*` and `dla-bootloader-v*` tag, publishes the
+- **Release manager:** merges the release PRs, creates and signs every `v*`, `dla-bootloader-v*` and
+  `dla-firmware-v*` tag, publishes the
   drafts, runs the checklist and owns the release issue.
 - **Tester:** runs the manual tests and the benchmarks on the release candidate, on Windows and
   Linux, and records the results in the release issue.
