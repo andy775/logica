@@ -57,6 +57,11 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   long JTAG shift, in parts of 4,096 bits. The title of an I2C transaction names its first 100 transfers. Zoomed out, the
   waveform over millions of decoded bytes is drawn in a fraction of the time. (#405)
 
+- **Samples a DLA dropped at the very end of a capture are reported.** A drop that reached the capture's
+  end gave no warning, or was missing from the count, while the levels were held over it. A capture that
+  ends with an error, such as an unplugged analyser, now also says what was dropped before that. Tested
+  on the computer; the missing report was seen on a DLA-32 Plus. (#415)
+
 - **The window's minimap no longer costs samples of a fast capture.** While a capture ran, the
   minimap's overview read back more of it from the disk the longer it was, the window asked again before it
   had its answer, and Logica took in nothing meanwhile: with 8 busy

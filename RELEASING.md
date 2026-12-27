@@ -265,7 +265,8 @@ node scripts/gateware-build.mjs --commit <40 hex digits> --out target/dla-releas
   second: GitHub also serves commits of forks under this repository's address.
 - [What the result must be like](gateware/README.md#the-build-for-a-release) is in
   `gateware/release.json`. A run that fails keeps nothing and says what to do.
-- **Limits:** a build that waits for 10 minutes, or is not done after 30, is cancelled. A run that is
+- **Limits:** a build that waits for 10 minutes, or is not done after 30 for each placement it
+  tries (`seeds`), is cancelled. A run that is
   itself stopped, with Ctrl+C for example, leaves its build running on the server.
 
 ## Carrying an approved package

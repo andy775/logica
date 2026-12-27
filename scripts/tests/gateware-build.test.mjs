@@ -124,6 +124,12 @@ test('no runner, a queue that never moves, a build that never ends', async (t) =
     assert.ok(cancelled(await fails(t, { 'GET /api/builds/17': { id: 17, state } }, /still waits after .* Build 17 was cancelled/)));
   }
   assert.ok(cancelled(await fails(t, { 'GET /api/builds/17': { id: 17, state: 'building' } }, /is not done after .* Build 17 was cancelled/)));
+  // four placements get four times as long
+  const repo = repository(t);
+  repo.first = repo.commit({ 'gateware/release.json': JSON.stringify({ ...PINS, seeds: 4 }) });
+  const began = Date.now();
+  await fails(t, { 'GET /api/builds/17': { id: 17, state: 'building' } }, /is not done after .* 4 placement/, { repo });
+  assert.ok(Date.now() - began >= 4 * FAST.build);
 });
 
 test('a build that fails says where, on one line, without the address', async (t) => {
