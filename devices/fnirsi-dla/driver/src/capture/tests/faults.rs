@@ -366,6 +366,35 @@ fn an_analyser_unplugged_mid_capture_keeps_what_came_and_says_so() {
 }
 
 #[test]
+fn a_capture_that_fails_says_what_was_dropped_before_that() {
+    let (mut blocks, mut encoder) = (Vec::new(), Encoder::new(Width::W16));
+    for index in 0..3_000u64 {
+        encoder.push(u32::from(index % 3 == 1) << 9, &mut |b| blocks.push(*b));
+    }
+    encoder.drop_samples(1_000, &mut |b| blocks.push(*b));
+    let before = blocks.len();
+    for index in 4_000..40_000u64 {
+        encoder.push(u32::from(index % 3 == 1) << 9, &mut |b| blocks.push(*b));
+    }
+    for (fault, says) in [
+        (StreamFault::Unplugged, "not connected"),
+        (StreamFault::Stalled, "stalled"),
+        (StreamFault::Silent, "stopped sending"),
+    ] {
+        // the drop is known once the block after it came, and that is what the capture holds of it
+        for (came, reported) in [(before, false), (before + 4, true)] {
+            let mut faulty = Faulty::new(&blocks).with_stream(came * BLOCK_BYTES, fault);
+            let mut sink = Recorder::default();
+            let error = run(&mut device(&mut faulty), &mut sink, &StopSignal::new()).unwrap_err();
+            assert!(error.0.contains(says), "{}", error.0);
+            let note = sink.notes.iter().find(|note| note.contains("dropped 1000 samples in one place"));
+            assert_eq!(note.is_some(), reported, "{says}, {came} blocks: {:?}", sink.notes);
+            assert_eq!(sink.end > 3_000, reported, "{says}, {came} blocks: {}", sink.end);
+        }
+    }
+}
+
+#[test]
 fn a_stalled_stream_endpoint_ends_the_capture_keeps_the_samples_and_a_new_capture_starts() {
     let mut faulty = Faulty::new(&blocks_of(200_000)).with_stream(12 * BLOCK_BYTES, StreamFault::Stalled);
     let mut sink = Recorder::default();

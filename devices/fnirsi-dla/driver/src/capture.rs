@@ -933,14 +933,17 @@ impl Feeder {
     }
 
     /// Of `samples` missing from sample time `at` on, what the capture keeps: its place in the
-    /// capture and the count. `None` when all of it was before the capture.
+    /// capture and the count. `None` when all of it was before the capture or after its end.
     fn kept_of(&self, at: u64, samples: u64) -> Option<(u64, u64)> {
         let Some(base) = self.base else { return Some((0, samples)) };
         let before = base.saturating_sub(at);
         if self.skip > 0 && before >= samples {
             return None;
         }
-        Some((at.saturating_sub(base), if self.skip > 0 { samples - before } else { samples }))
+        let place = at.saturating_sub(base);
+        // what is missing after the capture's end is not of the capture
+        let room = self.wanted.checked_sub(place).filter(|&room| room > 0)?;
+        Some((place, (if self.skip > 0 { samples - before } else { samples }).min(room)))
     }
 
     /// The same with the place and the count in sample times.
@@ -1194,8 +1197,8 @@ impl Intake {
                 Item::Block(taken) => {
                     failed = feeder.block(taken.first, runs, sink).err();
                     runs.clear();
-                    // a block that completed the capture says no more, but for the trigger it holds
-                    if failed.is_none() && (!feeder.done() || (taken.trigger && !*fired)) {
+                    // also of a block that completed the capture: samples dropped before it may be in it
+                    if failed.is_none() {
                         failed = take(feeder, fired, &taken, sink).err();
                     }
                 }
@@ -1229,7 +1232,8 @@ fn take(
     if let Some(gap) = &taken.gap {
         if gap.blocks > 0 {
             feeder.lost(gap, taken.sequence);
-        } else {
+        } else if !(taken.last && taken.samples == 0) {
+            // (with no sample after it, the capture ended before the drop)
             feeder.dropped(gap.at, gap.samples);
         }
     }
@@ -1626,6 +1630,23 @@ impl<L: Link + Send> OurAnalyser<L> {
         });
         let _ = firmware.hspi_stop();
         let held_up = firmware.held_up();
+        // said also when the capture failed: what came before that is kept
+        if let Some(message) = feeder.drop_note() {
+            sink.note(Note { level: NoteLevel::Warning, message });
+            if plan.packs {
+                sink.note(Note {
+                    level: NoteLevel::Info,
+                    message: format!(
+                        "{} MS/s is above what the {}-channel mode passes on for any signal: there it is gap-free only while the signal changes seldom enough to pack, and where it changed faster for longer than the analyser's memory takes up, the design dropped whole blocks. A lower rate, or fewer channels, keeps every sample.",
+                        config.sample_rate_hz / 1e6,
+                        width.bits()
+                    ),
+                });
+            }
+        }
+        if let Some(message) = feeder.loss_note() {
+            sink.note(Note { level: NoteLevel::Warning, message });
+        }
         if let Some(error) = wrong {
             return Err(held_up.map_or(error, |held| lost_while_held_up(held, None)));
         }
@@ -1643,22 +1664,6 @@ impl<L: Link + Send> OurAnalyser<L> {
                 level: NoteLevel::Warning,
                 message: format!("The design's stop did not go: {error}"),
             });
-        }
-        if let Some(message) = feeder.drop_note() {
-            sink.note(Note { level: NoteLevel::Warning, message });
-            if plan.packs {
-                sink.note(Note {
-                    level: NoteLevel::Info,
-                    message: format!(
-                        "{} MS/s is above what the {}-channel mode passes on for any signal: there it is gap-free only while the signal changes seldom enough to pack, and where it changed faster for longer than the analyser's memory takes up, the design dropped whole blocks. A lower rate, or fewer channels, keeps every sample.",
-                        config.sample_rate_hz / 1e6,
-                        width.bits()
-                    ),
-                });
-            }
-        }
-        if let Some(message) = feeder.loss_note() {
-            sink.note(Note { level: NoteLevel::Warning, message });
         }
         if waits_for_trigger && !fired {
             let levels = config.trigger.as_ref().map_or(0, |trigger| trigger.levels.len());

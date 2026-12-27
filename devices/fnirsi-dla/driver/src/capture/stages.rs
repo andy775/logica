@@ -576,8 +576,8 @@ fn feeding(shared: &Shared, width: Width, feeder: &mut Feeder, fired: &mut bool,
                         }
                     };
                     failed = failed.or(fed.err());
-                    // a block that completed the capture says no more, but for the trigger it holds
-                    if failed.is_none() && (!feeder.done() || (taken.trigger && !*fired)) {
+                    // also of a block that completed the capture: samples dropped before it may be in it
+                    if failed.is_none() && (goes || (taken.trigger && !*fired)) {
                         failed = take(feeder, fired, &taken, sink).err();
                     }
                 }
