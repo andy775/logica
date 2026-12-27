@@ -9,6 +9,12 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Changed
 
+- **Fast, busy signals on 16 and 32 channels of a DLA with Logica's firmware take the computer much less
+  work,** so that captures of them should no longer fall behind and lose samples. On the computer
+  alone Logica now takes in a random 32-channel signal 14 times faster, well above the analyser's 50 MS/s;
+  before it was below. Files are the same size. On a DLA-32 Plus, captures of 32 busy channels had every
+  edge right that was compared, also one that keeps only its newest part. (#410)
+
 - **An analyser whose FPGA design is newer than this version of Logica says so,** and asks for an
   update of Logica. Before, it asked for a firmware update, which would not have helped. No such
   design is released yet. Tested with a pretend analyser; not run on a device. (#401)
