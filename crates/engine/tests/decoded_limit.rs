@@ -56,6 +56,7 @@ struct Bus {
     info: DeviceInfo,
     samples: Arc<AtomicU64>,
     end: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
 }
 
 /// The words of one block: per channel, a bit per sample.
@@ -97,7 +98,10 @@ impl Device for Bus {
             })
             .collect();
         sink.begin(&channels, &[Level::Low, Level::High, Level::Low, Level::Low], 250e6)?;
-        let words = block();
+        let mut words = block();
+        if self.held.load(Ordering::SeqCst) {
+            words[1].fill(0);
+        }
         let mut at = 0;
         while !stop.is_stopped() && !self.end.load(Ordering::SeqCst) {
             if at >= self.samples.load(Ordering::SeqCst) {
@@ -118,6 +122,8 @@ impl Device for Bus {
 struct BusDriver {
     samples: Arc<AtomicU64>,
     end: Arc<AtomicBool>,
+    /// Whether chip select is held active from the start instead of framing the transfers.
+    held: Arc<AtomicBool>,
 }
 
 impl VirtualDriver for BusDriver {
@@ -136,7 +142,8 @@ impl VirtualDriver for BusDriver {
     fn open(&self, _: &str) -> Result<Box<dyn Device>, DeviceError> {
         let inner = logica_synthetic::SyntheticDriver.open("synthetic/mix")?;
         let info = self.enumerate().remove(0);
-        Ok(Box::new(Bus { inner, info, samples: self.samples.clone(), end: self.end.clone() }))
+        let (samples, end) = (self.samples.clone(), self.end.clone());
+        Ok(Box::new(Bus { inner, info, samples, end, held: self.held.clone() }))
     }
 }
 
@@ -147,7 +154,10 @@ fn run(e: &mut Engine, command: &str, input: Value) -> Value {
 
 /// An engine whose decoders may take `limit` bytes together, with a capture of the bus running.
 fn start(limit: u64, keep: Value) -> (Engine, BusDriver, Value) {
-    let bus = BusDriver::default();
+    start_on(BusDriver::default(), limit, keep)
+}
+
+fn start_on(bus: BusDriver, limit: u64, keep: Value) -> (Engine, BusDriver, Value) {
     let guard = GuardConfig { decoded_end: limit, ..GuardConfig::default() };
     let mut e = Engine::new(EngineConfig { synthetic: true, guard, ..EngineConfig::default() });
     e.add_driver(Box::new(bus.clone()));
@@ -236,6 +246,22 @@ fn a_long_decode_never_asks_for_much_memory_at_once() {
     // as one list these frames alone are 150 MB, and their edges 200 MB
     let largest = LARGEST.load(Ordering::SeqCst);
     assert!(largest < 20 << 20, "{largest} bytes in one request");
+}
+
+#[test]
+fn a_chip_select_held_active_is_decoded_as_it_comes() {
+    let (mut e, bus, id) =
+        start_on(BusDriver { held: Arc::new(true.into()), ..BusDriver::default() }, u64::MAX, Value::Null);
+    spi(&mut e, &id);
+    record(&mut e, &bus, 5_000);
+    let first = count(&decoder(&mut e, 0));
+    record(&mut e, &bus, 10_000);
+    let second = count(&decoder(&mut e, 0));
+    // all but the last bytes, long before the packet ends
+    assert!(first > 5_000 * 64 - 1_024 && second > 10_000 * 64 - 1_024, "{first} {second}");
+    let c = end(&mut e, &bus);
+    let d = &c["decoders"][0];
+    assert_eq!((count(d), &d["packets"], &d["notes"]), (10_000 * 64, &json!(1), &json!([])));
 }
 
 #[test]

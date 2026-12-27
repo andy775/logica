@@ -397,8 +397,11 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   capture: everything decoded, of all captures together, takes at most a quarter of the machine's
   memory and at most 6 GB (`GuardConfig::decoded_end`; about 175 bytes a byte of an SPI bus). A
   decoder or analog channel that reaches it stops there with a note that says why; what it decoded
-  stays, and the capture goes on. A decode also stops when it has kept 2^27 edges of one channel
-  while it waited for a packet to end, as SPI does on a chip select that never moves. Frames,
+  stays, and the capture goes on. A packet that never ends (SPI
+  with a chip select held active, a JTAG shift that goes on) is given out in parts, so its bytes
+  appear while it runs and what a decoder keeps stays small (`crates/protocols/tests/endless.rs`
+  holds every decoder to that). As a last resort a decode stops before the edges it keeps of one
+  channel would pass 2^27. Frames,
   packets and points are lists of pieces (`crates/protocols/src/pieces.rs`), and a decoder gets the
   edges of a finished capture in batches too: the app's allocator refuses about 2 GB in one request
   and ends the process, and a `Vec` asks for twice its size each time it is full.

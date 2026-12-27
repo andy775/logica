@@ -417,8 +417,8 @@ pub fn decode_store_from(
 pub struct Room {
     /// What it decoded and the edges it keeps, together.
     pub bytes: usize,
-    /// Edges of one channel it keeps while it waits. They are one list, so this bounds the largest
-    /// piece of memory it asks for: 1 GB with the default.
+    /// Edges of one channel it keeps while it waits. They are one list that doubles when it is
+    /// full, so this bounds the largest piece of memory it asks for: 1 GB with the default.
     pub edges: usize,
 }
 
@@ -427,6 +427,9 @@ impl Default for Room {
         Room { bytes: usize::MAX, edges: 1 << 27 }
     }
 }
+
+/// Most edges a live decode takes in at once.
+const BATCH: usize = 1 << 16;
 
 /// Why a decode ended before the capture did. What it decoded before that is kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -516,17 +519,18 @@ impl LiveDecode {
         let failed = |e: StoreError| Halt::Failed(e.to_string());
         let mut merger = store.merger(&self.slots, self.pos, count).map_err(failed)?;
         let before = (into.frames.len(), into.packets.len(), into.notes.len(), into.points.len());
-        while let Some(b) = merger.next_batch(1 << 16, Sample::MAX).map_err(failed)? {
+        while let Some(b) = merger.next_batch(BATCH, Sample::MAX).map_err(failed)? {
             self.decoder.limit(room.bytes.saturating_sub(into.bytes()));
             self.decoder.push(&b);
             let mut o = self.decoder.drain();
-            let (most, all) = self.decoder.waiting();
-            if o.full.is_none() && into.bytes() + all * size_of::<Sample>() >= room.bytes {
+            let (most, kept) = self.decoder.waiting();
+            if o.full.is_none() && into.bytes() + kept >= room.bytes {
                 o.full = Some(b.end);
             }
             let halt = match o.full {
                 Some(at) => Some(Halt::Full { at }),
-                None if most >= room.edges => Some(Halt::Endless { at: b.end }),
+                // before the next batch could make the list grow past it
+                None if most + BATCH > room.edges => Some(Halt::Endless { at: b.end }),
                 None => None,
             };
             collect_into(into, o);
@@ -559,9 +563,9 @@ impl LiveDecode {
         full.map_or(Ok(()), |at| Err(Halt::Full { at }))
     }
 
-    /// Memory the edges it keeps while it waits take.
+    /// Memory of what it keeps while it waits: edges and the open packet.
     pub fn bytes(&self) -> usize {
-        self.decoder.waiting().1 * size_of::<Sample>()
+        self.decoder.waiting().1
     }
 }
 

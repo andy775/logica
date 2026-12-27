@@ -9,12 +9,25 @@ use crate::calc::{ClockEdge, spi_mode, spi_mode_parts};
 use crate::format::{self, char_of, hex2};
 use crate::num;
 use crate::protocol::{DetectContext, DetectorOutput, Protocol, ProtocolInfo, symptoms};
-use crate::stream::{DecoderSetup, Edges, Machine, NewFrame, Out, Res, StreamDecoder, decoder, run_steps};
+use crate::stream::{
+    DecoderSetup, Edges, Machine, NewFrame, Out, Pending, Res, StreamDecoder, decoder, run_steps,
+};
 use crate::types::*;
 use crate::window::WinChannel;
 
 /// Clock edges learned from before the typical clock gap is fixed (no chip select, `docs/architecture.md`).
 pub const TYPICAL_GAP_EDGES: u64 = 4096;
+/// Words given out at once while a frame goes on. A chip select that is held active for the whole
+/// capture is one frame, so its words cannot wait for its end.
+const PART_WORDS: u64 = 256;
+
+/// The part of a frame that was given out already.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct Given {
+    /// Sampling clock edges, and the last of them.
+    clocks: u64,
+    last: Sample,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Line {
@@ -44,11 +57,18 @@ pub struct SpiMachine {
     lines: Vec<Line>,
     start: Sample,
     stats_lists: bool,
-    // with chip select
     cs_next: u64,
+    /// Where the frame being read begins.
     window_start: Option<Sample>,
-    /// Whether chip select was seen to become active there (it may be active from the start).
+    /// Whether it surely begins there: chip select may be active from the start, and the first
+    /// burst may have begun before the decode did.
     window_seen: bool,
+    /// Index of the frame's next sampling clock edge.
+    #[serde(default)]
+    from: Option<u64>,
+    /// What was given out of it, when it is longer than [`PART_WORDS`].
+    #[serde(default)]
+    given: Option<Given>,
     // without chip select
     typical: Option<u64>,
     burst_first: u64,
@@ -84,6 +104,8 @@ impl SpiMachine {
             cs_next: 0,
             window_start: cs.and_then(|(_, level)| (level == cs_active).then_some(start)),
             window_seen: false,
+            from: None,
+            given: None,
             typical: None,
             burst_first: 0,
             scan: 0,
@@ -91,22 +113,26 @@ impl SpiMachine {
         }
     }
 
-    /// Decodes one frame: the sampling clock edges `s` inside `[w0, w1]`. `whole` when `w0` is
-    /// surely where it begins.
+    /// Decodes a frame, or what is left of it: the sampling clock edges `s` inside `[w0, w1]`.
+    /// With `more` the frame goes on, and the last of `s` is the clock after these words. `whole`
+    /// when `w0` is surely where it begins.
     fn frame(
         &mut self,
         ed: &Edges,
         (w0, w1, whole): (Sample, Sample, bool),
         s: &[Sample],
+        more: bool,
         out: &mut Out,
     ) -> Res<()> {
         let word = self.word as usize;
+        let given = self.given;
+        let n = s.len() - usize::from(more);
         // read everything first
         let mut words: Vec<Vec<(u64, u32)>> = Vec::with_capacity(self.lines.len());
         for line in &self.lines {
             let mut list = Vec::new();
             let mut j = 0;
-            while j + word <= s.len() {
+            while j + word <= n {
                 let (mut v, mut racy) = (0u64, 0u32);
                 for b in 0..word {
                     let at = s[j + b];
@@ -123,23 +149,26 @@ impl SpiMachine {
             words.push(list);
         }
         // commit
-        if self.stats_lists {
-            self.stats.pulses_per_frame.push(s.len());
+        let before = given.map_or(0, |g| g.clocks);
+        if self.stats_lists && !more {
+            self.stats.pulses_per_frame.push(usize::try_from(before).unwrap_or(usize::MAX - n) + n);
         }
+        self.given = more.then(|| Given { clocks: before + n as u64, last: s[n - 1] });
         if s.is_empty() {
             return Ok(());
         }
-        if whole {
-            out.start_point(w0, true);
+        if given.is_none() {
+            if whole {
+                out.start_point(w0, true);
+            }
+            out.open_packet(w0, if self.cs.is_some() { "Chip-select frame" } else { "Clock burst" });
         }
-        out.open_packet(w0, if self.cs.is_some() { "Chip-select frame" } else { "Clock burst" });
         let spacing = if s.len() > 1 { (s[s.len() - 1] - s[0]) as f64 / (s.len() - 1) as f64 } else { 4.0 };
-        for (wi, j) in (0..).zip((0..).step_by(word).take_while(|j| j + word <= s.len())) {
+        for (wi, j) in (0..).zip((0..).step_by(word).take_while(|j| j + word <= n)) {
             out.start_point(s[j], false);
-            let start = if j == 0 {
-                (w0 as f64).max(s[0] as f64 - spacing / 2.0)
-            } else {
-                (s[j - 1] + s[j]) as f64 / 2.0
+            let start = match if j == 0 { given.map(|g| g.last) } else { Some(s[j - 1]) } {
+                Some(previous) => (previous + s[j]) as f64 / 2.0,
+                None => (w0 as f64).max(s[0] as f64 - spacing / 2.0),
             };
             let last = s[j + word - 1] as f64;
             let end = if j + word < s.len() {
@@ -149,7 +178,7 @@ impl SpiMachine {
             };
             for (li, line) in self.lines.iter().enumerate() {
                 let (v, racy) = words[li][wi];
-                if j == 0 && self.stats_lists {
+                if j == 0 && given.is_none() && self.stats_lists {
                     self.stats.first_words[li].push(v);
                 }
                 let h = if self.word <= 8 {
@@ -194,7 +223,10 @@ impl SpiMachine {
                 }
             }
         }
-        let rest = s.len() % word;
+        if more {
+            return Ok(());
+        }
+        let rest = n % word;
         if rest > 0 {
             self.stats.leftovers += 1;
             out.add(
@@ -210,7 +242,7 @@ impl SpiMachine {
                     ProblemCode::Incomplete,
                     format!(
                         "{} clock pulses in this frame, which is not a multiple of {}.",
-                        s.len(),
+                        before + n as u64,
                         self.word
                     ),
                 )),
@@ -220,25 +252,47 @@ impl SpiMachine {
         Ok(())
     }
 
-    /// Sampling clock edges with samples in `[w0, w1]`.
-    fn sampling_edges(&self, ed: &Edges, w0: Sample, w1: Sample) -> Res<Vec<Sample>> {
-        let mut k = ed.lower_bound(0, w0)?;
+    /// The index of the frame's next sampling clock edge, where the frame's clock edges begin at
+    /// index `first`.
+    fn next_sampling(&mut self, ed: &Edges, first: u64) -> u64 {
+        *self.from.get_or_insert(first + u64::from(ed.level_after(0, first) != self.sample_level))
+    }
+
+    /// The sampling clock edges from index `k` up to sample `w1`.
+    fn sampling_edges(ed: &Edges, mut k: u64, w1: Sample) -> Res<Vec<Sample>> {
         let mut s = Vec::new();
         while let Some(e) = ed.edge(0, k)? {
-            if e > w1 {
+            s.push(e);
+            // every other edge is one
+            if e >= w1 || ed.count(0) <= k + 2 {
+                if e > w1 {
+                    s.pop();
+                }
                 break;
             }
-            if ed.level_after(0, k) == self.sample_level {
-                s.push(e);
-            }
-            k += 1;
+            k += 2;
         }
         Ok(s)
     }
 
+    /// Clock edges a part of a frame takes.
+    fn part_edges(&self) -> u64 {
+        2 * PART_WORDS * u64::from(self.word)
+    }
+
+    /// Gives out the words of the frame before its clock edge `end`, at sample `at`.
+    fn give_part(&mut self, w0: Sample, from: u64, end: u64, ed: &mut Edges, out: &mut Out) -> Res<bool> {
+        let Some(at) = ed.edge(0, end)? else { return Ok(false) };
+        let s = Self::sampling_edges(ed, from, at)?;
+        self.frame(ed, (w0, at, self.window_seen), &s, true, out)?;
+        self.from = Some(end);
+        ed.release_before(at);
+        Ok(true)
+    }
+
     fn step_cs(&mut self, cs: usize, ed: &mut Edges, out: &mut Out) -> Res<bool> {
         let Some(w0) = self.window_start else {
-            let Some(e) = ed.edge(cs, self.cs_next)? else { return Ok(false) };
+            let Some(e) = ed.await_edge(cs, self.cs_next)? else { return Ok(false) };
             if ed.level_after(cs, self.cs_next) == self.cs_active {
                 self.window_start = Some(e);
                 self.window_seen = true;
@@ -246,14 +300,32 @@ impl SpiMachine {
             self.cs_next += 1;
             return Ok(true);
         };
-        let closing = ed.edge(cs, self.cs_next)?;
+        let first = ed.lower_bound(0, w0)?;
+        let from = self.next_sampling(ed, first);
+        let closing = ed.edge(cs, self.cs_next);
+        let end = from + self.part_edges();
+        if ed.count(0) > end {
+            // every edge received is before a closing one that is not
+            let inside = match (closing, ed.edge(0, end)?) {
+                (Ok(Some(c)), Some(at)) => at <= c,
+                _ => true,
+            };
+            if inside {
+                return self.give_part(w0, from, end, ed, out);
+            }
+        }
+        if closing.is_err() && ed.count(0) <= from {
+            // no clock yet: what the other lines did until now does not matter
+            ed.release_before(ed.known_end());
+        }
+        let closing = closing?;
         let w1 = closing.unwrap_or(ed.known_end());
         // every edge up to and including the closing sample must be in: a clock edge on the very
         // sample where chip select ends still belongs to the frame
         ed.level_at(0, w1)?;
-        let s = self.sampling_edges(ed, w0, w1)?;
-        self.frame(ed, (w0, w1, self.window_seen), &s, out)?;
-        self.window_start = None;
+        let s = if ed.count(0) > from { Self::sampling_edges(ed, from, w1)? } else { Vec::new() };
+        self.frame(ed, (w0, w1, self.window_seen), &s, false, out)?;
+        (self.window_start, self.from) = (None, None);
         if closing.is_none() {
             return Ok(false);
         }
@@ -268,6 +340,7 @@ impl SpiMachine {
             None => {
                 // learn the typical gap from the first clock edges
                 let mut e = Vec::new();
+                ed.await_edge(0, 0)?;
                 for i in 0..TYPICAL_GAP_EDGES {
                     match ed.edge(0, i)? {
                         Some(x) => e.push(x),
@@ -285,24 +358,34 @@ impl SpiMachine {
             }
         };
         let limit = (8 * typical).max(4);
-        let Some(first) = ed.edge(0, self.burst_first)? else { return Ok(false) };
-        if self.scan < self.burst_first {
-            self.scan = self.burst_first;
-        }
+        let w0 = match self.window_start {
+            Some(w0) => w0,
+            None => {
+                let Some(first) = ed.await_edge(0, self.burst_first)? else { return Ok(false) };
+                // the first burst may have begun before the decode did
+                self.window_seen = self.burst_first > 0 || first - self.start > limit;
+                self.scan = self.burst_first;
+                *self.window_start.insert(first.saturating_sub(typical).max(self.start))
+            }
+        };
+        let from = self.next_sampling(ed, self.burst_first);
+        let end = from + self.part_edges();
         // find where the burst ends: the next gap longer than the limit
         let last = loop {
-            let cur = ed.edge(0, self.scan)?.unwrap_or(first);
-            match ed.edge(0, self.scan + 1)? {
-                Some(next) if next - cur <= limit => self.scan += 1,
+            let Some(cur) = ed.edge(0, self.scan)? else { return Ok(false) };
+            if self.scan >= end {
+                return self.give_part(w0, from, end, ed, out);
+            }
+            match ed.edge(0, self.scan + 1) {
+                Ok(Some(next)) if next - cur <= limit => self.scan += 1,
+                // the next edge is yet to come, but it can still be near enough
+                Err(Pending) if ed.known_end() - cur <= limit => return Err(Pending),
                 _ => break cur,
             }
         };
-        let w0 = first.saturating_sub(typical).max(self.start);
-        let w1 = last + typical;
-        let s = self.sampling_edges(ed, first, last)?;
-        // the first burst may have begun before the decode did
-        let whole = self.burst_first > 0 || first - self.start > limit;
-        self.frame(ed, (w0, w1, whole), &s, out)?;
+        let s = if self.scan >= from { Self::sampling_edges(ed, from, last)? } else { Vec::new() };
+        self.frame(ed, (w0, last + typical, self.window_seen), &s, false, out)?;
+        (self.window_start, self.from) = (None, None);
         self.burst_first = self.scan + 1;
         ed.release_index(0, self.burst_first);
         ed.release_before(last + 1);

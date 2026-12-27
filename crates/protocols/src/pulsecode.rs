@@ -436,14 +436,14 @@ impl PulseMachine {
         let idle = self.cfg.idle.level();
         let i = self.i;
         if p.level(i) == idle {
-            self.i += 1;
+            self.go_to(i + 1, ed);
             return Ok(true);
         }
         if let Some(min_idle) = self.cfg.min_idle_us
             && i > 0
             && p.len(i - 1)? < min_idle * self.per_us * (1.0 - self.tol)
         {
-            self.i += 1;
+            self.go_to(i + 1, ed);
             return Ok(true);
         }
         let mut best: Option<Matched> = None;
@@ -458,16 +458,21 @@ impl PulseMachine {
             }
         }
         let Some(m) = best else {
-            self.i += 1;
+            self.go_to(i + 1, ed);
             return Ok(true);
         };
         if i > 0 {
             out.start_point(m.start, true);
         }
         self.emit(&m, out);
-        self.i = m.next;
-        ed.release_index(0, u64::try_from(m.next - 1).unwrap_or(0));
+        self.go_to(m.next, ed);
         Ok(true)
+    }
+
+    /// Goes on at pulse `next`; only the one before it is needed from now on.
+    fn go_to(&mut self, next: i64, ed: &mut Edges) {
+        self.i = next;
+        ed.release_index(0, u64::try_from(next - 1).unwrap_or(0));
     }
 
     fn emit(&mut self, m: &Matched, out: &mut Out) {

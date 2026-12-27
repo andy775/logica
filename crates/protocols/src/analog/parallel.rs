@@ -82,7 +82,7 @@ impl Parallel {
     }
 
     fn step_clocked(&mut self, ed: &mut Edges, out: &mut Out, clock: usize) -> Res<bool> {
-        let Some(t) = ed.edge(clock, self.next_clock)? else { return Ok(false) };
+        let Some(t) = ed.await_edge(clock, self.next_clock)? else { return Ok(false) };
         let level = ed.level_after(clock, self.next_clock);
         let wanted = match self.latch {
             Latch::Rising => level == Level::High,
@@ -103,7 +103,12 @@ impl Parallel {
     }
 
     fn step_settled(&mut self, ed: &mut Edges, out: &mut Out) -> Res<bool> {
-        let Some((k, t)) = self.next_data_edge(ed)? else { return Ok(false) };
+        let next = self.next_data_edge(ed);
+        if next.is_err() {
+            // the levels stay as they are until a data line changes, which is yet to come
+            ed.release_before(ed.known_end());
+        }
+        let Some((k, t)) = next? else { return Ok(false) };
         if t - self.stretch >= self.settle {
             let code = self.word(ed, self.stretch)?;
             self.emit(self.stretch, code, out);

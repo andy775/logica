@@ -11,6 +11,7 @@ use logica_fnirsi_dla_protocol::packed::{
 
 mod aside;
 mod buffer;
+mod changes;
 mod fast;
 mod faults;
 mod folded;
