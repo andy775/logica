@@ -85,6 +85,15 @@ jobs:
           node scripts/firmware-image.mjs target/riscv32imac-unknown-none-elf/firmware/logica-dla-firmware \
             --limit 61440 --bin "$RUNNER_TEMP/firmware.bin"
           sha256sum "$RUNNER_TEMP/firmware.bin"
+      - name: The release's script makes a package of it, twice the same
+        run: |
+          # not a design: this checks the script, and no analyser gets this package
+          head -c 763724 /dev/zero >"$RUNNER_TEMP/fpga.bin"
+          for n in 1 2; do
+            .github/scripts/make-dla-package.sh "$RUNNER_TEMP/fpga.bin" "$(jq -r .interface gateware/release.json)" "$(git rev-parse HEAD)" "$RUNNER_TEMP/package$n"
+          done
+          diff -r "$RUNNER_TEMP/package1" "$RUNNER_TEMP/package2"
+          cmp "$RUNNER_TEMP/firmware.bin" "$RUNNER_TEMP"/package1/logica-dla32-*-firmware.bin
       - name: The image keeps up with a stream on a model of the chip
         run: cargo run --release -p logica-dla-emulator -- "$RUNNER_TEMP/firmware.bin"
       - name: No hang command in the release image, one in a bench build

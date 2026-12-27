@@ -200,7 +200,7 @@ As of 2026-12-24. "On a device" means the maintainer's DLA-32 Plus.
 | The app carrying and offering the package | Built; tested with a pretend analyser. No build carries a package, so nothing is offered yet; that waits for the first write of U38 on a device |
 | An analyser with our firmware can be updated, and says when it needs it | Built; tested on the computer, not run on a device |
 | The script that asks the build server, its gate, and the check that an approved package is unchanged | Built (`scripts/gateware-build.mjs`, `scripts/dla-package.mjs`); tested against a made-up server, not run against the real one |
-| The release workflow that runs them | Not built |
+| The release workflow that runs them | Built (2026-12-27, `.github/workflows/release.yml`); has not run with a package, and needs the GitHub environment `dla-build` first |
 
 ## The maintainer's answers
 
