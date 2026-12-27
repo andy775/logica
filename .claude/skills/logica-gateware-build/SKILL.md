@@ -37,4 +37,7 @@ Nothing here is installed on a device by building. Loading a result is `logica-b
    `docs/progress.md` moves a line if it does. Library files of the suite read on the server are
    facts only, recorded in the design's `PROVENANCE.md`.
 
+A release's bitstream is not built this way but with `scripts/gateware-build.mjs` (`RELEASING.md`,
+"The DLA's FPGA design"), by the maintainer.
+
 Run long waits as background tasks and carry on with other work.

@@ -199,7 +199,8 @@ As of 2026-12-24. "On a device" means the maintainer's DLA-32 Plus.
 | The package and updating from it | Built; the update is tested against the simulated flash, to ours, between ours and back to FNIRSI's. Not run on a device |
 | The app carrying and offering the package | Built; tested with a pretend analyser. No build carries a package, so nothing is offered yet; that waits for the first write of U38 on a device |
 | An analyser with our firmware can be updated, and says when it needs it | Built; tested on the computer, not run on a device |
-| The release workflow that asks the build server | Not built |
+| The script that asks the build server, its gate, and the check that an approved package is unchanged | Built (`scripts/gateware-build.mjs`, `scripts/dla-package.mjs`); tested against a made-up server, not run against the real one |
+| The release workflow that runs them | Not built |
 
 ## The maintainer's answers
 
@@ -221,6 +222,6 @@ The plan as a whole was accepted on 2026-12-24: firmware and FPGA design ship as
 inside the app, and the app writes both after the person confirms. The first real write of U38
 still needs a yes of its own.
 
-**Still open, and not blocking:** may a release carry an already approved package, under its old
-version, when its images are unchanged? Recommended: yes, because otherwise every patch needs the
-build server and the bench. It has to be settled before the release workflow is built.
+*2026-12-26:* a release may carry an already approved package, under its old version, when it is
+unchanged, and the release checks that it is. Any change to it needs a new approval
+([RELEASING.md](../../RELEASING.md#carrying-an-approved-package) says what is compared).
