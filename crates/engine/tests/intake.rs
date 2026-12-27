@@ -356,6 +356,73 @@ fn stopping_answers_before_a_slow_decoder_has_read_the_capture() {
     assert_eq!(last(e, &live), last(e, &gone));
 }
 
+/// An engine whose capture was stopped while a decoder is far behind it, and the decoder's id.
+fn stopped_behind(name: &str) -> (Engine, String, String) {
+    let mut engine = Engine::new(EngineConfig { intake_thread: true, ..EngineConfig::default() });
+    let e = &mut engine;
+    let (c, seen) = start(e, name, 10_000);
+    seen.hold.store(30, Ordering::Release);
+    let begun = until(SOON, || {
+        e.poll();
+        state_of(e, &c).is_some_and(|c| c["sampleCount"].as_u64().unwrap() > 0)
+    });
+    assert!(begun, "no data arrives");
+    let uart = json!({ "capture": c, "protocol": "uart", "roles": { "data": 0 }, "settings": { "baud": 10_000_000 } });
+    let live = run(e, "decoder.add", uart)["decoder"]["id"].as_str().unwrap().to_string();
+    let long = until(5 * SOON, || state(e, &c)["sampleCount"].as_u64().unwrap() >= 30 * BLOCK);
+    assert!(long, "the device waits");
+    run(e, "capture.stop", json!({ "device": format!("fast/{name}") }));
+    assert!(!e.is_capturing() && e.is_busy(), "the decoder was not slower, so this shows nothing");
+    (engine, c, live)
+}
+
+#[test]
+fn a_decoder_still_reading_an_ended_capture_can_be_removed() {
+    let (mut e, c, live) = stopped_behind("remove");
+    run(&mut e, "decoder.remove", json!({ "capture": c, "decoder": live }));
+    // nothing is left to read, so this takes no longer than a poll or two
+    e.poll();
+    e.poll();
+    assert!(!e.is_busy(), "a decoder that is gone is still waited for");
+    assert_eq!(state(&mut e, &c)["decoders"], json!([]));
+    has_everything(&mut e, &c, 30);
+}
+
+#[test]
+fn an_ended_capture_can_be_closed_while_it_is_decoded() {
+    let (mut e, c, _) = stopped_behind("close");
+    run(&mut e, "capture.close", json!({ "capture": c }));
+    assert!(state_of(&mut e, &c).is_none());
+    e.poll();
+    assert!(!e.is_busy(), "a capture that is gone is still decoded");
+    // the engine goes on as before
+    let (next, seen) = start(&mut e, "next", 3);
+    assert!(until(SOON, || seen.done.load(Ordering::Acquire)), "the device waits");
+    poll_to_the_end(&mut e);
+    has_everything(&mut e, &next, 3);
+}
+
+#[test]
+fn the_app_can_be_closed_while_an_ended_capture_is_decoded() {
+    let (mut e, c, live) = stopped_behind("quit");
+    let file = std::env::temp_dir().join(format!("logica-intake-{}-quit.lacap", std::process::id()));
+    run(&mut e, "file.save", json!({ "capture": c, "path": file }));
+    assert!(e.is_busy(), "the decoder was done, so this shows nothing");
+    let (ended, closed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        drop(e);
+        let _ = ended.send(());
+    });
+    assert!(closed.recv_timeout(SOON).is_ok(), "the engine does not end");
+    // the file saved before has the decoder, and all it decodes
+    let e = &mut Engine::new(EngineConfig::default());
+    let c = run(e, "file.open", json!({ "path": file }))["capture"]["id"].as_str().unwrap().to_string();
+    let last = json!({ "capture": c, "decoder": live, "limit": 10, "from": 29 * BLOCK });
+    let last = run(e, "decoder.frames", last);
+    assert!(last["total"].as_u64().unwrap() > 0 && last.get("decoding").is_none(), "{}", last["total"]);
+    let _ = std::fs::remove_file(&file);
+}
+
 #[test]
 fn a_ring_capture_stopped_before_its_decoder_is_done_keeps_what_it_should() {
     let e = &mut Engine::new(EngineConfig { intake_thread: true, ..EngineConfig::default() });
