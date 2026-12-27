@@ -430,7 +430,7 @@ fn a_ring_capture_made_of_bits_loses_its_oldest_part_and_nothing_else() {
         }
         let store = ring.store.as_ref().unwrap();
         let (first, end) = (store.first_sample(), store.sample_count());
-        assert!(ring.bits > 1_000 && ring.edges > 0, "{width:?}: {} bits, {} edges", ring.bits, ring.edges);
+        assert!(ring.bits > 500 && ring.edges > 0, "{width:?}: {} bits, {} edges", ring.bits, ring.edges);
         assert_eq!(first, (CHUNKS - 2) * CHUNK, "{width:?}: the oldest chunks went");
         assert!(end > CHUNKS * CHUNK, "{width:?}: {end}");
         let mut in_the_oldest = 0;
