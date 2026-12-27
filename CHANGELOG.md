@@ -87,12 +87,24 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 
 ### Fixed
 
-- **The window no longer costs samples of a fast capture by drawing its minimap or listing the
-  devices.** With 8 busy channels at 250 MS/s a DLA lost 19 to 38 % of a 20 s capture. A minimised
-  or hidden window now asks for nothing. One very long request while capturing, such as adding a
-  decoder on a very busy channel, can still cost samples (#396). Columns of the overview, also in
-  `waveform.get`, can begin a little before the range asked for; `from` in the answer says where.
-  (#398)
+- **A capture keeps running while decoders, searches or the window are busy.** Logica now takes in
+  the analyser's data on its own, beside everything else. Before, drawing the minimap, listing the
+  devices or adding a decoder to a fast capture could cost samples; with 8 busy channels at 250 MS/s
+  a DLA lost 19 to 38 % of a 20 s capture. A decoder slower than the bus falls behind and catches up
+  afterwards; on a capture that keeps only its newest part it stops with a note, and the part kept
+  is decoded at the end. When the computer is under heavy load, this receiving keeps its share of
+  the processor on macOS and asks for a higher priority on Windows (not tried with an analyser
+  there); on Linux a very busy computer can still make it fall behind. A computer or disk slower
+  than the signal can still lose samples, and Logica reports it. If a capture loses samples that
+  Logica 0.2 did not, set `LOGICA_INTAKE=poll` to go back to the old way, for this release only.
+  Columns of the overview, also in `waveform.get`, can begin a little before the range asked for;
+  `from` in the answer says where. (#398, #412, #414)
+
+- **Adding a decoder to a running capture no longer freezes the window.** It appears at once,
+  catches up by itself and shows how far it is. (#414)
+
+- **Stopping a capture answers at once, also when a decoder is far behind.** The capture can be
+  saved, closed or changed right away; its decoders go on and say so until they are done. (#414)
 
 - **A decoder on a fast bus no longer ends the engine and loses the capture.** With SPI at 10 MHz
   on both data lines that happened after some seconds. Everything decoded together now takes at most
@@ -105,8 +117,9 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
 - **The window no longer waits for its own questions about a long decode.** While a capture ran it
   asked again and again whether an SPI or I2C decoder's data is that of a memory chip, and every
   answer read all that was decoded: up to 27 s with SPI at 10 MHz. The answer now comes from the
-  first and the newest 2,500 transfers and says so. The window asks one question of a kind at a
-  time, and less often while a capture runs. (#421)
+  first and the newest 2,500 transfers and says so, and a page of the decoded table no longer goes
+  through all frames. The window asks one question of a kind at a time, and less often while a
+  capture runs. (#421)
 
 - **Samples that a DLA with Logica's firmware dropped at the very end of a capture are reported.** Such a drop gave no warning,
   or was missing from the count. A capture that ends with an error, such as an unplugged analyser,
