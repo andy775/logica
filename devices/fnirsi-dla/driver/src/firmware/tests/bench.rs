@@ -92,6 +92,10 @@ fn the_trial_refuses_a_flash_that_seems_to_sleep() {
 struct Deaf(Analyser, u8);
 
 impl Link for Deaf {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
         if command[1] == self.1 && command[2] == 1 {
             let mut reply = [0; REPLY_BYTES];
@@ -245,6 +249,10 @@ struct Firmware {
 }
 
 impl Link for Firmware {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
         let hung = self.hangs && self.sent.iter().any(|sent| sent == crate::bench_wire::HANG);
         self.sent.push(command.to_vec());

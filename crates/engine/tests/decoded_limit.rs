@@ -76,6 +76,10 @@ fn block() -> [Vec<u64>; 4] {
 }
 
 impl Device for Bus {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }

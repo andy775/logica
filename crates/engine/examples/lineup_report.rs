@@ -87,6 +87,10 @@ impl BlockSink for Tap<'_> {
 }
 
 impl Device for Late {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         self.inner.info()
     }

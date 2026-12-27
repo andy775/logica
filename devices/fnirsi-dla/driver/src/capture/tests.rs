@@ -336,6 +336,10 @@ impl Bench {
 }
 
 impl Link for &mut Bench {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
         self.codes.extend(command.get(1));
         threshold::sent(command)?;

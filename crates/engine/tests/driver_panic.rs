@@ -29,6 +29,10 @@ struct Panics {
 }
 
 impl Device for Panics {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }

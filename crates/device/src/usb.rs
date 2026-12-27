@@ -39,8 +39,10 @@ enum Kind {
 pub struct NusbTransport {
     /// What the computer called it when it was opened. It gets a new one when it is plugged in again.
     id: nusb::DeviceId,
-    /// A transfer failed because it is disconnected.
+    /// It is known to have left.
     gone: bool,
+    /// A transfer failed, and since then nobody looked whether the device is still there.
+    doubt: bool,
     device: nusb::Device,
     interface: nusb::Interface,
     ins: HashMap<u8, nusb::Endpoint<Bulk, In>>,
@@ -172,6 +174,7 @@ impl NusbTransport {
         Ok(Self {
             id: info.id(),
             gone: false,
+            doubt: false,
             device,
             interface,
             ins: HashMap::new(),
@@ -261,6 +264,11 @@ impl NusbTransport {
         }
     }
 
+    fn doubted(&mut self, error: &TransferError) {
+        self.gone |= *error == TransferError::Disconnected;
+        self.doubt = true;
+    }
+
     fn next_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -274,11 +282,26 @@ impl NusbTransport {
     ) -> Result<Option<TransferDone>, DeviceError> {
         let data = completion.into_result().map_err(|error| {
             self.failed = Some(p.endpoint);
-            self.gone |= error == TransferError::Disconnected;
+            self.doubted(&error);
             transfer_failed(p, error)
         })?;
         Ok(Some(TransferDone { id: p.id, data: data.into_vec() }))
     }
+}
+
+/// How long a device that was pulled can still be in the computer's list after a transfer failed.
+const LEAVES_WITHIN: Duration = Duration::from_secs(1);
+
+/// Whether the device is not `there` any more, looking again until `wait` is over.
+fn left_within(wait: Duration, mut there: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + wait;
+    while there() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
 }
 
 /// What is said of a transfer that failed: a read or a write, and on which endpoint.
@@ -342,13 +365,18 @@ impl Transport for NusbTransport {
         self.speed.map(str::to_string)
     }
 
-    /// The error of a transfer does not always say it: macOS also gives "not responding" for a
-    /// device that was pulled. So the computer's list is asked too.
+    /// The error of a transfer does not always say it: for a device that was pulled macOS also gives
+    /// "not responding" and "cancelled". So the computer's list is asked too. A transfer fails a
+    /// moment before the device leaves the list, so after a failure it is asked again for a while.
     fn gone(&mut self) -> bool {
-        if !self.gone
-            && let Ok(mut devices) = nusb::list_devices().wait()
-        {
-            self.gone = !devices.any(|device| device.id() == self.id);
+        if !self.gone {
+            let wait = if std::mem::take(&mut self.doubt) { LEAVES_WITHIN } else { Duration::ZERO };
+            let id = self.id;
+            self.gone = left_within(wait, || {
+                nusb::list_devices()
+                    .wait()
+                    .map_or(true, |mut devices| devices.any(|device| device.id() == id))
+            });
         }
         self.gone
     }
@@ -377,7 +405,10 @@ impl Transport for NusbTransport {
                 timeout,
             )
             .wait()
-            .map_err(|error| failed("The USB control read failed", error))
+            .map_err(|error| {
+                self.doubted(&error);
+                failed("The USB control read failed", error)
+            })
     }
 
     fn control_out(
@@ -403,7 +434,10 @@ impl Transport for NusbTransport {
                 timeout,
             )
             .wait()
-            .map_err(|error| failed("The USB control write failed", error))
+            .map_err(|error| {
+                self.doubted(&error);
+                failed("The USB control write failed", error)
+            })
     }
 
     fn submit_bulk_in(&mut self, endpoint: u8, len: usize) -> Result<u64, DeviceError> {
@@ -532,6 +566,18 @@ mod tests {
         let said = |kind, endpoint| transfer_failed(Pending { id: 1, kind, endpoint }, "endpoint stalled").0;
         assert_eq!(said(Kind::In, 0x81), "The USB read from endpoint 0x81 failed: endpoint stalled.");
         assert_eq!(said(Kind::Out, 0x02), "The USB write to endpoint 0x02 failed: endpoint stalled.");
+    }
+
+    #[test]
+    fn a_device_that_leaves_the_list_a_moment_after_a_failure_is_found_gone() {
+        let mut looks = 0;
+        let mut twice = || {
+            looks += 1;
+            looks <= 2
+        };
+        assert!(!left_within(Duration::ZERO, &mut twice), "one look only");
+        assert!(left_within(Duration::from_secs(20), &mut twice));
+        assert!(!left_within(Duration::from_millis(60), || true), "one that stays is not gone");
     }
 
     #[test]

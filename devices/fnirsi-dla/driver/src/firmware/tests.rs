@@ -68,6 +68,10 @@ impl Analyser {
 }
 
 impl Link for Analyser {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
         let mut reply = [0; REPLY_BYTES];
         let fault = self.strikes(command);

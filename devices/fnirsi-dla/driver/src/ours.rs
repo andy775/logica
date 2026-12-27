@@ -174,6 +174,11 @@ pub(crate) const DESIGN_ASKS: usize = 4;
 pub const DESIGN_ANSWERS_WITHIN_MS: u8 = 20;
 
 impl<L: Link> Firmware<L> {
+    /// Whether the analyser has left the bus, so that nothing sent reaches it any more.
+    pub fn gone(&mut self) -> bool {
+        self.link.gone()
+    }
+
     fn ask<T>(
         link: &mut L,
         command: &[u8],
@@ -1110,6 +1115,10 @@ pub(crate) mod tests {
     }
 
     impl Link for &mut Fake {
+        fn gone(&mut self) -> bool {
+            false
+        }
+
         fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
             let mut reply = [0; REPLY_BYTES];
             // What the chip's part does (`firmware/application/src/ch569.rs`): the image
@@ -1215,6 +1224,10 @@ pub(crate) mod tests {
     struct Other(Option<Vec<u8>>, Vec<Vec<u8>>);
 
     impl Link for &mut Other {
+        fn gone(&mut self) -> bool {
+            false
+        }
+
         fn send(&mut self, command: &[u8]) -> Result<(), DeviceError> {
             self.1.push(command.to_vec());
             Ok(())

@@ -675,7 +675,12 @@ impl Device for FnirsiDlaDevice {
     fn run(&mut self, sink: &mut dyn BlockSink, stop: &StopSignal) -> Result<RunOutcome, DeviceError> {
         let config =
             self.config.clone().ok_or_else(|| DeviceError::new("Configure the DLA before capturing."))?;
-        self.capture(&config, sink, stop)
+        let result = self.capture(&config, sink, stop);
+        if result.is_err() {
+            // it can take a moment to tell, which passes here and not where the engine waits
+            self.transport.gone();
+        }
+        result
     }
 
     fn gone(&mut self) -> bool {

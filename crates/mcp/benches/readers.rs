@@ -56,6 +56,10 @@ struct Paced {
 }
 
 impl Device for Paced {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }

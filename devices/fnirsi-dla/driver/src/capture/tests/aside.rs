@@ -26,10 +26,18 @@ struct Bus {
     streams: bool,
     /// The stream fails once this many bytes of it were read.
     fails_after: usize,
+    /// The analyser is pulled once this many bytes of the stream were read.
+    pulled_after: usize,
+    /// One up for each time it was plugged in.
+    plugged: u32,
+    /// Commands to an analyser that was gone, without those that keep its outputs on: they come from
+    /// a thread of their own, at any time.
+    in_vain: usize,
 }
 
+/// With how often the analyser had been plugged in when this was opened.
 #[derive(Clone)]
-struct Wire(Arc<Mutex<Bus>>);
+struct Wire(Arc<Mutex<Bus>>, u32);
 
 impl Wire {
     fn new(blocks: &[Packed]) -> Self {
@@ -37,14 +45,18 @@ impl Wire {
         bench.fake.chip.report = Some(fast_release(false, true).encode().unwrap());
         bench.fake.chip.status = Some(Status::default());
         bench.fake.chip.takes_table = true;
-        Self(Arc::new(Mutex::new(Bus {
+        let bus = Bus {
             bench,
             reads: VecDeque::new(),
             finished: VecDeque::new(),
             next: 0,
             streams: false,
             fails_after: usize::MAX,
-        })))
+            pulled_after: usize::MAX,
+            plugged: 0,
+            in_vain: 0,
+        };
+        Self(Arc::new(Mutex::new(bus)), 0)
     }
 
     fn bus(&self) -> MutexGuard<'_, Bus> {
@@ -52,9 +64,28 @@ impl Wire {
     }
 
     fn open(&self) -> OurAnalyser<UsbLink<Wire>> {
-        let firmware = Firmware::identify(UsbLink::new(self.clone())).unwrap();
+        let wire = Self(Arc::clone(&self.0), self.bus().plugged);
+        let firmware = Firmware::identify(UsbLink::new(wire)).unwrap();
         let analyser = OurAnalyser::new(firmware, dla_info()).with_report(fast_release(false, true));
         analyser.with_outputs_kept_every(Duration::from_millis(20)).unwrap()
+    }
+
+    /// The bus, for a transfer; an error when the analyser this was opened to is gone.
+    fn there(&self) -> Result<MutexGuard<'_, Bus>, DeviceError> {
+        let bus = self.bus();
+        if bus.plugged == self.1 {
+            return Ok(bus);
+        }
+        Err(DeviceError::new("The USB write to endpoint 0x02 failed: device disconnected."))
+    }
+
+    /// Pulls the analyser and plugs it in again: it starts anew.
+    fn replug(&self) {
+        let mut bus = self.bus();
+        bus.plugged += 1;
+        bus.reads.clear();
+        bus.finished.clear();
+        (bus.streams, bus.pulled_after, bus.bench.played) = (false, usize::MAX, 0);
     }
 
     /// The commands sent from `from` on, by their codes.
@@ -75,6 +106,10 @@ impl Bus {
 }
 
 impl Transport for Wire {
+    fn gone(&mut self) -> bool {
+        self.bus().plugged != self.1
+    }
+
     fn control_in(&mut self, _: ControlRequest, _: usize, _: Duration) -> Result<Vec<u8>, DeviceError> {
         self.bus().unasked("a control request");
         Err(DeviceError::new("No control requests here."))
@@ -86,7 +121,7 @@ impl Transport for Wire {
     }
 
     fn submit_bulk_in(&mut self, endpoint: u8, len: usize) -> Result<u64, DeviceError> {
-        let mut bus = self.bus();
+        let mut bus = self.there()?;
         let id = bus.id();
         if endpoint == STREAM_ENDPOINT {
             bus.reads.push_back((id, len));
@@ -98,7 +133,10 @@ impl Transport for Wire {
     }
 
     fn submit_bulk_out(&mut self, _: u8, data: Vec<u8>) -> Result<u64, DeviceError> {
-        let mut bus = self.bus();
+        if self.gone() && data.get(1) != Some(&READ_PORTS) {
+            self.bus().in_vain += 1;
+        }
+        let mut bus = self.there()?;
         let start = data.get(1) == Some(&STREAM_TEST);
         if start {
             assert!(!bus.streams, "a stream is started while one runs");
@@ -114,13 +152,17 @@ impl Transport for Wire {
     }
 
     fn reap(&mut self, _: Duration) -> Result<Option<TransferDone>, DeviceError> {
-        let mut bus = self.bus();
+        let mut bus = self.there()?;
         if let Some(done) = bus.finished.pop_front() {
             return Ok(Some(done));
         }
         let (played, all) = (bus.bench.played, bus.bench.stream.len());
         if bus.bench.waits_first > 0 {
             bus.bench.waits_first -= 1;
+        } else if played >= bus.pulled_after {
+            drop(bus);
+            self.replug();
+            return Err(DeviceError::new("The USB read from endpoint 0x82 failed: transfer was cancelled."));
         } else if played >= bus.fails_after {
             return Err(DeviceError::new("Not responding."));
         } else if played < all
@@ -226,4 +268,39 @@ fn every_way_a_capture_ends_takes_the_stream_s_reads_back_before_the_design_is_s
     assert!(error.0.contains("Not responding."), "{error}");
     wire.bus().fails_after = usize::MAX;
     run(&StopSignal::new()).unwrap();
+}
+
+#[test]
+fn an_analyser_that_was_pulled_says_so_is_left_alone_and_captures_once_opened_again() {
+    let wire = Wire::new(&blocks());
+    let config = stream_config(vec![0], 1e6, 30_000);
+    for in_a_capture in [true, false] {
+        let mut device = wire.open();
+        device.configure(&config).unwrap();
+        assert!(!device.gone());
+        let mut sink = Recorder::default();
+        if in_a_capture {
+            let half = wire.bus().bench.stream.len() / 2;
+            wire.bus().pulled_after = half;
+            let error = device.run(&mut sink, &StopSignal::new()).unwrap_err();
+            assert!(error.0.contains("cancelled") && !error.0.contains("output"), "{}", error.0);
+            assert!(sink.end > 0, "what came before is kept");
+        } else {
+            device.set_output(switched_on()).unwrap();
+            wire.replug();
+        }
+        assert!(device.gone(), "in a capture: {in_a_capture}");
+        let asked = wire.bus().in_vain;
+        device.close();
+        drop(device);
+        assert_eq!(wire.bus().in_vain, asked, "a closing handle asks nothing of it");
+
+        let mut device = wire.open();
+        device.configure(&config).unwrap();
+        let mut sink = Recorder::default();
+        device.run(&mut sink, &StopSignal::new()).unwrap();
+        assert_eq!(sink.end, 30_000);
+        assert!(!device.gone());
+        wire.bus().bench.played = 0;
+    }
 }

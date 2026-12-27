@@ -40,6 +40,10 @@ struct Triggered {
 }
 
 impl Device for Triggered {
+    fn gone(&mut self) -> bool {
+        false
+    }
+
     fn info(&self) -> &DeviceInfo {
         &self.info
     }
