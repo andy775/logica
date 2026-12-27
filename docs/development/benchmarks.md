@@ -252,7 +252,10 @@ builds running beside it (load 8 to 14). `worst` is a new random value at every 
 | `pattern16` | 280 (171 to 305) | 381 (366 to 534) |
 | `plain16` | 337 (145 to 399) | 291 (200 to 458) |
 
-Not measured on the analyser yet.
+On a DLA-32 Plus (2026-12-27) 32 channels at 50 MS/s passed `dla_accept` with `loop` at 12 million steps a
+second, over 647 turns between plain blocks and blocks of changes. In a ring capture of 32 busy channels
+1,701,135 edges at 47 places were compared, none wrong, and the kept part began on a whole chunk. The rates in
+the table were not measured there.
 
 ### Folded 1 and 2 channels at 1 GS/s (December 2026)
 
