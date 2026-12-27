@@ -10,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use logica_core::Sample;
 use logica_core::capture::{CaptureMeta, CaptureState, Note, SavedDecoder, Source};
 use logica_core::store::CaptureStore;
-use logica_protocols::analyse::LiveDecode;
+use logica_protocols::analyse::{Halt, LiveDecode, Room};
 use logica_protocols::types::{DataFormat, DecodeResult, FrameKind, ProblemCode, Roles, Settings};
 
 use crate::contract::Actor;
+use crate::guard::Allowance;
 use crate::stack::LiveStack;
 use crate::starts::{DecoderStart, WholePackets};
 
@@ -45,6 +46,50 @@ pub enum Live {
     /// From the decoder a stacked decoder reads.
     Stack(LiveStack),
 }
+
+impl Live {
+    /// Decodes what arrived since the last call into `into`, with `below` the decode of the
+    /// decoder a stacked decoder reads, already advanced.
+    pub fn advance(
+        &mut self,
+        store: &CaptureStore,
+        below: Option<&DecodeResult>,
+        into: &mut DecodeResult,
+        room: Room,
+    ) -> Result<bool, Halt> {
+        match (self, below) {
+            (Live::Wires(live), _) => live.advance(store, into, room),
+            (Live::Stack(live), Some(below)) => live.advance(below, into, room),
+            (Live::Stack(_), None) => Err(Halt::Failed(NOTHING_BELOW.into())),
+        }
+    }
+
+    /// The capture ended at `end`: decodes the rest and what is pending.
+    pub fn finish(
+        self,
+        store: &CaptureStore,
+        end: Sample,
+        below: Option<&DecodeResult>,
+        into: &mut DecodeResult,
+        room: Room,
+    ) -> Result<(), Halt> {
+        match (self, below) {
+            (Live::Wires(live), _) => live.finish(store, end, into, room),
+            (Live::Stack(live), Some(below)) => live.finish(below, end, into, room),
+            (Live::Stack(_), None) => Err(Halt::Failed(NOTHING_BELOW.into())),
+        }
+    }
+
+    /// Memory it takes besides what it decoded.
+    fn bytes(&self) -> usize {
+        match self {
+            Live::Wires(live) => live.bytes(),
+            Live::Stack(_) => 0,
+        }
+    }
+}
+
+const NOTHING_BELOW: &str = "the decoder it reads is gone.";
 
 pub struct Decoder {
     pub config: DecoderConfig,
@@ -93,7 +138,7 @@ impl Decoder {
 
     /// Adds the lanes of frames from index `from` on.
     fn absorb(&mut self, from: usize) {
-        for f in &self.result.frames[from.min(self.result.frames.len())..] {
+        for f in self.result.frames.iter_from(from) {
             if has_lane(&self.config, f) && !self.lanes.contains(&f.lane) {
                 let at = self.lanes.partition_point(|&l| l < f.lane);
                 self.lanes.insert(at, f.lane);
@@ -101,29 +146,34 @@ impl Decoder {
         }
     }
 
-    /// Decodes what arrived since the last call; returns whether anything new was decoded. A
-    /// failing live decode ends with a note and keeps what it decoded. `below` is the decode of
-    /// the decoder a stacked decoder reads, already advanced.
-    pub fn advance_live(&mut self, store: &CaptureStore, below: Option<&DecodeResult>) -> bool {
+    /// Memory it takes.
+    pub fn bytes(&self) -> usize {
+        self.result.bytes() + self.live.as_ref().map_or(0, Live::bytes)
+    }
+
+    /// Decodes what arrived since the last call; returns whether anything new was decoded. A live
+    /// decode that fails or has no more memory ends with a note and keeps what it decoded. `below`
+    /// as for [`Live::advance`].
+    pub fn advance_live(
+        &mut self,
+        store: &CaptureStore,
+        below: Option<&DecodeResult>,
+        allowance: &mut Allowance,
+    ) -> bool {
+        let held = self.bytes();
+        let room = allowance.room(held);
         let (from, packets) = (self.result.frames.len(), self.result.packets.len());
-        let changed = match (self.live.as_mut(), below) {
-            (None, _) => return false,
-            (Some(Live::Wires(live)), _) => live.advance(store, &mut self.result),
-            (Some(Live::Stack(live)), Some(below)) => Ok(live.advance(below, &mut self.result)),
-            (Some(Live::Stack(_)), None) => Err("the decoder it reads is gone.".into()),
-        };
-        match changed {
-            Ok(changed) => {
-                self.forget_early(from, packets, store.first_sample());
-                self.absorb(from);
-                changed
-            }
-            Err(e) => {
-                self.live = None;
-                self.result.notes.push(format!("Live decoding stopped: {e}"));
-                true
-            }
-        }
+        let Some(live) = self.live.as_mut() else { return false };
+        let done = live.advance(store, below, &mut self.result, room);
+        self.forget_early(from, packets, store.first_sample());
+        self.absorb(from);
+        let changed = done.unwrap_or_else(|halt| {
+            self.live = None;
+            self.result.notes.push(allowance.stopped("Decoding", &halt));
+            true
+        });
+        allowance.moved(held, self.bytes());
+        changed
     }
 
     /// Forgets the frames and packets that began before `first` (a ring capture dropped samples
@@ -132,8 +182,8 @@ impl Decoder {
     pub fn drop_before(&mut self, first: Sample) -> (usize, usize) {
         let r = &mut self.result;
         let had = (r.frames.len(), r.packets.len());
-        r.frames.retain(|f| f.start >= first);
-        r.packets.retain(|p| p.start >= first);
+        r.frames.retain_from(0, |f| f.start >= first);
+        r.packets.retain_from(0, |p| p.start >= first);
         r.starts.retain(|p| p.sample >= first);
         (had.0 - r.frames.len(), had.1 - r.packets.len())
     }
@@ -142,10 +192,8 @@ impl Decoder {
     /// decoded may have begun in a part dropped since.
     fn forget_early(&mut self, frames: usize, packets: usize, first: Sample) {
         if first > 0 {
-            let r = &mut self.result;
-            let (f, p) = (r.frames.split_off(frames), r.packets.split_off(packets));
-            r.frames.extend(f.into_iter().filter(|f| f.start >= first));
-            r.packets.extend(p.into_iter().filter(|p| p.start >= first));
+            self.result.frames.retain_from(frames, |f| f.start >= first);
+            self.result.packets.retain_from(packets, |p| p.start >= first);
         }
     }
 
@@ -158,20 +206,21 @@ impl Decoder {
 
     /// The capture ended at `end`: the decoder emits what is pending and stops following.
     /// `below` as for [`Decoder::advance_live`], already finished.
-    pub fn finish_live(&mut self, store: &CaptureStore, end: Sample, below: Option<&DecodeResult>) -> bool {
+    pub fn finish_live(
+        &mut self,
+        store: &CaptureStore,
+        end: Sample,
+        below: Option<&DecodeResult>,
+        allowance: &mut Allowance,
+    ) -> bool {
+        let held = self.bytes();
+        let room = allowance.room(held);
         let Some(live) = self.live.take() else { return false };
         let from = self.result.frames.len();
-        let done = match (live, below) {
-            (Live::Wires(live), _) => live.finish(store, end, &mut self.result),
-            (Live::Stack(live), Some(below)) => {
-                live.finish(below, end, &mut self.result);
-                Ok(())
-            }
-            (Live::Stack(_), None) => Err("the decoder it reads is gone.".into()),
-        };
-        if let Err(e) = done {
-            self.result.notes.push(format!("Live decoding stopped: {e}"));
+        if let Err(halt) = live.finish(store, end, below, &mut self.result, room) {
+            self.result.notes.push(allowance.stopped("Decoding", &halt));
         }
+        allowance.moved(held, self.bytes());
         self.absorb(from);
         true
     }

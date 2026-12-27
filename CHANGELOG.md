@@ -75,7 +75,8 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   FNIRSI's firmware. (#259, #381)
 
 - **With Logica's own DLA firmware, fast and busy signals on 16 and 32 channels take the computer
-  much less work,** so that captures of them should no longer fall behind and lose samples. (#410)
+  much less work,** so that captures of them should no longer fall behind and lose samples. On a DLA-32 Plus,
+  captures of 32 busy channels had every edge right that was compared. (#410)
 
 - **The update dialog names the model of an analyser that waits in Logica's bootloader.** An
   analyser whose factory settings name no model gets no firmware, with the reason. (#291)

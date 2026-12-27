@@ -15,8 +15,9 @@ use logica_core::Sample;
 use crate::bytes::low_byte;
 use crate::format::{self, char_of, hex, hex2};
 use crate::num;
+use crate::pieces::Pieces;
 use crate::protocol::{Protocol, ProtocolInfo, symptoms};
-use crate::stack::{Layer, Recognised, StackSetup, StackedDecoder, decoder, read_all};
+use crate::stack::{Layer, Recognised, StackSetup, StackedDecoder, decoder, look};
 use crate::stream::{NewFrame, Out};
 use crate::types::*;
 
@@ -77,7 +78,7 @@ struct Transfer<'a> {
     data: Vec<(&'a Frame, bool)>,
 }
 
-fn transfers(frames: &[Frame]) -> Vec<Transfer<'_>> {
+fn transfers(frames: &Pieces<Frame>) -> Vec<Transfer<'_>> {
     let mut all: Vec<Transfer<'_>> = Vec::new();
     // whether the next acknowledge bit belongs to the address
     let mut after_address = false;
@@ -315,7 +316,7 @@ struct Shape {
 }
 
 impl Layer for Shape {
-    fn transaction(&mut self, _: &Packet, frames: &[Frame], _: &mut Out) {
+    fn transaction(&mut self, _: &Packet, frames: &Pieces<Frame>, _: &mut Out) {
         let all = transfers(frames);
         for (i, t) in all.iter().enumerate() {
             if !(0x50..=0x57).contains(&t.device) {
@@ -339,7 +340,7 @@ impl Layer for Shape {
 }
 
 impl Layer for I2cEeprom {
-    fn transaction(&mut self, p: &Packet, frames: &[Frame], out: &mut Out) {
+    fn transaction(&mut self, p: &Packet, frames: &Pieces<Frame>, out: &mut Out) {
         let all = transfers(frames);
         if !all.iter().any(|t| self.chip(t.device).is_some()) {
             return;
@@ -499,18 +500,19 @@ impl Protocol for I2cEepromProtocol {
         )
     }
     fn recognise(&self, _: &StackSetup, below: &DecodeResult) -> Option<Recognised> {
-        let shape = read_all(Shape::default(), below);
+        let (shape, seen) = look(Shape::default(), below);
         let list =
             |set: &BTreeSet<u8>| set.iter().map(|&d| hex(u64::from(d), 2)).collect::<Vec<_>>().join(" and ");
         if shape.answered.is_empty() {
-            return Some(Recognised::not(if shape.silent.is_empty() {
+            let why = if shape.silent.is_empty() {
                 "No transfer is to an address from 0x50 to 0x57, where 24-series EEPROMs answer.".to_string()
             } else {
                 format!(
                     "Nothing answered at {}, so there is no EEPROM transfer to read.",
                     list(&shape.silent)
                 )
-            }));
+            };
+            return Some(Recognised::not(why).and(&seen));
         }
         let count = |n: u64, what: &str| format!("{} {what}{}", format::int(n as f64), format::s(n));
         let mut because = format!(
@@ -535,7 +537,7 @@ impl Protocol for I2cEepromProtocol {
                 because += " No read comes right after its address, so the memory size is a guess: check it."
             }
         }
-        Some(Recognised { found: true, because, settings })
+        Some(Recognised { found: true, because, settings }.and(&seen))
     }
 }
 

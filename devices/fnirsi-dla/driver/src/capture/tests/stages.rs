@@ -343,3 +343,50 @@ impl BlockSink for Counts {
     }
     fn note(&mut self, _: Note) {}
 }
+
+#[test]
+fn a_drop_is_reported_for_what_the_capture_holds_of_it_wherever_the_capture_ends() {
+    // 3,000 samples, 1,000 dropped, `after` more; the capture is stopped by hand after `blocks` blocks
+    // (a ring capture always is), or full after `wanted` samples
+    const NO_END: Sample = 1 << 40;
+    for width in [Width::W4, Width::W8, Width::W16, Width::W32] {
+        let stream = |after: u64| {
+            let (mut blocks, mut encoder) = (Vec::new(), Encoder::new(width));
+            for index in 0..3_000 {
+                encoder.push(busy(index), &mut |b| blocks.push(*b));
+            }
+            encoder.drop_samples(1_000, &mut |b| blocks.push(*b));
+            let before = blocks.len();
+            for index in 4_000..4_000 + after {
+                encoder.push(busy(index), &mut |b| blocks.push(*b));
+            }
+            encoder.finish(&mut |b| blocks.push(*b));
+            (blocks, before)
+        };
+        let (blocks, before) = stream(20_000);
+        let first_after = blocks[before + 1..]
+            .first()
+            .map(|next| u64::from(next[2]) | u64::from(next[3]) << 32)
+            .expect("more than one block after the drop");
+        let (empty_last, _) = stream(0);
+        for (what, blocks, wanted, end, dropped) in [
+            ("stopped during the drop", &blocks[..before], NO_END, 3_000, 0),
+            ("stopped by the design during the drop", &empty_last[..], NO_END, 3_000, 0),
+            ("stopped after the drop", &blocks[..=before], NO_END, first_after, 1_000),
+            ("full before the drop", &blocks[..], 3_000, 3_000, 0),
+            ("full with the drop's first sample", &blocks[..], 3_001, 3_001, 1),
+            ("full with the drop's last sample", &blocks[..], 4_000, 4_000, 1_000),
+            ("full after the drop", &blocks[..], 4_001, 4_001, 1_000),
+        ] {
+            let bytes = bytes_of(blocks);
+            for pieces in [BLOCK_BYTES, 7 * BLOCK_BYTES + 100] {
+                let one = on_one_thread(width, StartRule::FromZero, &lines_of(width), wanted, &bytes, pieces);
+                let many = on_threads(width, StartRule::FromZero, &lines_of(width), wanted, &bytes, pieces);
+                same(&one, &many, what);
+                let place = (dropped > 0).then_some(3_000);
+                assert_eq!((one.1.dropped, one.1.first_drop), (dropped, place), "{width:?}, {what}");
+                assert_eq!(one.1.samples(), end, "{width:?}, {what}");
+            }
+        }
+    }
+}

@@ -2,7 +2,7 @@
 //
 // Puts a packer that takes a word a clock between three pins, as packer_fit_top does packed_encoder:
 // word_packer, or with CHANGES = 1 changes_packer, so that the two can be compared for their size
-// and speed (README.md, "Blocks of changes, a trial"). Not a design to load: no bitstream is made.
+// and speed (README.md, "Blocks of changes"). Not a design to load: no bitstream is made.
 
 `timescale 1ns / 1ps
 `default_nettype none
@@ -34,7 +34,7 @@ module words_fit_top #(
 
     generate if (CHANGES != 0) begin : with_changes
         changes_packer packer (
-            .clk(clk), .active(active), .width(width), .fold(shift[39:38]), .in_valid(in_valid),
+            .clk(clk), .active(active), .width(width), .fold(shift[39:38]), .in_easy(1'b0), .easy_from(4'd15), .in_valid(in_valid),
             .in_word(in_word), .in_cut(in_cut), .out_valid(out_valid), .out_word(out_word),
             .out_room(out_room), .done(done), .lost(lost)
         );

@@ -11,6 +11,7 @@ import { jumpTo, setBottomOpen, useEventCount, useStore, type CaptureInfo } from
 import { tableNeeds } from '../relevance.ts';
 import { addPage, againLimit, type Paged } from '../pages.ts';
 import { Splitter, useSize } from '../Splitter.tsx';
+import { useNewest } from '../asking.ts';
 
 type Frames = Output<'decoder.frames'>;
 type Frame = Frames['frames'][number];
@@ -24,7 +25,7 @@ export function Decoded({ capture }: { capture: CaptureInfo }) {
   const height = useSize('bottom');
   const [chosen, setChosen] = useState<string | null>(null);
   const decoder = capture.decoders.find((d) => d.id === chosen) ?? capture.decoders[0];
-  const changes = useEventCount((e) => tableNeeds(e, capture.id, decoder?.id ?? null), 250);
+  const capturing = capture.state === 'capturing';
   /** The frames read so far, how many match in all, and where the next page starts (null: none). */
   const [data, setData] = useState<(Paged<Frame> & { of: string }) | null>(null);
   const shown = useRef(data);
@@ -38,6 +39,8 @@ export function Decoded({ capture }: { capture: CaptureInfo }) {
   const list = useRef(0);
   const body = useRef<HTMLDivElement>(null);
   const filtered = asked !== '' || problems;
+  // a filter reads every frame there is: seldom while a capture adds to them all the time (#396)
+  const changes = useEventCount((e) => tableNeeds(e, capture.id, decoder?.id ?? null), !capturing ? 250 : filtered ? 5000 : 1000);
 
   // the filter is asked for when the typing pauses
   useEffect(() => {
@@ -45,24 +48,29 @@ export function Decoded({ capture }: { capture: CaptureInfo }) {
     return () => window.clearTimeout(t);
   }, [text]);
 
+  /** Which list this is: another decoder or filter starts at a page again. */
+  const of = decoder ? JSON.stringify([capture.id, decoder.id, asked, problems]) : null;
+  const wanted = useRef(of);
+  wanted.current = of;
+
   const read = useCallback(
-    (cursor: number | null) => {
-      if (!decoder) return;
+    async (cursor: number | null) => {
+      if (!decoder || of === null) return;
       const mine = cursor === null ? ++list.current : list.current;
-      /** Which list this is: another decoder or filter starts at a page again. */
-      const of = JSON.stringify([capture.id, decoder.id, asked, problems]);
+      /** Another list was asked for, or this one from its start. */
+      const old = () => mine !== list.current || of !== wanted.current;
       const limit = cursor === null && shown.current?.of === of ? againLimit(shown.current.frames.length, PAGE) : PAGE;
       const input = { capture: capture.id, decoder: decoder.id, limit, ...(asked ? { text: asked } : {}), ...(problems ? { problems: true } : {}) };
       if (cursor !== null) setMore(true);
-      client
+      await client
         .run('decoder.frames', cursor === null ? input : { ...input, cursor })
         .then((f) => {
-          if (mine !== list.current) return;
-          setData((old) => addPage(old, cursor, { of, frames: f.frames, total: f.total, next: f.nextCursor ?? null }));
+          if (old()) return;
+          setData((had) => addPage(had, cursor, { of, frames: f.frames, total: f.total, next: f.nextCursor ?? null }));
           setFailed(null);
         })
         .catch((e: unknown) => {
-          if (mine !== list.current) return;
+          if (old()) return;
           const message = e instanceof CommandError ? e.message : String(e);
           setFailed(message);
           bridge().log('warn', `decoder.frames failed: ${message}`);
@@ -71,8 +79,10 @@ export function Decoded({ capture }: { capture: CaptureInfo }) {
           if (mine === list.current) setMore(false);
         });
     },
-    [capture.id, decoder, asked, problems],
+    [capture.id, decoder, of, asked, problems],
   );
+  // one read from the start at a time: a slow answer is waited for, not asked for again
+  const reload = useNewest<null>(() => (open ? read(null) : Promise.resolve()));
 
   // from the start again when the decoder, its frames or the filter change
   useEffect(() => {
@@ -81,14 +91,16 @@ export function Decoded({ capture }: { capture: CaptureInfo }) {
       setData(null);
       return;
     }
-    read(null);
-    // `read` changes with the decoder's summary too; only what is listed here asks again
+    reload(null);
+    // only what is listed here asks again. While a capture runs its frames change all the time, and
+    // the events say so, at their pace
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, capture.id, decoder?.id, decoder?.frames, changes, asked, problems]);
+  }, [open, capture.id, decoder?.id, capturing ? null : decoder?.frames, changes, asked, problems]);
 
   const next = data?.next ?? null;
   const readOn = () => {
-    if (next !== null && !more) read(next);
+    // not while the table still shows the list of another filter
+    if (next !== null && !more && data?.of === of) void read(next);
   };
   // the next page when the end of the list comes near, also when a page does not fill the panel
   const nearEnd = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < NEAR;

@@ -181,7 +181,10 @@ fn spi_wrong_mode_finds_mode_1_despite_the_saved_mode_0() {
         p.iter().map(|x| stream(x, "MOSI")).collect::<Vec<_>>(),
         ["9F 00 00 00", "06", "05 00", &format!("03 00 10 00{}", " 00".repeat(16))]
     );
-    assert_eq!(p[..3].iter().map(|x| stream(x, "MISO")).collect::<Vec<_>>(), ["00 EF 40 18", "00", "00 02"]);
+    assert_eq!(
+        p.iter().take(3).map(|x| stream(x, "MISO")).collect::<Vec<_>>(),
+        ["00 EF 40 18", "00", "00 02"]
+    );
     assert_eq!(
         logica_protocols::format::as_text(&p[3].stream("MISO").unwrap().bytes[4..]),
         "MODE 1 UNLOCKED!"

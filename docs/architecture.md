@@ -377,6 +377,18 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   rate), and ends the capture past the end limit as a stop does, with `limit` naming the resource
   and the reason. Defaults: warn at half the machine's memory and end at three quarters; warn
   below 10 GB free and end below 5 GB. `LOGICA_GUARD` overrides them.
+- **Decoded data has a limit of its own** (#403), so that no decoder ends the engine or costs the
+  capture: everything decoded, of all captures together, takes at most a quarter of the machine's
+  memory and at most 6 GB (`GuardConfig::decoded_end`; about 175 bytes a byte of an SPI bus). A
+  decoder or analog channel that reaches it stops there with a note that says why; what it decoded
+  stays, and the capture goes on. A packet that never ends (SPI
+  with a chip select held active, a JTAG shift that goes on) is given out in parts, so its bytes
+  appear while it runs and what a decoder keeps stays small (`crates/protocols/tests/endless.rs`
+  holds every decoder to that). As a last resort a decode stops before the edges it keeps of one
+  channel would pass 2^27. Frames,
+  packets and points are lists of pieces (`crates/protocols/src/pieces.rs`), and a decoder gets the
+  edges of a finished capture in batches too: the app's allocator refuses about 2 GB in one request
+  and ends the process, and a `Vec` asks for twice its size each time it is full.
 - **A ring capture** (`capture.start` with `keep: { seconds?, megabytes? }`, ADR 0018) keeps only
   its newest part: after the live decoders took in what arrived, the engine drops the oldest
   chunks beyond it, the frames and packets that began in them and the value-series pages no longer
@@ -485,7 +497,9 @@ on an SPI decoder, the memory of an I2C EEPROM on an I2C decoder (both built in)
   returns the found ones for the decoder it added (`looksLike`). SPI flash is found when at
   least four in five transfers (and at least two) start with a command it knows and have the
   bytes that command needs; an I2C EEPROM when a device from 0x50 to 0x57 answers, with the
-  memory size set from the length of the address written right before a read.
+  memory size set from the length of the address written right before a read. It looks at the
+  first and the newest 2,500 packets and at most 64 frames of each, so that the answer takes as
+  long for a long capture as for a short one; the reason says when that was not everything.
 
 | Stacked decoder | Reads | Gives |
 |---|---|---|

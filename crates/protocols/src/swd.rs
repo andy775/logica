@@ -209,7 +209,7 @@ impl SwdMachine {
 
     /// Reads the next clock edge; a rising edge adds a bit. `Ok(false)` once the stream has ended.
     fn pull(&mut self, ed: &mut Edges) -> Res<bool> {
-        let Some(t) = ed.edge(CLK, self.next_clk)? else { return Ok(false) };
+        let Some(t) = ed.await_edge(CLK, self.next_clk)? else { return Ok(false) };
         let rising = ed.level_after(CLK, self.next_clk).is_high();
         let v = if rising { Some(ed.level_at(IO, t)?) } else { None };
         self.next_clk += 1;
