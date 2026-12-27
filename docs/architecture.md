@@ -372,6 +372,10 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
 - If the intake itself fails
   (an error of ours), the last view becomes the store, at most about half a second older, and the capture ends
   `aborted` with the reason.
+- The intake's thread goes before other programs: in real time on macOS, with the highest normal priority on
+  Windows (`logica-device`, `realtime::keep_up`). It is an ordinary thread while it uses the capture file, so it
+  never waits for the disk in real time. Linux needs special rights for that, so nothing changes there.
+- A delivery that completes no chunk does not wait for the chunk cache, which readers may use without a pause.
 - `LOGICA_INTAKE=poll` takes data in between commands instead, as up to Logica 0.2: then a command longer than
   the 0.27 s that the queue holds at 250 MB/s makes the device wait. It stays for one release, in case
   the thread causes trouble.
