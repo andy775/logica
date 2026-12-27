@@ -608,6 +608,25 @@ fn measurements_edges_search_and_bytes() {
 }
 
 #[test]
+fn a_page_without_a_filter_is_the_page_of_the_whole_range() {
+    let mut e = Engine::new(EngineConfig::default());
+    let c = open(&mut e, "2_UART_mystery_baud.demo");
+    let uart = json!({ "capture": c, "protocol": "uart", "roles": { "data": 0 }, "settings": { "baud": 57600 }, "id": "u" });
+    run(&mut e, &agent(), "decoder.add", uart);
+    for packets in [false, true] {
+        let mut page = |cursor: u64, from: Option<u64>| {
+            let ask = json!({ "capture": c, "decoder": "u", "packets": packets, "limit": 3, "cursor": cursor, "from": from });
+            run(&mut e, &agent(), "decoder.frames", ask)
+        };
+        let total = page(0, None)["total"].as_u64().unwrap();
+        assert!(total > 0);
+        for cursor in [0, 1, total.saturating_sub(3), total - 1, total, u64::MAX] {
+            assert_eq!(page(cursor, None), page(cursor, Some(0)), "{packets}, from {cursor} on");
+        }
+    }
+}
+
+#[test]
 fn decoded_output_is_paged_and_explained() {
     let mut e = Engine::new(EngineConfig::default());
     let c = open(&mut e, "2_UART_mystery_baud.demo");
