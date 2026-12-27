@@ -118,7 +118,7 @@ usage: dla_fw <subcommand>
   ... period <n>                        after usb3 relay, with the fast design's test pattern build with the memory (fast_pattern_memory_top, packed): the pattern changes every n samples (1: at every sample, the worst case; at least the samples in a word otherwise) instead of the stream pattern, and is checked a run at a time
   ... seconds <s>                       after usb3 relay: stop after that long, however many blocks came (a pattern that packs makes few)
   ... fast                              after usb3 relay: the rate is the fast design's (1 GS/s divided by a whole number), as 200,000,000 or 1,000,000 for any width, or for 32 channels 100,000,000 and 4 at 1,000,000,000, more than USB carries; without a rate each mode runs at its top
-  ... changes                           after usb3 relay or usb3 fast, with a test build of the fast design that sends blocks of changes (issue #250): read them too. Without it such a block is refused
+  ... changes                           after usb3 relay or usb3 fast, with a build of the fast design that sends blocks of changes (fast_needed, fast_changes; issue #250): read them too. Without it such a block is refused
   usb3 leave                            go back to USB 2, and say what the link reported while on USB 3
   usb3 away [engine|chip]               leave USB 2 for a second and come back, without touching the USB 3 block: tells a failure of the way back from one of the block. engine resets the USB 2 block's engine meanwhile; chip comes back by a reset of the chip
   usb3 last                             what the last such try reported
@@ -1024,7 +1024,7 @@ struct RelayRun {
     period: Option<u32>,
     /// Stop after this long instead of after `blocks` (`... seconds`).
     seconds: Option<f64>,
-    /// The design is a test build that sends blocks of changes.
+    /// The design sends blocks of changes.
     changes: bool,
     /// The reads the link keeps waiting, for the gap counter.
     reads_waiting: usize,
@@ -1432,6 +1432,7 @@ fn inputs<L: Link>(
     let first_value = std::cell::Cell::new(None::<u32>);
     let (mut window, mut fired) = (None::<u64>, None::<(u64, Option<u32>, Option<u32>)>);
     let mut gaps = Vec::<(u64, u64)>::new();
+    let (mut taken_blocks, mut of_changes) = (0u64, 0u64);
     let mut count = |run: Run| {
         if first_value.get().is_none() {
             first_value.set(Some(run.value));
@@ -1462,8 +1463,11 @@ fn inputs<L: Link>(
             };
             let value_before = before.get();
             first_value.set(None);
-            match decoder.take(&block_from_bytes(packet), &mut count) {
+            let block = block_from_bytes(packet);
+            match decoder.take(&block, &mut count) {
                 Ok(taken) => {
+                    taken_blocks += 1;
+                    of_changes += u64::from(holds_changes(&block));
                     window.get_or_insert(taken.first);
                     if taken.trigger && fired.is_none() {
                         fired = Some((taken.first, value_before, first_value.get()));
@@ -1496,6 +1500,9 @@ fn inputs<L: Link>(
     println!(
         "{samples} samples of {lines} channels ({length:.2} s of signal) in {seconds:.2} s; {dropped} dropped by the design."
     );
+    if fast.is_some_and(|(.., changes)| changes) {
+        println!("{taken_blocks} blocks, {of_changes} of them of changes.");
+    }
     if let (Some(first), Some(last)) = (gaps.first(), gaps.last()) {
         println!(
             "Dropped in {} places: the first {} at sample {}, the last {} at sample {}.",
@@ -1841,7 +1848,7 @@ fn run() -> Result<(), String> {
         }
         None => false,
     };
-    // `... changes` with usb3 relay or usb3 fast: a test build that sends blocks of changes (#250)
+    // `... changes` with usb3 relay or usb3 fast: a design that sends blocks of changes (#250)
     let changes = match words.iter().position(|word| *word == "changes") {
         Some(at) if matches!(words.as_slice(), ["usb3", "relay" | "fast", ..]) => {
             words.remove(at);

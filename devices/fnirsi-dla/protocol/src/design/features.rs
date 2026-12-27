@@ -3,8 +3,8 @@
 //! The fields a report says its settings frames with (tags 9 to 12, `docs/packed-stream.md`,
 //! "The design reports itself"): the trigger, the threshold in volts, the outputs and the
 //! settings protocol. A design without a field does not have the feature; a reader that does not
-//! know the tag skips it. Added 2026-12-23 (#241). And tag 14, the interface number, and tag 15,
-//! for test designs only: the blocks it sends (#250).
+//! know the tag skips it. Added 2026-12-23 (#241). And tag 15, the blocks it sends, with
+//! tag 14, the interface number (#250).
 
 // the fields are bit fields of a word, cut to their width on purpose
 #![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
@@ -27,11 +27,14 @@ pub const TAG_OUTPUTS: u16 = 11;
 pub const TAG_SETTINGS: u16 = 12;
 
 /// Tag 15: the blocks the design sends, besides plain ones and runs. One word of flags
-/// ([`BLOCKS_CHANGES`]). For test designs only (#250): no design that is released has the field.
+/// ([`BLOCKS_CHANGES`], [`BLOCKS_LEVELS`]). A design that has the field is of interface [`super::INTERFACE_CHANGES`].
 pub const TAG_BLOCKS: u16 = 15;
 
 /// In tag 15's flags: the design sends blocks of changes (`packed::FLAG_CHANGES`, ADR 0021).
 pub const BLOCKS_CHANGES: u32 = 0x01;
+/// In tag 15's flags: it sends them only when needed, and a start can name the levels for that
+/// (`fpga::LinkLevels`).
+pub const BLOCKS_LEVELS: u32 = 0x02;
 /// In a trigger's flags: the trigger sees inputs the capture does not keep.
 pub const TRIGGER_NOT_CAPTURED: u8 = 0x01;
 /// In a trigger's flags: the trigger works when 1 or 2 channels are folded.
@@ -140,10 +143,12 @@ pub struct Features {
     pub threshold: Option<ThresholdCaps>,
     pub outputs: Option<OutputCaps>,
     pub settings: Option<SettingsCaps>,
+    /// It sends blocks of changes ([`BLOCKS_CHANGES`]).
+    pub sends_changes: bool,
+    /// It sends them only when needed, by levels a start can name ([`BLOCKS_LEVELS`]).
+    pub takes_levels: bool,
     /// Its interface number ([`super::TAG_INTERFACE`]); `None` when it does not say, which is 1.
     pub interface: Option<u32>,
-    /// It sends blocks of changes ([`BLOCKS_CHANGES`]): a test design.
-    pub sends_changes: bool,
 }
 
 impl Features {
@@ -178,11 +183,13 @@ impl Features {
             let body = [u32::from(settings.version), u32::from(settings.status_words), flags];
             fields.extend(field(TAG_SETTINGS, &body));
         }
+        let blocks = if self.sends_changes { BLOCKS_CHANGES } else { 0 }
+            | if self.takes_levels { BLOCKS_LEVELS } else { 0 };
+        if blocks != 0 {
+            fields.extend(field(TAG_BLOCKS, &[blocks]));
+        }
         if let Some(interface) = self.interface {
             fields.extend(field(super::TAG_INTERFACE, &[interface]));
-        }
-        if self.sends_changes {
-            fields.extend(field(TAG_BLOCKS, &[BLOCKS_CHANGES]));
         }
     }
 
@@ -229,13 +236,14 @@ impl Features {
                     lanes_in_use: flags & SETTINGS_LANES != 0,
                 });
             }
-            super::TAG_INTERFACE => {
-                let [interface, ..] = *body else { return Err(short) };
-                self.interface = Some(interface);
-            }
             TAG_BLOCKS => {
                 let [flags, ..] = *body else { return Err(short) };
                 self.sends_changes = flags & BLOCKS_CHANGES != 0;
+                self.takes_levels = flags & BLOCKS_LEVELS != 0;
+            }
+            super::TAG_INTERFACE => {
+                let [interface, ..] = *body else { return Err(short) };
+                self.interface = Some(interface);
             }
             _ => return Ok(false),
         }

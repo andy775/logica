@@ -4,8 +4,13 @@
 //!
 //! ```text
 //! cargo run --release -p logica-fnirsi-dla --example dla_flow -- [--rate 500000000]
-//!     [--channels 4] [--seconds 60]
+//!     [--channels 4] [--seconds 60] [--plain-from 1024] [--pressed-mib 32] [--eased-mib 4]
 //! ```
+//!
+//! The last three are the levels at which a design that sends blocks of changes only when needed
+//! goes over to them and back (`gateware/fast/README.md`), for this capture; left out, the
+//! design goes by those it was built with. The lines say how many blocks of each kind came, how
+//! often plain ones and changes took turns, and how much the analyser's memory held at most.
 //!
 //! It exits with 0 when every sample came and none was dropped, 2 when the analyser reported a
 //! drop, and 1 on a failure.
@@ -17,8 +22,9 @@ use logica_core::capture::{ChannelInfo, Note, NoteLevel};
 use logica_core::store::Level;
 use logica_device::{Block, BlockSink, CaptureConfig, CaptureMode, DeviceError, StopSignal, VirtualDriver};
 use logica_fnirsi_dla::FnirsiDlaEngineDriver;
-use logica_fnirsi_dla::capture::flow::Bench;
+use logica_fnirsi_dla::capture::flow::{Bench, level_option};
 use logica_fnirsi_dla::find;
+use logica_fnirsi_dla::fpga_wire::LinkLevels;
 
 /// Counts what comes and keeps none of it.
 #[derive(Default)]
@@ -59,10 +65,11 @@ struct Options {
     rate_hz: f64,
     channels: u32,
     seconds: u64,
+    levels: LinkLevels,
 }
 
 fn options(words: &[String]) -> Option<Options> {
-    let mut options = Options { rate_hz: 500e6, channels: 4, seconds: 60 };
+    let mut options = Options { rate_hz: 500e6, channels: 4, seconds: 60, levels: LinkLevels::default() };
     let mut words = words.iter();
     while let Some(word) = words.next() {
         let value = words.next()?;
@@ -70,16 +77,18 @@ fn options(words: &[String]) -> Option<Options> {
             "--rate" => options.rate_hz = value.parse().ok().filter(|&hz: &f64| hz >= 1.0)?,
             "--channels" => options.channels = value.parse().ok().filter(|n| (1..=32).contains(n))?,
             "--seconds" => options.seconds = value.parse().ok().filter(|&seconds| seconds > 0)?,
-            _ => return None,
+            option => level_option(&mut options.levels, option, value)?,
         }
     }
-    Some(options)
+    options.levels.bits().is_ok().then_some(options)
 }
 
 fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let Some(options) = options(&words) else {
-        println!("usage: dla_flow [--rate hz] [--channels 1-32] [--seconds n]");
+        println!(
+            "usage: dla_flow [--rate hz] [--channels 1-32] [--seconds n] [--plain-from 128-1920, in steps of 128] [--pressed-mib 1-256, a power of two] [--eased-mib the same, not above it]"
+        );
         return ExitCode::FAILURE;
     };
     // On a thread of its own, as the engine captures: on macOS a program's first thread has a
@@ -112,7 +121,7 @@ fn run(options: &Options) -> Result<bool, String> {
     let listed = driver.enumerate();
     let Some(info) = listed.first() else { return Err("No FNIRSI DLA is connected.".into()) };
     println!("{} with {}", info.model, info.firmware.as_deref().unwrap_or("unknown firmware"));
-    let bench = Bench::default();
+    let bench = Bench::watching(options.levels);
     let mut device = driver.open_for_bench(&info.id, &bench).map_err(|error| error.0)?;
     let config = CaptureConfig {
         channels: (0..options.channels).collect(),
@@ -155,12 +164,29 @@ mod tests {
 
     #[test]
     fn the_options_are_read_and_a_wrong_one_is_refused() {
-        assert_eq!(read(""), Some(Options { rate_hz: 500e6, channels: 4, seconds: 60 }));
+        assert_eq!(
+            read(""),
+            Some(Options { rate_hz: 500e6, channels: 4, seconds: 60, levels: LinkLevels::default() })
+        );
         assert_eq!(
             read("--channels 16 --rate 250000000 --seconds 5"),
-            Some(Options { rate_hz: 250e6, channels: 16, seconds: 5 })
+            Some(Options { rate_hz: 250e6, channels: 16, seconds: 5, levels: LinkLevels::default() })
         );
-        for wrong in ["--channels 0", "--channels 33", "--seconds 0", "--rate x", "--rate", "60"] {
+        let levels = LinkLevels { plain_from: Some(128), pressed_mib: Some(1), eased_mib: Some(1) };
+        assert_eq!(
+            read("--plain-from 128 --pressed-mib 1 --eased-mib 1").map(|options| options.levels),
+            Some(levels)
+        );
+        for wrong in [
+            "--channels 0",
+            "--channels 33",
+            "--seconds 0",
+            "--rate x",
+            "--rate",
+            "60",
+            "--plain-from 100",
+            "--pressed-mib 2",
+        ] {
             assert_eq!(read(wrong), None, "{wrong}");
         }
     }

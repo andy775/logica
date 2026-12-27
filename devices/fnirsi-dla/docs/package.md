@@ -43,7 +43,7 @@ order of their tags, each tag once**, so a package can be written in one way onl
 | 1 device | yes | 2 bytes: the family, 1 for the DLA-16/32 Plus, and the model byte, `0xFA` DLA-32 Plus or `0xFC` DLA-16 Plus |
 | 2 version | yes | 3 bytes: major, minor, patch of the package's own version (ADR 0022), without `-rc.N` |
 | 3 bootloader | yes | 1 byte: the lowest protocol of our bootloader that can write it, 1 today, never 0 |
-| 4 interface | yes | a number: the interface the firmware and the design share ([packed-stream.md](packed-stream.md), tag 14 of the design's report), 1 today, never 0 |
+| 4 interface | yes | a number: the interface the firmware and the design share ([packed-stream.md](packed-stream.md), tag 14 of the design's report), 1, or 2 for a design that sends blocks of changes; never 0 |
 | 5 MCU firmware | yes | the CRC-32 of the image, then the image: 1 to 61,440 bytes, linked at `0x1000` of the code flash |
 | 6 FPGA image | yes | the CRC-32 of the image, then the image: 1 to 16,777,216 bytes (the flash U38), for address 0 of U38. Our builds give 763,724 bytes |
 | 7 test | no | empty. The package was made to try Logica and is not for an analyser |
@@ -75,8 +75,10 @@ Whether a package fits an analyser is a second question (`Package::check_for`), 
 anything is written: not a test package, the analyser's model byte, a bootloader protocol at least
 as high as tag 3, and an interface this version of Logica knows.
 
-The writer refuses what a reader would, and a design whose interface number is not the firmware's
-(`design::INTERFACE`). The number is given to it: it cannot be read out of an image.
+The writer refuses what a reader would, and a design whose interface number the firmware beside it
+does not work with. It works with its own (`design::INTERFACE`, 1) and with 2
+(`design::INTERFACE_CHANGES`, 2026-12-27), where only the stream differs, which the firmware passes on
+unread. The number is given to the writer: it cannot be read out of an image.
 
 ## An update from it
 

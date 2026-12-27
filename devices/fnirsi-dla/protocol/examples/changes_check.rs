@@ -4,24 +4,35 @@
 //!
 //! ```text
 //! cargo run -p logica-fnirsi-dla-protocol --example changes_check -- <4|8|16|32|2|1> <flush> <went> <came>
+//!     [plain from]
 //! ```
 //!
 //! The channels and the flush are those of `changes_vectors`; `<went>` is its `ops.hex` with kind 4
-//! for a word that was dropped, `<came>` a word of the blocks in hexadecimal a line. Prints "PASS"
+//! for a word that was dropped; `[plain from]` is the packer's PLAIN_FROM when it is told that the link
+//! keeps up. `<came>` a word of the blocks in hexadecimal a line. Prints "PASS"
 //! and what there was, or "FAIL" and the first thing that is wrong.
 
 use std::process::ExitCode;
 
-use logica_fnirsi_dla_protocol::packed::{BLOCK_WORDS, Block, ChangesEncoder, Width};
+use logica_fnirsi_dla_protocol::packed::{
+    BLOCK_WORDS, Block, ChangesEncoder, FLAG_CHANGES, SAVES_LITTLE, Width,
+};
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let [lanes, flush, went, came] = arguments.as_slice() else { return usage() };
+    let (required, more) = arguments.split_at(arguments.len().min(4));
+    let [lanes, flush, went, came] = required else { return usage() };
+    let easy_from = match more {
+        [] => Some(SAVES_LITTLE),
+        [groups] => groups.parse().ok(),
+        _ => None,
+    };
+    let Some(easy_from) = easy_from else { return usage() };
     let (Ok(lanes @ (1 | 2 | 4 | 8 | 16 | 32)), Ok(flush @ 1..=17)) = (lanes.parse(), flush.parse::<u32>())
     else {
         return usage();
     };
-    match check(lanes, 1 << flush, went, came) {
+    match check(lanes, 1 << flush, easy_from, went, came) {
         Ok(said) => {
             println!("PASS: {said}");
             ExitCode::SUCCESS
@@ -40,10 +51,13 @@ fn hex_lines(path: &str) -> Result<Vec<u64>, String> {
         .collect()
 }
 
-fn check(lanes: u32, flush: u64, went: &str, came: &str) -> Result<String, String> {
-    let new = || match Width::for_lanes(lanes) {
-        Some(width) if lanes >= 4 => ChangesEncoder::new(width, flush),
-        _ => ChangesEncoder::folded(4 / lanes, flush),
+fn check(lanes: u32, flush: u64, easy_from: usize, went: &str, came: &str) -> Result<String, String> {
+    let new = || {
+        match Width::for_lanes(lanes) {
+            Some(width) if lanes >= 4 => ChangesEncoder::new(width, flush),
+            _ => ChangesEncoder::folded(4 / lanes, flush),
+        }
+        .plain_when_easy(easy_from)
     };
     let mut expected: Vec<Block> = Vec::new();
     let mut out = |block: &Block| expected.push(*block);
@@ -55,8 +69,9 @@ fn check(lanes: u32, flush: u64, went: &str, came: &str) -> Result<String, Strin
         let word = line as u32;
         clock += clocks;
         match kind {
-            0 | 1 => {
-                if kind == 1 {
+            0 | 1 | 8 | 9 => {
+                encoder.link_keeps_up(kind >= 8);
+                if kind & 1 != 0 {
                     encoder.cut(&mut out);
                 }
                 encoder.push(word, clock, &mut out);
@@ -70,7 +85,7 @@ fn check(lanes: u32, flush: u64, went: &str, came: &str) -> Result<String, Strin
             }
             _ => break,
         }
-        if matches!(kind, 0 | 1 | 4) {
+        if matches!(kind, 0 | 1 | 4 | 8 | 9) {
             clock += 1;
         }
     }
@@ -86,10 +101,14 @@ fn check(lanes: u32, flush: u64, went: &str, came: &str) -> Result<String, Strin
     if came.len() != expected.len() * BLOCK_WORDS {
         return Err(format!("{} words came, the reference has {} blocks", came.len(), expected.len()));
     }
-    Ok(format!("{} blocks bit for bit, {words} words taken, {dropped} dropped and said", expected.len()))
+    let plain = expected.iter().filter(|block| block[0] & FLAG_CHANGES == 0).count();
+    Ok(format!(
+        "{} blocks bit for bit, {plain} of them plain, {words} words taken, {dropped} dropped and said",
+        expected.len()
+    ))
 }
 
 fn usage() -> ExitCode {
-    eprintln!("usage: changes_check <4|8|16|32|2|1> <flush, 1 to 17> <went> <came>");
+    eprintln!("usage: changes_check <4|8|16|32|2|1> <flush, 1 to 17> <went> <came> [plain from]");
     ExitCode::FAILURE
 }

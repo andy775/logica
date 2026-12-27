@@ -29,8 +29,9 @@ use logica_device::{
     TriggerKind, TriggerLevel, VirtualDriver,
 };
 use logica_fnirsi_dla::FnirsiDlaEngineDriver;
-use logica_fnirsi_dla::capture::flow::Bench;
+use logica_fnirsi_dla::capture::flow::{Bench, level_option};
 use logica_fnirsi_dla::find;
+use logica_fnirsi_dla::fpga_wire::LinkLevels;
 
 use check::{Checker, Config, Reported};
 use pattern::{Kind, Pattern};
@@ -96,6 +97,7 @@ struct Options {
     config: Config,
     channels: u32,
     seconds: u64,
+    levels: LinkLevels,
 }
 
 fn options(words: &[String]) -> Option<Options> {
@@ -107,7 +109,7 @@ fn options(words: &[String]) -> Option<Options> {
         seed: seed.parse().ok()?,
     };
     let (mut rate_hz, mut channels, mut wired, mut seconds) = (50e6, 32u32, None, 60);
-    let (mut tolerance_ns, mut join) = (None, false);
+    let (mut tolerance_ns, mut join, mut levels) = (None, false, LinkLevels::default());
     let mut rest = rest.iter();
     while let Some(word) = rest.next() {
         if word == "--trigger" {
@@ -121,16 +123,17 @@ fn options(words: &[String]) -> Option<Options> {
             "--wired" => wired = Some(u32::from_str_radix(value, 16).ok()?),
             "--seconds" => seconds = value.parse().ok()?,
             "--tolerance-ns" => tolerance_ns = Some(value.parse().ok()?),
-            _ => return None,
+            option => level_option(&mut levels, option, value)?,
         }
     }
     let captured = u32::MAX >> (32 - channels);
     let wired = wired.unwrap_or(captured) & captured;
     let join = join && pattern.kind == Kind::Rare;
-    (wired != 0).then_some(Options {
+    (wired != 0 && levels.bits().is_ok()).then_some(Options {
         config: Config { pattern, rate_hz, wired, tolerance_ns, join },
         channels,
         seconds,
+        levels,
     })
 }
 
@@ -138,7 +141,7 @@ fn main() -> ExitCode {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let Some(options) = options(&words) else {
         println!(
-            "usage: dla_accept <busy|slow|burst|one<n>|rare> <steps/s 10-500000> <seed>, or loop <steps/s 10000-30000000, a divisor of 240000000> <seed>, [--rate hz] [--channels n] [--wired hex] [--seconds n] [--tolerance-ns n] [--trigger]"
+            "usage: dla_accept <busy|slow|burst|one<n>|rare> <steps/s 10-500000> <seed>, or loop <steps/s 10000-30000000, a divisor of 240000000> <seed>, [--rate hz] [--channels n] [--wired hex] [--seconds n] [--tolerance-ns n] [--trigger] [--plain-from n] [--pressed-mib n] [--eased-mib n] (the last three as dla_flow's)"
         );
         return ExitCode::FAILURE;
     };
@@ -165,7 +168,7 @@ fn run(options: &Options) -> Result<u8, String> {
     let Some(info) = listed.first() else { return Err("No FNIRSI DLA is connected.".into()) };
     println!("{} with {}", info.model, info.firmware.as_deref().unwrap_or("unknown firmware"));
     // the driver keeps the test outputs off
-    let bench = Bench::default();
+    let bench = Bench::watching(options.levels);
     let mut device = driver.open_for_bench(&info.id, &bench).map_err(|error| error.0)?;
     let trigger = options.config.join.then(|| Trigger {
         levels: vec![TriggerLevel {
