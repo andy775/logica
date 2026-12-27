@@ -267,8 +267,10 @@ node scripts/gateware-build.mjs --commit <40 hex digits> --out target/dla-releas
   suite's version and the seeds with every build, so no setting of the project is relied on.
 - **For the workflow** the maintainer makes the GitHub environment `dla-build` before its first run
   (GitHub makes a missing one by itself, without protection): required reviewer the maintainer,
-  deployments only from the branch `main` and tags `v*-rc.*`, and the two values below as its
-  secrets.
+  deployments only from the branch `main` and tags `v*-rc.*` and `dla-firmware-v*`, and the two
+  values below as its secrets. Before the first `dla-firmware-v*` tag the maintainer also applies
+  the tag ruleset (`node .github/repo-settings.mjs --apply`), so that only they can make such a
+  tag and nobody can move it.
 - `LOGICA_BUILD_SERVER_URL` and `LOGICA_BUILD_SERVER_TOKEN` in the environment hold the server's
   address (`https://`) and the token. They are taken from nowhere else and never printed or written;
   a person sets them, not an assistant.
@@ -377,32 +379,35 @@ firmware or FPGA design needs no new Logica. The workflow `release-dla-firmware`
 - **Tag** the merge commit, signed, with the changelog section as the message:
   `git tag -s dla-firmware-vX.Y.Z --cleanup=verbatim -F <file>`, then
   `git push origin dla-firmware-vX.Y.Z`.
-- **Build.** Approve the job "Make the DLA firmware package" for the environment `dla-build`. It
+- **Build.** The workflow first checks the tag (annotated, its signature verified by GitHub, on
+  `main`), the version and the changelog. Approve the job "Make the DLA firmware package" for the
+  environment `dla-build`. It
   has the [FPGA design](#the-dlas-fpga-design) built, makes the package, attests the files and
   prints their SHA-256. The result is a **draft** release `DLA firmware X.Y.Z`, never the latest
   one, with `logica-dla32-X.Y.Z.fw`, both images, `-design.json`, the description
   `logica-dla32-X.Y.Z.json` and `SHA256SUMS`.
-- **Test the draft's files.** They are what gets published. Tests count for an image by its
-  SHA-256: when both images equal tested ones and the bootloader is the same, install the draft's
-  `.fw` with the app, compare what the analyser holds, unplug it and plug it in once, and make one
-  capture per channel group. Otherwise all tests run again. A draft that fails is not published,
-  and its number is not used again.
-- **Sign the description,** which approves the release. In bash or zsh, with `gh` logged in, for
-  version 0.1.0:
+- **Test the draft's files.** They are what gets published. Note in the test record the SHA-256
+  of the `.fw` and of both images that you tested (`shasum -a 256` on the files you installed).
+  Tests count for an image by its SHA-256: when both images equal tested ones and the bootloader
+  is the same, install the draft's `.fw` with the app, compare what the analyser holds, unplug it
+  and plug it in once, and make one capture per channel group. Otherwise all tests run again.
+- **A draft that fails** its tests is not published, and its number is not used again. Delete the
+  draft (`gh release delete dla-firmware-vX.Y.Z`, without `--cleanup-tag`: the tag stays), do not
+  run its workflow again, and release the fix as the next version with a release PR.
+- **Sign the description,** which approves the release, with one command from an up to date
+  checkout of `main`, with `gh` logged in. The three SHA-256s are the ones in the test record:
 
   ```sh
-  V=0.1.0; T=dla-firmware-v$V; D=$(mktemp -d)
-  gh release download "$T" --repo felix-homelab/logica --dir "$D"
-  (cd "$D" && shasum -a 256 -c SHA256SUMS)
-  gh attestation verify "$D/logica-dla32-$V.json" --repo felix-homelab/logica --source-ref "refs/tags/$T" \
-    --signer-workflow felix-homelab/logica/.github/workflows/release-dla-firmware.yml
-  ssh-keygen -Y sign -f "$(git config user.signingkey)" -n logica-dla-firmware "$D/logica-dla32-$V.json"
-  gh release upload "$T" "$D/logica-dla32-$V.json.sig" --repo felix-homelab/logica
+  node scripts/dla-sign.mjs --version 0.1.0 --package <.fw> --firmware <-firmware.bin> --fpga <-fpga.bin>
   ```
 
-  Stop if a command fails. The signature is `logica-dla32-X.Y.Z.json.sig`, beside the description,
-  made with the key that signs the tags. A run of the workflow stops at a signed draft.
-- **Publish:** `gh release edit "$T" --draft=false --latest=false`. Then check that
+  It downloads the draft, checks every file against `SHA256SUMS`, verifies the build attestation of
+  `SHA256SUMS` and of the description, and compares the draft with what you tested. A draft can be
+  built again until it is signed: if it was, and holds other files, nothing is signed and the
+  command says which file differs. Then it signs with the key that signs the tags
+  (`git config user.signingkey`, namespace `logica-dla-firmware`) and adds
+  `logica-dla32-X.Y.Z.json.sig` to the draft. A run of the workflow stops at a signed draft.
+- **Publish:** `gh release edit dla-firmware-vX.Y.Z --draft=false --latest=false`. Then check that
   [the latest release](https://github.com/felix-homelab/logica/releases/latest) is still Logica's.
 - **A trial without a tag:** run the workflow by hand on `main`
   (`gh workflow run release-dla-firmware.yml`). It makes the package as an artifact of the run and

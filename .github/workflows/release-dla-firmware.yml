@@ -37,6 +37,10 @@ jobs:
         run: git fetch --force origin "+refs/tags/${TAG}:refs/tags/${TAG}"
       - name: Check the tag, the version and the changelog
         run: .github/scripts/check-release-tag.sh "$TAG" origin/main
+      - name: Check that GitHub verifies the tag's signature
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: .github/scripts/check-tag-verified.sh "$TAG"
 
   # The build server is asked by this job alone, after the maintainer approved it for the
   # environment dla-build, which holds the server's address and token. It cannot write releases.

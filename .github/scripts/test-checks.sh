@@ -305,6 +305,23 @@ expect_output 'the firmware manifest holds another version' "holds version '0\.2
   bash -c "'$release' dla-firmware-v0.3.0 origin/main '$r' 2>&1 || true"
 expect fail 'a firmware tag has no pre-releases' "$release" dla-firmware-v0.2.0-rc.1 origin/main "$r"
 
+# --- check-tag-verified.sh, against a made-up gh ---
+mkdir -p "$r.gh"
+cat >"$r.gh/gh" <<'EOF'
+#!/usr/bin/env bash
+case $2 in
+*/git/ref/*) echo "${FAKE_REF:-tag abc}" ;;
+*) echo "${FAKE_TAG:-true dla-firmware-v0.2.0 valid}" ;;
+esac
+EOF
+chmod +x "$r.gh/gh"
+verified() { env PATH="$r.gh:$PATH" GITHUB_REPOSITORY=o/r "$@" "$here/check-tag-verified.sh" dla-firmware-v0.2.0; }
+expect ok 'a verified tag passes' verified
+expect fail 'an unsigned tag' verified FAKE_TAG='false dla-firmware-v0.2.0 unsigned'
+expect fail 'a lightweight tag' verified FAKE_REF='commit abc'
+expect fail 'a tag object of another name' verified FAKE_TAG='true dla-firmware-v0.1.0 valid'
+rm -rf "$r.gh"
+
 # --- dla-package-state.sh ---
 package="$repo/.github/scripts/dla-package-state.sh"
 r="$tmp/package"
