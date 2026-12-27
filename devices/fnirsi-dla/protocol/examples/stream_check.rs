@@ -12,7 +12,7 @@
 //! holds that many of the pattern's samples, of 2 channels or 1. `period <n>` is for the fast
 //! design's pattern that changes every n samples (`packed::period_pattern`, a start's word 9).
 //! `from <n>` is for a capture that waited for a trigger: its first sample is the pattern's
-//! sample n (folded, in sample times). `changes` is for a test build that sends blocks of changes
+//! sample n (folded, in sample times). `changes` is for a design that sends blocks of changes
 //! (issue #250), which are refused without it; their count goes to the error output. It prints "PASS" and what the blocks held, or "FAIL" and the first thing that is wrong.
 
 use std::process::ExitCode;

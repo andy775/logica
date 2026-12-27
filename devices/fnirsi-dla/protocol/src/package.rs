@@ -15,7 +15,7 @@
 use core::fmt;
 
 use crate::boot::{FPGA_BYTES, crc32};
-use crate::design::INTERFACE;
+use crate::design::{INTERFACE, INTERFACE_CHANGES};
 use crate::ours::{MODEL_DLA16, MODEL_DLA32, model_name};
 
 /// What every package starts with. Bytes 4 to 7 differ from a bootloader's
@@ -100,7 +100,8 @@ pub enum PackageError {
     OldBootloader { need: u8, have: u8 },
     /// Its firmware and design speak a later interface than this version of Logica.
     NewerInterface { found: u32 },
-    /// Writing only: the design has another interface number than the firmware beside this code.
+    /// Writing only: the design has an interface number that the firmware beside this code does not
+    /// work with.
     OtherInterface { design: u32 },
 }
 
@@ -168,11 +169,11 @@ impl fmt::Display for PackageError {
             ),
             Self::NewerInterface { found } => write!(
                 f,
-                "The firmware and the FPGA design in the package speak interface {found}, and this version of Logica knows {INTERFACE}. Update Logica."
+                "The firmware and the FPGA design in the package speak interface {found}, and this version of Logica knows them up to {INTERFACE_CHANGES}. Update Logica."
             ),
             Self::OtherInterface { design } => write!(
                 f,
-                "The FPGA design has interface {design} and the MCU firmware has {INTERFACE}. They work only as a pair with the same number."
+                "The FPGA design has interface {design}, and the MCU firmware works with {INTERFACE} to {INTERFACE_CHANGES}. They cannot be a pair."
             ),
         }
     }
@@ -257,11 +258,12 @@ impl<'a> Package<'a> {
     }
 
     /// The package as a file. The same package always gives the same bytes: there is no time in
-    /// it. Refused when a reader would refuse it, or when the design's interface number is not
-    /// [`INTERFACE`], the one of the firmware that is built beside this code.
+    /// it. Refused when a reader would refuse it, or when the firmware that is built beside this code
+    /// does not work with the design: it does with its own interface, [`INTERFACE`], and with
+    /// [`INTERFACE_CHANGES`], in which only the stream differs, which the firmware passes on unread.
     pub fn encode(&self) -> Result<Vec<u8>, PackageError> {
         self.check()?;
-        if self.interface != INTERFACE {
+        if !(INTERFACE..=INTERFACE_CHANGES).contains(&self.interface) {
             return Err(PackageError::OtherInterface { design: self.interface });
         }
         let mut file = Vec::with_capacity(self.application.len() + self.fpga.len() + 256);
@@ -395,7 +397,7 @@ impl<'a> Package<'a> {
                 have: bootloader_protocol,
             });
         }
-        if self.interface > INTERFACE {
+        if self.interface > INTERFACE_CHANGES {
             return Err(PackageError::NewerInterface { found: self.interface });
         }
         Ok(())
