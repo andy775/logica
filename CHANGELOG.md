@@ -95,9 +95,10 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   afterwards; on a capture that keeps only its newest part it stops with a note, and the part kept
   is decoded at the end. When the computer is under heavy load, this receiving keeps its share of
   the processor on macOS and asks for a higher priority on Windows (not tried with an analyser
-  there); on Linux a very busy computer can still make it fall behind. A computer or disk slower
-  than the signal can still lose samples, and Logica reports it. If a capture loses samples that
-  Logica 0.2 did not, set `LOGICA_INTAKE=poll` to go back to the old way, for this release only.
+  there). A very busy computer can still lose samples, on Linux sooner than on macOS and Windows,
+  and so can a computer or disk slower than the signal; Logica reports it. If a capture loses
+  samples that Logica 0.2 did not, set `LOGICA_INTAKE=poll` to go back to the old way, for this
+  release only.
   Columns of the overview, also in `waveform.get`, can begin a little before the range asked for;
   `from` in the answer says where. (#398, #412, #414)
 
@@ -123,8 +124,7 @@ follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/), and vers
   capture runs. (#421)
 
 - **Samples that a DLA with Logica's firmware dropped at the very end of a capture are reported.** Such a drop gave no warning,
-  or was missing from the count. A capture that ends with an error, such as an unplugged analyser,
-  now also says what was dropped before that. (#415)
+  or was missing from the count. A capture that ends with an error now also says what was dropped before that. (#415)
 
 - **A capture that fills the disk ends with its data kept and can be saved.** (#193)
 
