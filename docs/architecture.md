@@ -337,8 +337,9 @@ decoders stay plain sequential code. The window never holds capture data, only w
 ### Capture pipeline and ingest
 
 ```
-driver ── raw blocks (packed samples / per-channel bits / transitions) ──▶ bounded queue ──▶ engine
-   engine: unpack → per-channel transitions → chunk store → level of detail
+driver ── raw blocks (packed samples / per-channel bits / transitions) ──▶ bounded queue ──▶ intake
+   intake: unpack → per-channel transitions → chunk store → level of detail
+   engine: views of the store, news of the capture
         └─▶ streaming decoders (fed as data arrives) ──▶ frames and packets
         └─▶ virtual analog sources (the same way) ──▶ scaling ──▶ value series
         └─▶ events (progress, done) ──▶ clients
@@ -347,20 +348,26 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
 - Drivers hand over raw blocks in one of three shapes: **packed samples** (1, 2 or 4 bytes per
   sample, one bit per channel), **per-channel bit blocks**, or **transition lists**. A sink writes
   them into the store.
-- The device runs on its own thread and hands its blocks over a bounded queue to the engine, which
-  writes them into the capture's store whenever it polls (before every command, and 2 ms after the
-  last poll while a capture runs). The capture is in the session from its first block, in the state
-  `capturing`, so it can be drawn, measured and decoded while it grows; the bound (64 MiB of data in
-  flight, not a count of messages) holds memory steady (a faster device waits) while holding
-  tens of milliseconds of a fast stream, so a pause of the poll does not stall the device's reads. Each poll takes in data for at most 25 ms so commands stay
-  responsive, and for as long again as the commands since the last poll took (at most a second),
-  so that it catches up after them.
-- **Commands and the intake take turns** on the engine's one lock, so while a command runs, nothing
-  is taken in. The 64 MiB hold 0.27 s of a busy signal at 250 MB/s; after that the device waits, then
-  its own memory fills, and then it drops samples. So a command that is run while a capture
-  runs has to be short whatever the capture's length: `waveform.get` lines wide buckets up with the levels
-  of detail, and `device.list` asks no driver, as one may take a second to answer. A few commands are still
-  long, such as adding a decoder to a long capture (#396).
+- The device runs on its own thread and hands its blocks over a bounded queue to the capture's
+  **intake**, which has a thread too, owns the capture's store and writes them into it
+  ([ADR 0024](adr/0024-the-intake-owns-a-running-captures-store.md)). The bound (64 MiB of data in flight,
+  not a count of messages) holds memory steady: a device faster than the intake waits.
+- **No command holds up the intake**: it never needs the engine's lock. The engine gets a view of the store at most
+  every 20 ms and the rest as messages in order (begun, notes, trigger, failed, a limit reached, ended),
+  and takes both in when it polls: before every command, and 2 ms after the last poll while a capture
+  runs. The capture is in the session from its first block, in the state `capturing`, so it can be
+  drawn, measured and decoded while it grows. A command sees the capture as it was when it began.
+- **Live decoders run in the poll**, 25 ms at a time so that commands get their turn. Decoders slower than
+  the capture fall behind it without costing samples, read what they missed back from the store, and
+  catch up after the last sample; until then the capture stays `capturing`. In a ring capture they hold back the
+  part they have yet to read, up to as much again as is kept. Further behind they stop with a note, and
+  the part kept is decoded when the capture ends.
+- When the capture ends the engine gets the store back and finishes it. If the intake itself fails
+  (an error of ours), the last view becomes the store, at most about half a second older, and the capture ends
+  `aborted` with the reason.
+- `LOGICA_INTAKE=poll` takes data in between commands instead, as up to Logica 0.2: then a command longer than
+  the 0.27 s that the queue holds at 250 MB/s makes the device wait. It stays for one release, in case
+  the thread causes trouble.
 - Our analyser's driver reads the link on the device thread and does the rest of the intake on
   three more, each with a queue bounded in bytes (`devices/fnirsi-dla/driver/src/capture/stages.rs`):
   framing (blocks and their checksums), decoding (blocks to runs; the samples of a plain block
@@ -384,7 +391,8 @@ driver ── raw blocks (packed samples / per-channel bits / transitions) ─�
   capture and resource (a note and a `capture.limit` event with the time left at the current
   rate), and ends the capture past the end limit as a stop does, with `limit` naming the resource
   and the reason. Defaults: warn at half the machine's memory and end at three quarters; warn
-  below 10 GB free and end below 5 GB. `LOGICA_GUARD` overrides them.
+  below 10 GB free and end below 5 GB. `LOGICA_GUARD` overrides them. While a command keeps the
+  engine from looking for a second more, the capture's intake looks and ends it.
 - **Decoded data has a limit of its own** (#403), so that no decoder ends the engine or costs the
   capture: everything decoded, of all captures together, takes at most a quarter of the machine's
   memory and at most 6 GB (`GuardConfig::decoded_end`; about 175 bytes a byte of an SPI bus). A
@@ -441,7 +449,7 @@ one stream, and there is no separate batch decoder.
 - **Snapshot**: the whole state as serialisable data (JSON), so a decode can resume later.
 
 While a capture runs, each decoder on it keeps one streaming decoder that is pushed the edges that
-arrived since the last poll; when the capture ends it is finished at the end sample. A live decode
+arrived since the last poll, or a part of them when it is behind; when the capture ends it is finished at the end sample. A live decode
 gives exactly the frames and packets of a decode of the finished capture.
 
 A decoder buffers its channels' edges and runs a resumable loop. When it needs data that has not

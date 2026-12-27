@@ -592,7 +592,17 @@ pub(crate) fn start(e: &mut Engine, ctx: &Ctx, i: CaptureStartIn) -> Result<Done
             r
         })
     };
-    let intake = crate::intake::Handle::polled(feed, target, stop.clone());
+    let guard = crate::intake::Guard {
+        config: e.cfg.guard.clone(),
+        folder: e.cfg.data_dir.clone(),
+        meter: e.meter.clone(),
+        capture: id.clone(),
+    };
+    let intake = if e.cfg.intake_thread {
+        crate::intake::Handle::on_a_thread(feed, target, stop.clone(), guard)
+    } else {
+        crate::intake::Handle::polled(feed, target, stop.clone(), guard)
+    };
     let running = Running {
         devices: ids.clone(),
         capture: id.clone(),

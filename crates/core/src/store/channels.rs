@@ -302,6 +302,11 @@ impl CaptureStore {
         (channels + held) as u64
     }
 
+    /// The part of [`CaptureStore::resident_bytes`] in chunks being written.
+    pub fn open_bytes(&self) -> u64 {
+        self.channels.iter().map(ChannelState::open_bytes).sum::<usize>() as u64
+    }
+
     pub fn cache_stats(&self) -> CacheStats {
         self.lock().stats()
     }

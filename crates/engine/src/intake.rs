@@ -3,17 +3,19 @@
 //! view of it. The engine learns of everything else as [`News`], in order, and gets the store back
 //! at the end. The intake never needs the engine, so no command can hold it up.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use logica_core::Sample;
-use logica_core::capture::{ChannelInfo, Note};
+use logica_core::capture::{ChannelInfo, LimitReached, LimitResource, Note};
 use logica_core::lacap::StoreTarget;
 use logica_core::store::CaptureStore;
 use logica_device::StopSignal;
 
+use crate::guard::{GuardConfig, Meter, Stage, message, stage, store_bytes};
 use crate::live::{Delivery, Feed};
 
 /// How often the engine gets a newer view. A view makes the store copy the chunk each busy channel
@@ -32,6 +34,12 @@ pub enum News {
     Trigger(Sample),
     /// Data could not be taken in; the device is stopped and the rest of its data is left out.
     Failed(String),
+    /// A limit of the capture guard was reached while the engine did not look; the device is stopped.
+    Limit {
+        reached: LimitReached,
+        amount: u64,
+        threshold: u64,
+    },
     /// The device is done and everything it delivered is in the store, which the engine owns from
     /// now on; `None` when the device never began.
     End(Option<Box<CaptureStore>>),
@@ -56,6 +64,48 @@ impl Slot {
     }
 }
 
+/// How often there is a newer view when the engine does not take them: after an error of ours the
+/// last one is all that is left of the capture.
+const VIEW_ANYWAY: Duration = Duration::from_millis(500);
+/// How long the intake waits for the device before it looks at anything else.
+const TICK: Duration = Duration::from_millis(5);
+/// How much later than usual the engine may look at the capture guard's limits before the intake
+/// does it.
+const GUARD_LATE: Duration = Duration::from_secs(1);
+
+/// The capture guard (ADR 0018) as the intake keeps it while the engine is busy.
+pub struct Guard {
+    pub config: GuardConfig,
+    /// The folder whose disk it watches.
+    pub folder: Option<PathBuf>,
+    pub meter: Arc<Meter>,
+    pub capture: String,
+}
+
+impl Guard {
+    /// The limit `store` has reached, if it has and the engine did not look: with the amount and
+    /// the threshold.
+    fn reached(&self, store: &CaptureStore, rate: f64, now: Instant) -> Option<(LimitReached, u64, u64)> {
+        let g = &self.config;
+        let used = self.meter.count(&self.capture, store_bytes(store), now, g.every + GUARD_LATE)?;
+        let free = self.folder.as_deref().and_then(|d| (g.free_space)(d).ok());
+        let mut readings = vec![(LimitResource::Memory, used, g.memory_warn, g.memory_end)];
+        readings.extend(free.map(|f| (LimitResource::Disk, f, g.disk_warn, g.disk_end)));
+        let (resource, amount, _, end) = readings
+            .into_iter()
+            .find(|&(r, amount, warn, end)| stage(r, amount, warn, end) == Some(Stage::Ended))?;
+        let ran = store.sample_count() as f64 / rate;
+        let message = message(resource, Stage::Ended, amount, end, None, ran);
+        Some((LimitReached { resource, message }, amount, end))
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        self.meter.forget(&self.capture);
+    }
+}
+
 #[derive(PartialEq)]
 enum Step {
     Took,
@@ -73,9 +123,14 @@ pub struct Intake {
     news: Sender<News>,
     slot: Arc<Slot>,
     failed: bool,
-    /// Data arrived since the last view, which was made at `shown`.
-    newer: bool,
+    /// Where the last view ends, and when it was made.
+    shown_to: Sample,
     shown: Option<Instant>,
+    guard: Guard,
+    rate: f64,
+    /// When it looked at the limits last, and whether one was reached.
+    looked: Instant,
+    limit: bool,
 }
 
 impl Intake {
@@ -105,16 +160,32 @@ impl Intake {
         };
         if let Some(store) = &mut self.store {
             store.drop_before(self.slot.keep_from.load(Ordering::Acquire));
-            if self.newer && self.shown.is_none_or(|t| t.elapsed() >= VIEW_EVERY) {
+            let count = store.sample_count();
+            if count > self.shown_to && self.shown.is_none_or(|t| t.elapsed() >= VIEW_EVERY) {
                 let mut view = self.slot.view();
-                // one the engine did not take yet is replaced when it does
-                if view.is_none() {
+                if view.is_none() || self.shown.is_none_or(|t| t.elapsed() >= VIEW_ANYWAY) {
                     *view = Some(store.reader());
-                    (self.newer, self.shown) = (false, Some(Instant::now()));
+                    (self.shown_to, self.shown) = (count, Some(Instant::now()));
                 }
             }
         }
+        self.look();
         step
+    }
+
+    /// Ends the capture at a limit when the engine is too busy to do it.
+    fn look(&mut self) {
+        let (Some(store), false) = (&self.store, self.limit) else { return };
+        let now = Instant::now();
+        if now.duration_since(self.looked) < self.guard.config.every.max(TICK) {
+            return;
+        }
+        self.looked = now;
+        if let Some((reached, amount, threshold)) = self.guard.reached(store, self.rate, now) {
+            self.limit = true;
+            self.stop.stop();
+            self.tell(News::Limit { reached, amount, threshold });
+        }
     }
 
     fn take(&mut self, d: Delivery) {
@@ -130,7 +201,7 @@ impl Intake {
                 match target.create(&initial) {
                     Ok(store) => {
                         self.tell(News::Begin { channels, view: Box::new(store.reader()), sample_rate_hz });
-                        self.store = Some(store);
+                        (self.store, self.rate) = (Some(store), sample_rate_hz);
                     }
                     Err(e) => self.fail(e.to_string()),
                 }
@@ -139,7 +210,6 @@ impl Intake {
                 let Some(store) = &mut self.store else {
                     return self.fail("The device sent data before it began the capture.".into());
                 };
-                self.newer = true;
                 if let Err(e) = data.apply(store) {
                     let why = match store.write_failure() {
                         // a full disk: nothing that arrived is lost (`CaptureStore::write_failure`)
@@ -164,49 +234,68 @@ impl Intake {
 pub struct Handle {
     news: Receiver<News>,
     slot: Arc<Slot>,
+    /// The intake itself when the engine runs it; otherwise it has a thread.
     intake: Option<Box<Intake>>,
 }
 
 impl Handle {
-    /// An intake that works when the engine lets it ([`Handle::work`]).
-    pub fn polled(feed: Feed, target: StoreTarget, stop: StopSignal) -> Handle {
-        let (news, slot, intake) = intake(feed, target, stop);
+    /// An intake on a thread of its own, which takes in data whatever the engine does. When the
+    /// thread panics, its store, its feed (so the device ends) and its news go in that order, and
+    /// the engine reads [`News::Lost`].
+    pub fn on_a_thread(feed: Feed, target: StoreTarget, stop: StopSignal, guard: Guard) -> Handle {
+        let (news, slot, mut intake) = intake(feed, target, stop, guard);
+        std::thread::spawn(move || {
+            while intake.step(TICK) != Step::Done {}
+            intake.end();
+        });
+        Handle { news, slot, intake: None }
+    }
+
+    /// An intake that works when the engine lets it ([`Handle::work`]), as it did up to Logica
+    /// 0.2 (`LOGICA_INTAKE=poll`, for one release).
+    pub fn polled(feed: Feed, target: StoreTarget, stop: StopSignal, guard: Guard) -> Handle {
+        let (news, slot, intake) = intake(feed, target, stop, guard);
         Handle { news, slot, intake: Some(Box::new(intake)) }
     }
 
     /// Takes in what waits, for `most` at most.
     pub fn work(&mut self, most: Duration) {
         let until = Instant::now() + most;
-        while let Some(i) = &mut self.intake
-            && Instant::now() < until
-        {
-            match i.step(Duration::ZERO) {
-                Step::Took => {}
-                Step::Nothing => break,
-                Step::Done => {
-                    i.end();
-                    self.intake = None;
-                }
-            }
+        while Instant::now() < until && self.step(Duration::ZERO) {}
+    }
+
+    /// One delivery for an intake that the engine runs. Returns whether there was one.
+    fn step(&mut self, wait: Duration) -> bool {
+        let Some(i) = &mut self.intake else { return false };
+        let step = i.step(wait);
+        if step == Step::Done {
+            i.end();
+            self.intake = None;
         }
+        step == Step::Took
     }
 
     /// The next piece of news, waiting up to `wait` for it. To be asked until [`News::End`] or
     /// [`News::Lost`].
     pub fn next(&mut self, wait: Duration) -> Option<News> {
-        if self.intake.is_some() {
-            self.work(wait);
-        }
-        match self.news.try_recv() {
-            Ok(n) => return Some(n),
-            Err(TryRecvError::Disconnected) => return Some(News::Lost),
-            Err(TryRecvError::Empty) if wait.is_zero() => return None,
-            Err(TryRecvError::Empty) => {}
-        }
-        match self.news.recv_timeout(wait) {
+        let next = if wait.is_zero() {
+            self.news.try_recv()
+        } else if self.intake.is_some() {
+            // nobody else brings news: wait for the device
+            if self.step(wait) {
+                self.work(wait);
+            }
+            self.news.try_recv()
+        } else {
+            self.news.recv_timeout(wait).map_err(|e| match e {
+                RecvTimeoutError::Timeout => TryRecvError::Empty,
+                RecvTimeoutError::Disconnected => TryRecvError::Disconnected,
+            })
+        };
+        match next {
             Ok(n) => Some(n),
-            Err(RecvTimeoutError::Disconnected) => Some(News::Lost),
-            Err(RecvTimeoutError::Timeout) => None,
+            Err(TryRecvError::Disconnected) => Some(News::Lost),
+            Err(TryRecvError::Empty) => None,
         }
     }
 
@@ -227,7 +316,12 @@ impl Drop for Handle {
     }
 }
 
-fn intake(feed: Feed, target: StoreTarget, stop: StopSignal) -> (Receiver<News>, Arc<Slot>, Intake) {
+fn intake(
+    feed: Feed,
+    target: StoreTarget,
+    stop: StopSignal,
+    guard: Guard,
+) -> (Receiver<News>, Arc<Slot>, Intake) {
     let (tx, news) = channel();
     let slot = Arc::new(Slot::default());
     let intake = Intake {
@@ -238,8 +332,12 @@ fn intake(feed: Feed, target: StoreTarget, stop: StopSignal) -> (Receiver<News>,
         news: tx,
         slot: slot.clone(),
         failed: false,
-        newer: false,
+        shown_to: 0,
         shown: None,
+        guard,
+        rate: 0.0,
+        looked: Instant::now(),
+        limit: false,
     };
     (news, slot, intake)
 }

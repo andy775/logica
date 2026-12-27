@@ -22,7 +22,7 @@ use logica_protocols::protocol::Protocol;
 
 use crate::commands::spec;
 use crate::contract::{Actor, CommandError, ErrorCode, Event, HistoryEntry, Invocation, LimitStage, Undo};
-use crate::guard::{Allowance, GuardConfig, Stage, Watch};
+use crate::guard::{Allowance, GuardConfig, Meter, Stage, Watch};
 use crate::intake::News;
 use crate::state::Capture;
 
@@ -72,6 +72,10 @@ pub struct EngineConfig {
     /// When the capture guard warns and ends a running capture (ADR 0018): this machine's
     /// defaults unless set; the hosts use [`GuardConfig::from_env`].
     pub guard: GuardConfig,
+    /// Whether a running capture's data is taken in on a thread of its own (ADR 0024). `false`:
+    /// between commands, as up to Logica 0.2. The default is yes unless `LOGICA_INTAKE` is `poll`,
+    /// which stays for one release in case the thread causes trouble.
+    pub intake_thread: bool,
 }
 
 impl EngineConfig {
@@ -101,6 +105,7 @@ impl Default for EngineConfig {
             synthetic: false,
             usb: false,
             guard: GuardConfig::default(),
+            intake_thread: std::env::var("LOGICA_INTAKE").map_or(true, |v| v.trim() != "poll"),
         }
     }
 }
@@ -246,6 +251,8 @@ pub struct Engine {
     subscribers: Vec<mpsc::Sender<Event>>,
     /// What the capture guard saw last.
     watch: Watch,
+    /// What it counted, for the intakes.
+    pub(crate) meter: Arc<Meter>,
     revision: u64,
     next_id: u64,
 }
@@ -298,6 +305,7 @@ impl Engine {
             catalogue: Vec::new(),
             subscribers: Vec::new(),
             watch: Watch::default(),
+            meter: Arc::default(),
             revision: 0,
             next_id: 1,
         }
@@ -690,7 +698,9 @@ impl Engine {
             let left = budget.saturating_sub(began.elapsed()).max(POLL_BUDGET);
             r.intake.work(left);
             self.pump(&mut r, Duration::ZERO);
-            if r.ended && r.handle.is_finished() {
+            // decoders that are behind catch up first, a part with every poll
+            let count = self.captures.get(&r.capture).map_or(0, |c| c.store.sample_count());
+            if r.ended && r.handle.is_finished() && r.decoded >= count {
                 self.finish_running(r);
             } else {
                 self.running.insert(i, r);
@@ -714,6 +724,9 @@ impl Engine {
             return;
         }
         let used: u64 = self.captures.values().map(crate::guard::accounted_bytes).sum();
+        let running = self.running.iter().filter_map(|r| self.captures.get(&r.capture));
+        let stores: u64 = running.map(|c| crate::guard::store_bytes(&c.store)).sum();
+        self.meter.looked(now, used.saturating_sub(stores));
         let left = self.watch.record(LimitResource::Memory, now, used, g.memory_end);
         let mut readings = vec![(LimitResource::Memory, used, g.memory_warn, g.memory_end, left)];
         if let Some(free) = self.cfg.data_dir.as_deref().and_then(|d| (g.free_space)(d).ok()) {
@@ -797,6 +810,20 @@ impl Engine {
             (News::Trigger(at), Some(c)) => c.meta.trigger = Some(at),
             (News::Note(_) | News::Trigger(_), None) => {}
             (News::Failed(why), _) => r.failed = Some(why),
+            (News::Limit { reached, amount, threshold }, _) if r.limit.is_none() => {
+                r.limit = Some(reached.clone());
+                self.emit(Event::CaptureLimit {
+                    capture: r.capture.clone(),
+                    resource: reached.resource,
+                    stage: LimitStage::Ended,
+                    amount,
+                    threshold,
+                    seconds_left: None,
+                    message: reached.message,
+                });
+                self.changed();
+            }
+            (News::Limit { .. }, _) => {}
             (News::End(store), c) => {
                 r.ended = true;
                 if let (Some(store), Some(c)) = (store, c) {
@@ -807,7 +834,9 @@ impl Engine {
                 r.ended = true;
                 r.stop.stop();
                 r.failed.get_or_insert_with(|| {
-                    "Logica had an error of its own while it took in the data. Please report it.".into()
+                    "Logica had an error of its own while it took in the data, and what came in the last \
+                     second before it can be missing. Please report it."
+                        .into()
                 });
                 if let Some(c) = c {
                     if let Some(view) = r.intake.view() {
@@ -852,7 +881,11 @@ impl Engine {
     /// A ring capture: drops the oldest chunks beyond what `r` keeps, with the decoded frames that
     /// began in them and analog points that came from them only. Called after the decoders took in
     /// everything.
-    fn ring(&mut self, r: &Running) {
+    ///
+    /// Decoders slower than the capture hold back what they have yet to read, up to as much again as
+    /// is kept. Further behind they stop, so that the capture stays within bounds; the part kept is
+    /// decoded anew when it ends.
+    fn ring(&mut self, r: &mut Running) {
         let (Some(keep), Some(c)) = (&r.keep, self.captures.get_mut(&r.capture)) else { return };
         let count = c.store.sample_count();
         let mut from = keep.first_by_seconds(c.meta.sample_rate_hz, count);
@@ -860,9 +893,29 @@ impl Engine {
             from = from.max(c.store.keep_bytes_from(mb.saturating_mul(1_000_000)));
         }
         let before = c.store.first_sample();
+        let mut stopped = Vec::new();
+        if r.decoded < from.saturating_sub(count - from) {
+            let at = logica_protocols::format::time(r.decoded as f64 / c.meta.sample_rate_hz);
+            let note = format!(
+                "Stopped at {at}: the capture is faster than its decoders, and it keeps only its newest part. \
+                 What it kept is decoded when it ends."
+            );
+            for (id, d) in c.decoders.iter_mut().filter(|(_, d)| d.live.is_some()) {
+                d.live = None;
+                d.result.notes.push(note.clone());
+                stopped.push(Event::DecoderUpdated { capture: r.capture.clone(), decoder: id.clone() });
+            }
+            for (id, a) in c.analog.iter_mut().filter(|(_, a)| a.live.is_some()) {
+                a.live = None;
+                a.result.notes.push(note.clone());
+                stopped.push(Event::AnalogUpdated { capture: r.capture.clone(), analog: id.clone() });
+            }
+            r.decoded = count;
+        }
         // from the engine's view first, then from the store; never what a decoder has yet to read
         let first = c.store.drop_before(from.min(r.decoded));
         if first == before {
+            stopped.into_iter().for_each(|e| self.emit(e));
             return;
         }
         r.intake.keep_from(first);
@@ -878,6 +931,7 @@ impl Engine {
         for a in c.analog.values_mut() {
             a.drop_before(first);
         }
+        stopped.into_iter().for_each(|e| self.emit(e));
     }
 
     /// Advances the live decoders of `r`'s capture and reports its progress. Decoders slower than
