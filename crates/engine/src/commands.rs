@@ -93,7 +93,10 @@ pub const COMMANDS: &[CommandSpec] = &[
         "Start each decoder of a ring capture at its first whole packet, or at the cut.",
     ),
     // devices and capturing
-    query("device.list", "Connected and available devices with capabilities, lease holders and setup hints."),
+    query(
+        "device.list",
+        "Connected and available devices with capabilities, lease holders and setup hints. New devices are looked for when no capture runs.",
+    ),
     hardware(
         "device.connect",
         "Connect a device and take its lease; returns its capabilities.",

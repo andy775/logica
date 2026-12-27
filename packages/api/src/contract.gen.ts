@@ -2323,6 +2323,10 @@ export interface WaveformOut {
  */
 bucket: number
 decoders: WaveDecoder[]
+/**
+ * Where the first bucket begins: at the `from` asked for, or a little before it (less than a
+ * quarter of a bucket) where buckets are wide.
+ */
 from: number
 to: number
 traces: WaveTrace[]

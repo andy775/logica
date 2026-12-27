@@ -345,6 +345,38 @@ words instead of runs was tried on an earlier state of this change (two runs eac
 signal a half less on 1 channel, 40 % on 2, 10 % on 4 and 20 % on 8, but 40 to 70 % more on the
 moderate signal on 2 to 8. Only blocks with many more changes should go that way; it belongs to #250.
 
+### Readers beside a capture (December 2026)
+
+`cargo bench -p logica-mcp --bench readers`: whether the intake keeps up while the window reads a running
+capture (#396). No device: a driver brings a busy signal on 8 channels at 250 MS/s (256 MB/s) as an analyser with 512 MB
+of its own memory does over a link of 308 MB/s, and drops what does not fit. Beside it run the live view's
+reads, one after the other, and the minimap's twice a second: of one client, or of 36 at once, as many as
+the window had under way before it waited for its answers. 20 s, 1,500 columns, on a
+MacBook with an M5, 2026-12-27:
+
+| | Alone or beside six busy loops, 4 runs | Beside a program that reads and decodes a 5 GB file, 3 runs | Minimap, median of a read (beside the program) |
+|---|---|---|---|
+| Before | nothing dropped, up to 0.8 s behind | 18, 24 and 29 % dropped | 1.1 to 1.4 s |
+| Buckets in line with the levels of detail, and time for the intake (what is in) | nothing dropped, up to 0.04 s behind | nothing dropped, up to 0.25 s behind | 5 to 8 ms |
+| Only the buckets in line | nothing dropped, up to 0.01 s behind | nothing dropped, up to 1.4 s behind | 5 to 7 ms |
+| Only the time for the intake | nothing dropped, up to 1.0 s behind | 28, 36 and 37 % dropped | 1.5 s |
+| Before, with a queue of 512 MiB instead of 64 | nothing dropped, up to 0.03 s behind | 0, 0.6 and 2.1 % dropped | 1.3 to 2.2 s |
+
+And with 36 minimaps at once, nothing else running:
+
+| | Dropped | Behind at most | Minimap, median of a read in the second half |
+|---|---|---|---|
+| Before, 2 runs | 21 and 29 % | 2.6 s | 5.4 and 5.6 s |
+| Only the time for the intake, 2 runs | nothing | 0.00 s | 4.6 and 4.7 s |
+| Only the buckets in line, 1 run | nothing | 0.00 s | 7 ms |
+| Both (what is in), 1 run | nothing | 0.00 s | 7 ms |
+
+The minimap's read was the cause: it read the capture's samples back from the disk, more the longer it
+was, and the window asked again before it had its answer. The two parts protect from different things: buckets in line
+keep a read short, and the time for the intake keeps many reads in a row from adding up. It does not help against a
+single read longer than the 0.27 s that the queue holds. In the app, on a DLA-32 Plus with the same
+mode, 14 of 14 captures of 20 s dropped 19 to 38 % before, and none with the minimap switched off.
+
 ## The engine and the MCP tools, before and after a round of speed-ups (December 2026)
 
 Machine: a development laptop (Intel Core i7-1370P, Windows 11, Rust 1.100.0), not the reference
