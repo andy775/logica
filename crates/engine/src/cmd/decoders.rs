@@ -62,8 +62,8 @@ pub(crate) fn run_decode(
     decode_now(e, capture, cfg).map(|(result, _)| result)
 }
 
-/// Decodes a capture as it is now: a finished capture whole; a capture still running up to its
-/// newest data, with a live decode that follows it from there. A stacked decoder reads the
+/// Decodes a capture as it is now: a finished capture whole; a capture still running as far as it
+/// gets in a moment, with a live decode that goes on from there (issue #396). A stacked decoder reads the
 /// decode of the decoder below it instead of the capture. One that uses up the memory for decoded
 /// data ends there, with a note.
 fn decode_now(
@@ -126,7 +126,7 @@ fn decode_with(
     let allowance = e.allowance(c);
     let (mut result, room) = (DecodeResult::default(), allowance.room(0));
     let done = if more {
-        live.advance(&c.store, below, &mut result, room).map(|_| Some(live))
+        live.join(&c.store, below, &mut result, room).map(|()| Some(live))
     } else {
         live.finish(&c.store, c.store.sample_count(), below, &mut result, room).map(|()| None)
     };
@@ -167,9 +167,9 @@ fn follow_stack(e: &mut Engine, capture: &str, decoder_id: &str) {
 /// channels begin again at the samples kept, as they do when its file is opened, and follow the
 /// capture from there. The live decode knew the samples before the cut, so it holds packets that
 /// began there, was in step where a decode that starts at the cut is not yet, and counted problems
-/// of the dropped part (issue #230). It had read up to `decoded`.
-pub(crate) fn decode_kept(e: &mut Engine, capture: &str, decoded: Sample) {
-    let followed = keep_starts(e, capture, decoded);
+/// of the dropped part (issue #230).
+pub(crate) fn decode_kept(e: &mut Engine, capture: &str) {
+    let followed = keep_starts(e, capture);
     let Ok(c) = e.capture(capture) else { return };
     let analog: Vec<String> = c.analog.keys().cloned().collect();
     for id in crate::stack::order(&c.decoders) {
@@ -287,9 +287,9 @@ pub(crate) fn whole_packets(e: &mut Engine, _: &Ctx, i: WholePacketsIn) -> Resul
 }
 
 /// The decoders on channels emit what is pending, and where each can start in the kept part is
-/// remembered with the capture: the samples left do not tell. One that had read only up to `decoded`
+/// remembered with the capture: the samples left do not tell. One that was behind
 /// knows a start only if it got that far. Returns the decoders that followed it.
-fn keep_starts(e: &mut Engine, capture: &str, decoded: Sample) -> Vec<String> {
+fn keep_starts(e: &mut Engine, capture: &str) -> Vec<String> {
     let Ok(c) = e.capture(capture) else { return Vec::new() };
     let wires = |d: &&Decoder| matches!(d.live, Some(Live::Wires(_)));
     let list = c.decoders.iter().filter(|(_, d)| wires(d));
@@ -301,6 +301,7 @@ fn keep_starts(e: &mut Engine, capture: &str, decoded: Sample) -> Vec<String> {
     let (mut starts, mut followed) = (Vec::new(), Vec::new());
     for (id, settings) in settings {
         let Some(d) = c.decoders.get_mut(&id) else { continue };
+        let decoded = d.position().unwrap_or(end);
         if decoded >= end {
             d.finish_live(&c.store, end, None, &mut allowance);
         }

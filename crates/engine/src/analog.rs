@@ -126,8 +126,8 @@ impl Analog {
         Ok(a)
     }
 
-    /// Computes a channel over a capture as it is now: a finished capture whole, a running one up
-    /// to its newest data and then live.
+    /// Computes a channel over a capture as it is now: a finished capture whole; a running one as far
+    /// as it gets in a moment, and the rest follows live.
     pub fn compute(
         config: AnalogConfig,
         c: &crate::state::Capture,
@@ -137,8 +137,8 @@ impl Analog {
         let (store, room) = (&c.store, allowance.room(0));
         let done = match a.live.take() {
             Some(mut live) if c.meta.state == CaptureState::Capturing => {
-                let done = live.advance(store, &mut a.result, room);
-                done.map(|_| a.live = Some(live))
+                let done = crate::state::join(&mut live, store, &mut a.result, room);
+                done.map(|()| a.live = Some(live))
             }
             Some(live) => live.finish(store, store.sample_count(), &mut a.result, room),
             None => Ok(()),
@@ -173,6 +173,11 @@ impl Analog {
     /// Forgets the points no sample from `first` on needs (a ring capture).
     pub fn drop_before(&mut self, first: Sample) {
         self.series.drop_before(first);
+    }
+
+    /// Everything before this sample has been read by the computation that follows the capture.
+    pub fn position(&self) -> Option<Sample> {
+        self.live.as_ref().map(LiveDecode::position)
     }
 
     /// Memory it takes.

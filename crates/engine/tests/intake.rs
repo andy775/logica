@@ -386,6 +386,64 @@ fn stopped_behind(name: &str) -> (Engine, String, String) {
 }
 
 #[test]
+fn a_decoder_added_to_a_running_capture_starts_empty_and_catches_up() {
+    let e = &mut Engine::new(EngineConfig { intake_thread: true, ..EngineConfig::default() });
+    let (c, seen) = start(e, "late", 40);
+    seen.hold.store(30, Ordering::Release);
+    let slow = json!({ "capture": c, "protocol": "uart", "roles": { "data": 1 }, "settings": { "baud": 1_000_000 } });
+    let begun = until(SOON, || {
+        e.poll();
+        state_of(e, &c).is_some_and(|c| c["sampleCount"].as_u64().unwrap() > 0)
+    });
+    assert!(begun, "no data arrives");
+    // one that keeps up, then one on the busy channel that has 30 blocks to read
+    let first = run(e, "decoder.add", slow.clone())["decoder"]["id"].as_str().unwrap().to_string();
+    let long = until(5 * SOON, || {
+        let s = state(e, &c);
+        s["sampleCount"].as_u64().unwrap() >= 30 * BLOCK
+            && s["decoders"][0]["decodedTo"].as_u64().unwrap() >= 30 * BLOCK
+    });
+    assert!(long, "the first decoder does not keep up");
+    let busy = json!({ "capture": c, "protocol": "uart", "roles": { "data": 0 }, "settings": { "baud": 10_000_000 } });
+    let added = run(e, "decoder.add", busy.clone())["decoder"].clone();
+    assert_eq!(added["decoding"], true);
+    let at = added["decodedTo"].as_u64().unwrap();
+    assert!(at > 0 && at < 30 * BLOCK, "read up to {at} before it answered");
+    let late = added["id"].as_str().unwrap().to_string();
+    // the first one is not held back by it
+    seen.hold.store(0, Ordering::Release);
+    let mut together = false;
+    let ended = until(5 * SOON, || {
+        e.poll();
+        let s = state(e, &c);
+        let to = |id: &str| {
+            let all = s["decoders"].as_array().unwrap();
+            all.iter().find(|d| d["id"] == id).unwrap()["decodedTo"].as_u64().unwrap_or(0)
+        };
+        together |= to(&first) > 30 * BLOCK && to(&late) < 30 * BLOCK;
+        !e.is_busy()
+    });
+    assert!(ended, "the decoder does not catch up");
+    assert!(together, "the first decoder waited for the one added later");
+    for (live, input) in [(first, slow), (late, busy)] {
+        let after = run(e, "decoder.add", input)["decoder"]["id"].as_str().unwrap().to_string();
+        for from in [0, 29 * BLOCK, 39 * BLOCK] {
+            let frames = |e: &mut Engine, d: &str| {
+                run(e, "decoder.frames", json!({ "capture": c, "decoder": d, "limit": 1000, "from": from }))
+            };
+            let (live, after) = (frames(e, &live), frames(e, &after));
+            assert!(
+                live["total"].as_u64().unwrap() > 0 && live.get("decoding").is_none(),
+                "{}",
+                live["total"]
+            );
+            assert_eq!((&live["total"], &live["frames"]), (&after["total"], &after["frames"]));
+        }
+    }
+    has_everything(e, &c, 40);
+}
+
+#[test]
 fn a_decoder_still_reading_an_ended_capture_can_be_removed() {
     let (mut e, c, live) = stopped_behind("remove");
     run(&mut e, "decoder.remove", json!({ "capture": c, "decoder": live }));
